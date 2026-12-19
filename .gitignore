@@ -1,0 +1,9 @@
+target/
+web/node_modules/
+web/dist/
+*.swp
+.env
+web/playwright-report/
+web/test-results/
+web/playwright-results.json
+web/*.tsbuildinfo

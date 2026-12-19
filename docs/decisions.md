@@ -1,0 +1,25 @@
+# Decisions
+
+| # | Topic | Decision | Why |
+|---|---|---|---|
+| 1 | Stack | Rust backend + Preact web UI, on the FerroSpot scaffold (Derek, 2026-12-19) | Low CPU on SBCs and the Wyse; one house style with FerroSpot (CI, image, gates) |
+| 2 | Repo | `WA0RC/rfwatch`, a club project (Derek, 2026-12-19) | Club station tooling; members can contribute |
+| 3 | Hardware | Nooelec NESDR SMArt (RTL2832U + R820T2, 0.5 ppm TCXO), one per channel (Derek, 2026-12-19) | Stable enough to read transmitter drift; cheap |
+| 4 | Receive only | No TX path in v1; interrogation (D-Star `I`/`E` from a duplex hat) needs its own decision, including the Part 97 automatic-control review | Keep the monitor passive and unquestionably legal; transmitting is a different product |
+| 5 | Decoder | DSD-neo as a child process, fed 48 kHz discriminator audio over UDP; events read from its NDJSON API. digiham rejected (its README lists D-Star as planned) | DSD-neo decodes DMR BS/MS, D-Star, YSF, M17 and has a machine API; feeding audio lets RFWatch keep the IQ for its own measurements |
+| 6 | Who owns the dongle | RFWatch (through `rtl_tcp`), not DSD-neo | Power, clipping, CFO, CW detection and IQ replay need the raw samples. If decoding from our audio turns out worse than DSD-neo's own RTL input, revisit (DSD-neo owning the dongle, losing CW detection) |
+| 7 | Supervision | `rfwatch` supervises `rtl_tcp` and DSD-neo itself; `tini` as PID 1; no s6 | Two helpers with arguments derived from the same config; one supervisor is simpler than s6 for this and keeps the image small |
+| 8 | OTLP client | Minimal HTTP/1.1 POST with OTLP JSON over plain TCP; no TLS | The collector (Alloy) runs on the same host/LAN; avoids pulling a TLS and HTTP client stack in |
+| 9 | Event schema | Flat JSON, `dstar-rf` names where they overlap (`my`, `ur`, `dur`), D-Star callsigns as `my`/`ur`, other modes `src`/`dst` | Existing station LogQL and "last heard" unions can include RFWatch with few changes |
+| 10 | Upstream pins | DSD-neo and mbelib-neo as git submodules; mbelib-neo at the commit DSD-neo pins; pffft-neo fetched by mbelib-neo's CMake with its SHA-512 check | Dependabot bumps submodules; GPL corresponding source; verified download |
+| 11 | ID learning | Median of regular gaps (within ±20 % of the overall median), tolerance max(3×MAD, grace), confidence from the share of regular gaps and sample count; overdue only at confidence ≥ 0.6 | Robust to a missed ID or a duplicate report; no paging on a guess |
+| 12 | Tracking | GitHub issues with phase milestones; this file for decisions | Derek's standard for app repos |
+| 13 | AGENTS.md | Agent rules live in `docs/methodology.md` until AGENTS.md is written (that write needs Derek at the screen) | Protected-file write needs his click |
+
+## Open
+
+| Topic | Options | Notes |
+|---|---|---|
+| Home test-bed placement | Dongles on Unraid USB, or a small host next to the rigs | Depends on where the rigs sit; Unraid is the central observability host |
+| LTE telemetry budget (WA0RC) | Keep 300 MB/month, or raise it | Measure RFWatch's volume at home first |
+| Ground-truth correlation (FR-16) | FerroSpot SSE, Loki query, BrandMeister API | Phase 3 |

@@ -1,0 +1,235 @@
+//! IQ sources: an `rtl_tcp` client and a `.cu8` file replayer.
+//!
+//! Both feed raw cu8 bytes into a bounded channel. A full channel (the DSP
+//! thread can't keep up) drops the chunk and counts it, rather than letting
+//! `rtl_tcp` buffer without limit.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use rfwatch_config::Config;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+
+use crate::timefmt::now_unix;
+
+/// Bytes per chunk handed to the DSP thread (16 k IQ pairs).
+pub const CHUNK: usize = 32_768;
+
+#[derive(Debug)]
+pub enum Chunk {
+    /// A new stream starts now (Unix seconds): reset stream time.
+    Reset(f64),
+    Data(Vec<u8>),
+    /// File replay finished.
+    Eof,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SourceState {
+    Up,
+    Down(String),
+}
+
+#[derive(Debug, Default)]
+pub struct SourceCounters {
+    pub dropped_chunks: AtomicU64,
+}
+
+/// `rtl_tcp` command codes (librtlsdr `rtl_tcp.c`).
+mod cmd {
+    pub const SET_FREQ: u8 = 0x01;
+    pub const SET_SAMPLE_RATE: u8 = 0x02;
+    pub const SET_GAIN_MODE: u8 = 0x03;
+    pub const SET_GAIN: u8 = 0x04;
+    pub const SET_FREQ_CORRECTION: u8 = 0x05;
+    pub const SET_AGC_MODE: u8 = 0x08;
+}
+
+fn command(code: u8, value: u32) -> [u8; 5] {
+    let v = value.to_be_bytes();
+    [code, v[0], v[1], v[2], v[3]]
+}
+
+/// Commands that tune the dongle to the configured channel.
+#[must_use]
+pub fn tune_commands(cfg: &Config) -> Vec<[u8; 5]> {
+    let mut c = vec![
+        command(cmd::SET_SAMPLE_RATE, cfg.sdr.sample_rate),
+        command(
+            cmd::SET_FREQ,
+            u32::try_from(cfg.sdr.center_hz).unwrap_or(u32::MAX),
+        ),
+        command(cmd::SET_FREQ_CORRECTION, cfg.sdr.ppm as u32),
+        command(cmd::SET_AGC_MODE, 0),
+    ];
+    match cfg.sdr.gain_db {
+        Some(g) => {
+            c.push(command(cmd::SET_GAIN_MODE, 1));
+            c.push(command(cmd::SET_GAIN, (g * 10.0).round() as u32));
+        }
+        None => c.push(command(cmd::SET_GAIN_MODE, 0)),
+    }
+    c
+}
+
+/// Parse the 12-byte `rtl_tcp` greeting: magic `RTL0`, tuner type, gain count.
+#[must_use]
+pub fn parse_greeting(b: &[u8; 12]) -> Option<(u32, u32)> {
+    (&b[..4] == b"RTL0").then(|| {
+        (
+            u32::from_be_bytes([b[4], b[5], b[6], b[7]]),
+            u32::from_be_bytes([b[8], b[9], b[10], b[11]]),
+        )
+    })
+}
+
+fn send(tx: &mpsc::Sender<Chunk>, c: Chunk, counters: &SourceCounters) {
+    if tx.try_send(c).is_err() {
+        counters.dropped_chunks.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Connect to `rtl_tcp`, tune, stream; reconnect with backoff. Never returns.
+pub async fn run_rtl_tcp(
+    cfg: Arc<Config>,
+    data: mpsc::Sender<Chunk>,
+    state: mpsc::Sender<SourceState>,
+    counters: Arc<SourceCounters>,
+) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        match stream_once(&cfg, &data, &state, &counters).await {
+            Ok(()) => {}
+            Err(e) => {
+                let _ = state.send(SourceState::Down(e.to_string())).await;
+            }
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+}
+
+async fn stream_once(
+    cfg: &Config,
+    data: &mpsc::Sender<Chunk>,
+    state: &mpsc::Sender<SourceState>,
+    counters: &SourceCounters,
+) -> anyhow::Result<()> {
+    let mut s = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&cfg.sdr.rtl_tcp))
+        .await??;
+    s.set_nodelay(true)?;
+    let mut greet = [0u8; 12];
+    tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut greet)).await??;
+    let (tuner, gains) =
+        parse_greeting(&greet).ok_or_else(|| anyhow::anyhow!("not an rtl_tcp server"))?;
+    tracing::info!(tuner, gains, addr = %cfg.sdr.rtl_tcp, "rtl_tcp connected");
+    for c in tune_commands(cfg) {
+        s.write_all(&c).await?;
+    }
+    // Let the tuner settle; drop what it sent meanwhile.
+    let mut buf = vec![0u8; CHUNK];
+    let settle = Instant::now();
+    while settle.elapsed() < Duration::from_millis(200) {
+        tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await??;
+    }
+    state.send(SourceState::Up).await?;
+    send(data, Chunk::Reset(now_unix()), counters);
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut buf))
+            .await
+            .map_err(|_| anyhow::anyhow!("no IQ data for 5 s"))??;
+        send(data, Chunk::Data(buf[..n].to_vec()), counters);
+    }
+}
+
+/// Run the local `rtl_tcp` server for the dongle, restarting it with backoff. Never returns.
+pub async fn run_rtl_tcp_server(path: String, args: Vec<String>) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        tracing::info!(%path, ?args, "starting rtl_tcp");
+        let started = Instant::now();
+        match tokio::process::Command::new(&path)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(mut child) => {
+                let status = child.wait().await;
+                tracing::warn!(?status, "rtl_tcp exited");
+            }
+            Err(e) => tracing::error!(error = %e, %path, "cannot start rtl_tcp"),
+        }
+        // A server that ran for a while gets a quick restart; a crash loop backs off.
+        if started.elapsed() > Duration::from_secs(60) {
+            backoff = Duration::from_secs(1);
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(60));
+    }
+}
+
+/// Replay a cu8 file, paced at the sample rate if `realtime`.
+pub async fn run_file(
+    cfg: Arc<Config>,
+    data: mpsc::Sender<Chunk>,
+    state: mpsc::Sender<SourceState>,
+) -> anyhow::Result<()> {
+    let mut f = tokio::fs::File::open(&cfg.sdr.file).await?;
+    let _ = state.send(SourceState::Up).await;
+    let start = now_unix();
+    data.send(Chunk::Reset(start)).await?;
+    let bytes_per_s = 2.0 * f64::from(cfg.sdr.sample_rate);
+    let t0 = Instant::now();
+    let mut total = 0usize;
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        // Blocking send: file replay never drops.
+        data.send(Chunk::Data(buf[..n].to_vec())).await?;
+        if cfg.sdr.realtime {
+            let due = Duration::from_secs_f64(total as f64 / bytes_per_s);
+            if let Some(wait) = due.checked_sub(t0.elapsed()) {
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+    data.send(Chunk::Eof).await?;
+    let _ = state.send(SourceState::Down("end of file".into())).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn greeting_and_commands() {
+        let mut g = *b"RTL0\0\0\0\x05\0\0\0\x1d";
+        assert_eq!(parse_greeting(&g), Some((5, 29)));
+        g[0] = b'X';
+        assert_eq!(parse_greeting(&g), None);
+
+        let cfg = Config::from_parts(
+            "[sdr]\ncenter_hz = 433550000\ngain_db = 12.5\nppm = -3\n[channel]\nfreq_hz = 433650000\n",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let c = tune_commands(&cfg);
+        assert_eq!(c[0], [0x02, 0x00, 0x0e, 0xa6, 0x00]); // 960000
+        assert_eq!(c[1], [0x01, 0x19, 0xd7, 0x72, 0xb0]); // 433550000
+        assert_eq!(c[2], [0x05, 0xff, 0xff, 0xff, 0xfd]); // -3 ppm
+        assert_eq!(c[4], [0x03, 0, 0, 0, 1]);
+        assert_eq!(c[5], [0x04, 0, 0, 0, 125]);
+    }
+}

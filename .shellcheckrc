@@ -1,0 +1,2 @@
+# s6 run scripts use "#!/command/with-contenv sh", which shellcheck cannot infer.
+shell=sh

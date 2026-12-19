@@ -1,0 +1,31 @@
+# WA0RC-B D-Star repeater (ICOM ID-RP4000V + RP2C), output 442.525 MHz.
+# The monitor sits in the shack next to the 25 W transmitter: keep the gain
+# low and check for clipping (rfwatch_adc_clip_ratio) when commissioning.
+#
+# LO leakage: the R820T's oscillator sits about 3.6 MHz above the tuned
+# frequency. A centre at 442.425 MHz puts it near 446.0 MHz, close to the
+# KD0JWD-5 iGate's 446.175 MHz receiver: measure the iGate's noise floor with
+# the dongle on and off, and move center_hz if it matters.
+
+[station]
+name = "WA0RC-B"
+site = "wa0rc"
+callsign = "WA0RC"
+
+[sdr]
+device = "RFW-DSTAR"
+center_hz = 442_425_000
+gain_db = 0.0
+
+[channel]
+freq_hz = 442_525_000
+mode = "dstar"
+
+[id]
+cw = false                  # D-Star repeaters identify in the header, not by CW
+
+[export]
+otlp_endpoint = "http://alloy:4318"
+
+[web]
+listen = "0.0.0.0:8090"

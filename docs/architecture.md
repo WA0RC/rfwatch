@@ -1,0 +1,80 @@
+# Architecture
+
+```
+                     ┌──────────────────────── rfwatch container (one per dongle) ────────────────────────┐
+ RTL-SDR ──USB──▶ rtl_tcp (child) ──TCP──▶ source ──cu8 chunks──▶ DSP thread (rfwatch-dsp Receiver)
+                     │                                             │  mixer → FIR decimators → 48 kHz channel
+                     │                                             │  power/noise floor/carrier detector
+                     │                                             │  FM discriminator → CFO, CW tone + Morse
+                     │                                             ├──▶ 48 kHz s16 audio ──UDP──▶ DSD-neo (child)
+                     │                                             │                                  │ NDJSON API (loopback)
+                     │                                             ▼                                  ▼
+                     │                                     Monitor (state: carrier ↔ decode matching,
+                     │                                     ID learners, history, counters)
+                     │                                             │
+                     │          ┌──────────────┬──────────────────┼─────────────────┐
+                     │          ▼              ▼                  ▼                 ▼
+                     │     stdout JSON    OTLP/HTTP          /api/v1 + SSE       /metrics
+                     └─────────────────────────────────────────────────────────────────────────────┘
+```
+
+## Components
+
+| Crate / dir | Role |
+|---|---|
+| `crates/rfwatch-config` | Config model, TOML + env overrides, validation, `rtl_tcp` / DSD-neo argument builders |
+| `crates/rfwatch-dsp` | Pure DSP, no I/O: `Receiver` (cu8 in → audio + carrier/CW events), filters, discriminator, carrier detector, CW decoder, synthesizer |
+| `crates/rfwatch-learn` | `IdLearner`: ID period, mode, next expected, overdue |
+| `crates/rfwatch` | The service: sources, DSP thread, decoder supervisor, `Monitor`, exporters, web server, CLI |
+| `web/` | Preact UI, embedded into the binary at build time (`rust-embed`) |
+| `upstream/` | DSD-neo and mbelib-neo submodules, built into the image |
+
+## Data flow details
+
+- **Source**: `rtl_tcp` client (12-byte greeting, then tuning commands: sample rate, frequency, ppm, gain mode/gain,
+  AGC off), or `.cu8` file replay (optionally paced in real time). Chunks of 32 KiB go into a bounded channel; a full
+  channel drops the chunk and counts it (`dropped_chunks` in the `stats` event). Each (re)connect sends a `Reset` with
+  the wall-clock time of stream second 0.
+- **Receiver**: the channel is shifted to 0 Hz and decimated in stages (factors 5/4/3/2) to 48 kHz; the last stage
+  is the channel filter (`channel.bandwidth_hz`). Power is measured per 10 ms block. The noise floor follows drops
+  quickly, rises about 3 dB per minute, and is frozen during carriers. A carrier opens at `squelch_db` above the
+  floor, closes 3 dB lower after `hang_ms`, and must last 30 ms to count. The CFO is the mean discriminator output
+  over the blocks with signal. CW: the discriminator is averaged down to 8 kHz; a Goertzel bank (or one fixed pitch)
+  decides tone on/off per 10 ms; a Morse decoder estimates the dot length from the marks and ends a message after 1 s
+  of silence or at carrier end.
+- **Times**: event time = stream-start wall time + stream seconds. `rfwatch_stream_lag_seconds` (wall minus stream
+  time) grows if samples are lost.
+- **Decoder**: DSD-neo runs as a child with `-i udp:127.0.0.1:<pcm_port> -s 48000 -o null --api <api_port> -f<mode>`
+  and gets our discriminator audio in 20 ms datagrams. RFWatch subscribes to the API's `event` topic. A decoded row
+  arriving during a carrier is attached to it; a carrier that ends without one waits `DECODE_WAIT_S` (2.5 s) for a
+  late row, then is reported without it. A decode without a carrier we saw becomes a standalone `call` event.
+- **Kinds** (`rf_end.kind`): `call` (decoded), `cw_id` (CW decoded on it), `beacon` (DMR channel, undecoded,
+  0.3-5 s, if `id.beacon`), `carrier` (anything else).
+- **ID learners**: one per ID kind (`cw`, `beacon`). `call` and `carrier` transmissions count as activity, which
+  separates periodic IDs from activity-triggered ones. `tick` (every 0.5 s) emits `id_overdue` / `id_ok` on changes.
+
+## HTTP API (read-only)
+
+| Route | Content |
+|---|---|
+| `GET /api/v1/status` | Snapshot (see `Monitor::status`) |
+| `GET /api/v1/heard?offset=&limit=` | Last-heard rows (rf_end/call events), newest first, limit ≤ 500 |
+| `GET /api/v1/events` | SSE: `status` immediately and every second; `event` for each event; max 16 subscribers |
+| `GET /metrics` | Prometheus text (`export.prometheus`) |
+| `GET /healthz` | `ok` |
+| anything else | Embedded web UI (SPA fallback to `index.html`) |
+
+## Processes and supervision
+
+`tini` is PID 1 and runs `rfwatch`, which supervises its two helpers with exponential backoff (1 s → 60 s):
+`rtl_tcp` (when `sdr.run_rtl_tcp`) and DSD-neo (when the decoder is enabled for a digital mode). Children are
+killed when RFWatch exits.
+
+## Build and CI
+
+- Image stages: web (Node) → rust (cross-compiled with `tonistiigi/xx`, `cargo auditable`) → dsdneo (CMake/Ninja,
+  headless, no SDR or audio backends) → runtime (Debian trixie slim, `rtl-sdr`, `tini`, non-root UID 1000).
+- CI (`.github/workflows/ci.yml`): Rust fmt/clippy/test + end-to-end replay, cargo-deny, web lint/typecheck/test/
+  build/audit, actionlint/hadolint/shellcheck, gitleaks, image build + smoke test, aggregated as `CI OK`.
+- Image workflow: Grype scan (high, fixed only) gates; push to `ghcr.io/wa0rc/rfwatch` for amd64 + arm64 from `main`,
+  tags and the weekly rebuild, with SBOM and provenance attestation.

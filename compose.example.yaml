@@ -1,0 +1,54 @@
+# Two monitors, one per dongle. Each container gets the whole USB bus and picks
+# its own dongle by serial (`sdr.device`, written once with `rtl_eeprom -s`),
+# so a replug that renumbers the bus doesn't swap them.
+#
+# Host prep (once): blacklist the DVB driver (`dvb_usb_rtl28xxu`) so it doesn't
+# grab the dongles, and make the dongles accessible to the container user
+# (udev rule with GROUP + MODE 0660, then set that group's GID in group_add).
+
+services:
+  rfwatch-a:
+    image: ghcr.io/wa0rc/rfwatch:main
+    container_name: rfwatch-a
+    restart: unless-stopped
+    init: false                     # the image runs tini itself
+    devices:
+      - /dev/bus/usb:/dev/bus/usb
+    group_add:
+      - "46"                        # plugdev on Debian; use the GID your udev rule sets
+    environment:
+      RFWATCH_CONFIG: /config/rfwatch.toml
+      # Any key can be overridden: RFWATCH_<SECTION>_<KEY>
+      # RFWATCH_EXPORT_OTLP_ENDPOINT: http://alloy:4318
+    volumes:
+      - ./config/a.toml:/config/rfwatch.toml:ro
+    ports:
+      - "127.0.0.1:8090:8090"       # set web.listen = "0.0.0.0:8090" in the TOML
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  rfwatch-b:
+    image: ghcr.io/wa0rc/rfwatch:main
+    container_name: rfwatch-b
+    restart: unless-stopped
+    devices:
+      - /dev/bus/usb:/dev/bus/usb
+    group_add: ["46"]
+    volumes:
+      - ./config/b.toml:/config/rfwatch.toml:ro
+    ports:
+      - "127.0.0.1:8091:8090"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }

@@ -1,0 +1,8 @@
+# hadolint policy for the Dockerfile.
+failure-threshold: info
+ignored:
+  # apt package versions: the Debian base is pinned by snapshot tag + digest
+  # and rebuilt weekly for security fixes; per-package pins would only rot.
+  - DL3008
+  # `COPY --from=xx / /` is the documented tonistiigi/xx cross-compile pattern.
+  - DL3067

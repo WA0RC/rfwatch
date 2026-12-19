@@ -1,0 +1,46 @@
+version: 2
+
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      rust-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /web
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      web-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Base images in the Dockerfile (Debian, Rust, Node, xx).
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+
+  # DSD-neo and mbelib-neo (upstream/ submodules). Keep mbelib-neo at the
+  # commit DSD-neo's tools/ci-dependency-pins.env names, and read the DSD-neo
+  # changelog for API changes (docs/api.md) before merging.
+  - package-ecosystem: gitsubmodule
+    directory: /
+    schedule:
+      interval: weekly

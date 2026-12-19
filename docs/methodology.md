@@ -1,0 +1,39 @@
+# Methodology
+
+## Tracking
+
+GitHub issues, one milestone per phase (0 spike on real RF, 1 MVP, 2 ID learning, 3 dashboards/alerts/correlation,
+4 WA0RC deployment), labels for type (`bug`, `feature`, `docs`), `area: dsp|decoder|web|export|image` and
+`hardware`. Open design questions are `decision` issues; outcomes go to `decisions.md`. PRs say `Closes #N`.
+
+## Gates (run before every push; CI runs the same)
+
+| Gate | Command |
+|---|---|
+| Rust fmt, clippy `-D warnings`, tests | `scripts/rust-gates.sh` |
+| End-to-end replay (synthetic recording through the real binary) | `scripts/e2e-synth.sh` |
+| Web lint, typecheck, tests, build, audit | `scripts/web-gates.sh` |
+| Image smoke test | `ENGINE=podman scripts/smoke-test.sh <image>` |
+| Shell | `shellcheck scripts/*.sh` |
+| Secrets | `gitleaks dir .` |
+
+## Testing strategy
+
+- **DSP without a radio:** every block (mixer, decimators, discriminator, carrier detector, CW detector and decoder)
+  has unit tests on synthesized signals, and `Receiver` has an end-to-end test from cu8 bytes (carrier timing, CW
+  text/speed/pitch, CFO within 5 Hz).
+- **Service:** `Monitor` is synchronous and takes `now`, so carrier/decode matching, learners and overdue
+  transitions are tested without a clock; router tests use `tower::ServiceExt::oneshot`.
+- **Whole binary:** `scripts/e2e-synth.sh` replays a 150 s synthetic hotspot recording and checks the JSON events.
+- **Real RF (phase 0):** record IQ from the home rigs with `rtl_sdr`, keep the captures as fixtures, and check the
+  decoder path against what the rigs logged (FerroSpot MQTT `received network` lines = transmitted to RF).
+
+## Rules for agents
+
+(Interim home until `AGENTS.md` is written.)
+
+- Never push to `main` and never merge: branch, PR, a maintainer merges.
+- Receive only: no transmit or network-connect features without a recorded decision.
+- Docs change in the same PR as the code; event/metric names change only with a decision and a migration note.
+- Run every gate above before pushing; pin base images by digest and Actions by commit SHA.
+- Upstream submodules are bumped in their own PR (mbelib-neo at DSD-neo's pinned commit).

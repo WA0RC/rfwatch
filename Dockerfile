@@ -1,0 +1,104 @@
+# syntax=docker/dockerfile:1
+#
+# RFWatch image: one container per SDR dongle. `rfwatch` is PID 1's child
+# (tini reaps) and supervises its two helpers itself: `rtl_tcp` for the dongle
+# and DSD-neo for digital decoding. Runs as a non-root user.
+#
+# Base images are pinned by tag + digest directly in the FROM lines so
+# Dependabot can bump them. Keep the Debian release identical across stages.
+
+FROM --platform=$BUILDPLATFORM docker.io/tonistiigi/xx:1.10.0@sha256:40fe21f44bb8cddf1eb1226db190d0a984118f62ee02a91b77d99448d28264a6 AS xx
+
+# --- Web UI (platform independent) ------------------------------------------
+FROM --platform=$BUILDPLATFORM docker.io/library/node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS web
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-fund --no-audit
+COPY web/ ./
+RUN npm run build
+
+# --- rfwatch (Rust), cross-compiled -------------------------------------------
+FROM --platform=$BUILDPLATFORM docker.io/library/rust:1.100.1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS rust
+COPY --from=xx / /
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends clang lld \
+ && rm -rf /var/lib/apt/lists/*
+# cargo-auditable records the crate list in the binary for the image scan.
+ARG CARGO_AUDITABLE_VERSION=0.7.8
+RUN cargo install --locked --version "${CARGO_AUDITABLE_VERSION}" cargo-auditable \
+ && rm -rf /usr/local/cargo/registry
+ARG TARGETPLATFORM
+RUN xx-apt-get install -y --no-install-recommends gcc libc6-dev
+WORKDIR /src
+COPY Cargo.toml Cargo.lock clippy.toml ./
+COPY crates crates
+COPY examples examples
+COPY --from=web /src/web/dist web/dist
+RUN set -e; \
+    xx-cargo auditable build --release --locked -p rfwatch; \
+    xx-verify "target/$(xx-cargo --print-target-triple)/release/rfwatch"; \
+    install -D -m 0755 "target/$(xx-cargo --print-target-triple)/release/rfwatch" /out/usr/local/bin/rfwatch
+
+# --- DSD-neo + mbelib-neo at the pinned submodule commits ---------------------
+# Built for the target platform (emulated on multi-arch builds). Headless:
+# no audio backend, no terminal UI, no SDR backends (RFWatch feeds it audio
+# over UDP), API on. mbelib-neo fetches pffft-neo at configure time; its CMake
+# pins that download by SHA-512, so the build stays verified.
+FROM docker.io/library/debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS dsdneo
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential ca-certificates cmake ninja-build pkg-config \
+      libsndfile1-dev libssl-dev \
+ && rm -rf /var/lib/apt/lists/*
+COPY upstream/mbelib-neo /src/mbelib-neo
+COPY upstream/dsd-neo /src/dsd-neo
+RUN set -e; \
+    cmake -S /src/mbelib-neo -B /build/mbe -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local; \
+    cmake --build /build/mbe; \
+    cmake --install /build/mbe; \
+    DESTDIR=/out cmake --install /build/mbe; \
+    cmake -S /src/dsd-neo -B /build/dsd -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DCMAKE_PREFIX_PATH=/usr/local -DDSD_AUDIO_BACKEND=none -DDSD_ENABLE_TERMINAL_UI=OFF \
+      -DDSD_ENABLE_RTLSDR=OFF -DDSD_ENABLE_AIRSPY=OFF -DDSD_ENABLE_SOAPYSDR=OFF \
+      -DDSD_WARNINGS_AS_ERRORS=OFF -DBUILD_TESTING=OFF; \
+    cmake --build /build/dsd; \
+    DESTDIR=/out cmake --install /build/dsd; \
+    rm -rf /out/usr/local/include /out/usr/local/lib/cmake /out/usr/local/lib/pkgconfig /out/usr/local/share/man; \
+    test -x /out/usr/local/bin/dsd-neo
+
+# --- Runtime ------------------------------------------------------------------
+FROM docker.io/library/debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+ARG RFW_UID=1000
+# `upgrade` pulls Debian security fixes published after the base snapshot.
+# rtl-sdr provides rtl_tcp and librtlsdr; tini reaps the helper processes.
+RUN apt-get update \
+ && apt-get upgrade -y \
+ && apt-get install -y --no-install-recommends ca-certificates rtl-sdr libsndfile1 libssl3t64 tini \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --gid "${RFW_UID}" rfwatch \
+ && useradd --uid "${RFW_UID}" --gid rfwatch --no-create-home --home-dir /data --shell /usr/sbin/nologin rfwatch \
+ && mkdir -p /config /data \
+ && chown rfwatch:rfwatch /config /data \
+ && find / -xdev -perm /6000 -exec chmod a-s {} +
+COPY --from=dsdneo /out/ /
+COPY --from=rust /out/ /
+# Fail the build if a shared library is missing.
+RUN set -e; ldconfig; \
+    for b in /usr/local/bin/dsd-neo /usr/local/bin/rfwatch /usr/bin/rtl_tcp; do \
+      ldd "$b" > /tmp/ldd.txt; \
+      if grep -q 'not found' /tmp/ldd.txt; then cat /tmp/ldd.txt; exit 1; fi; \
+    done; \
+    rm /tmp/ldd.txt
+COPY examples/ /usr/share/rfwatch/examples/
+
+LABEL org.opencontainers.image.title="RFWatch" \
+      org.opencontainers.image.description="Receive-only over-the-air monitor for repeaters and hotspots" \
+      org.opencontainers.image.source="https://github.com/WA0RC/rfwatch" \
+      org.opencontainers.image.licenses="GPL-3.0-or-later"
+
+ENV RFWATCH_CONFIG=/config/rfwatch.toml
+EXPOSE 8090
+# USB access to the dongle is granted at runtime (device + group_add), see compose.example.yaml.
+USER ${RFW_UID}:${RFW_UID}
+VOLUME ["/config", "/data"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/rfwatch"]
+CMD ["run"]

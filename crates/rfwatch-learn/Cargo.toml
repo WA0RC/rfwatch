@@ -1,0 +1,14 @@
+[package]
+name = "rfwatch-learn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "RFWatch station-ID interval learner: period, ID mode, next expected ID, overdue"
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,370 @@
+//! RFWatch: receive-only over-the-air monitor for one repeater or hotspot channel.
+
+mod decoder;
+mod event;
+mod export;
+mod monitor;
+mod pipeline;
+mod source;
+mod timefmt;
+mod web;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+use rfwatch_config::{Config, SourceKind};
+use rfwatch_dsp::ReceiverConfig;
+use tokio::sync::{broadcast, mpsc};
+
+use crate::decoder::DecoderMsg;
+use crate::event::Event;
+use crate::monitor::Monitor;
+use crate::pipeline::PipeMsg;
+use crate::source::SourceState;
+use crate::timefmt::now_unix;
+
+#[derive(Debug, Parser)]
+#[command(
+    version,
+    about = "Receive-only over-the-air monitor for repeaters and hotspots"
+)]
+struct Cli {
+    /// Config file (TOML). Every key can also be set as RFWATCH_<SECTION>_<KEY>.
+    #[arg(long, env = "RFWATCH_CONFIG", default_value = "/config/rfwatch.toml")]
+    config: PathBuf,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Cmd {
+    /// Run the monitor (default).
+    Run {
+        /// With `sdr.source = "file"`: exit once the file has been processed.
+        #[arg(long)]
+        exit_at_eof: bool,
+    },
+    /// Validate the configuration and print it as TOML.
+    CheckConfig,
+    /// Print the `rtl_tcp` arguments for this config, one per line (used by the container).
+    RtlTcpArgs,
+    /// Write a synthetic hotspot recording (cu8) for this config's channel: a CW ID
+    /// every `--id-every` seconds and a carrier between every other pair. For demos and tests.
+    Synth {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 120.0)]
+        seconds: f64,
+        #[arg(long, default_value_t = 30.0)]
+        id_every: f64,
+    },
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("RFWATCH_LOG")
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+    let path = cli.config.exists().then_some(cli.config.as_path());
+    let cfg = Config::load(path)?;
+    match cli.cmd.unwrap_or(Cmd::Run { exit_at_eof: false }) {
+        Cmd::CheckConfig => {
+            println!(
+                "{}",
+                toml::to_string_pretty(&cfg).unwrap_or_else(|_| format!("{cfg:#?}"))
+            );
+            Ok(())
+        }
+        Cmd::RtlTcpArgs => {
+            for a in cfg.rtl_tcp_args() {
+                println!("{a}");
+            }
+            Ok(())
+        }
+        Cmd::Synth {
+            out,
+            seconds,
+            id_every,
+        } => {
+            use std::io::Write as _;
+            let call = if cfg.station.callsign.is_empty() {
+                "N0CALL"
+            } else {
+                &cfg.station.callsign
+            };
+            let offset = cfg.channel.freq_hz as f64 - cfg.sdr.center_hz as f64;
+            let synth = rfwatch_dsp::synth::Synth::hotspot(
+                cfg.sdr.sample_rate,
+                offset,
+                seconds,
+                id_every,
+                call,
+            );
+            let mut w = std::io::BufWriter::new(std::fs::File::create(&out)?);
+            let mut err = None;
+            synth.render(|b| {
+                if err.is_none() {
+                    err = w.write_all(b).err();
+                }
+            });
+            if let Some(e) = err {
+                return Err(e.into());
+            }
+            w.flush()?;
+            eprintln!("wrote {} ({} bursts)", out.display(), synth.bursts.len());
+            Ok(())
+        }
+        Cmd::Run { exit_at_eof } => {
+            if path.is_none() {
+                tracing::warn!(config = %cli.config.display(), "config file not found; using defaults + environment");
+            }
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(run(cfg, exit_at_eof))
+        }
+    }
+}
+
+fn receiver_config(cfg: &Config) -> ReceiverConfig {
+    ReceiverConfig {
+        sample_rate: cfg.sdr.sample_rate,
+        offset_hz: cfg.channel.freq_hz as f64 - cfg.sdr.center_hz as f64,
+        bandwidth_hz: cfg.channel.bandwidth_hz,
+        squelch_db: cfg.channel.squelch_db,
+        hang_ms: cfg.channel.hang_ms,
+        cw: cfg.id.cw,
+        cw_pitch_hz: (cfg.id.cw_pitch_hz > 0).then_some(cfg.id.cw_pitch_hz as f32),
+    }
+}
+
+/// Start the SDR source task.
+fn spawn_source(
+    cfg: &Arc<Config>,
+    chunks: mpsc::Sender<source::Chunk>,
+    state: mpsc::Sender<SourceState>,
+    counters: &Arc<source::SourceCounters>,
+) {
+    match cfg.sdr.source {
+        SourceKind::RtlTcp => {
+            if cfg.sdr.run_rtl_tcp {
+                tokio::spawn(source::run_rtl_tcp_server(
+                    cfg.sdr.rtl_tcp_path.clone(),
+                    cfg.rtl_tcp_args(),
+                ));
+            }
+            tokio::spawn(source::run_rtl_tcp(
+                Arc::clone(cfg),
+                chunks,
+                state,
+                Arc::clone(counters),
+            ));
+        }
+        SourceKind::File => {
+            let c = Arc::clone(cfg);
+            tokio::spawn(async move {
+                if let Err(e) = source::run_file(c, chunks, state).await {
+                    tracing::error!(error = %e, "file source failed");
+                }
+            });
+        }
+    }
+}
+
+fn apply_stats(m: &mut Monitor, cfg: &Config, s: &rfwatch_dsp::RxStats, t0: f64, now: f64) {
+    m.sdr.samples = s.samples;
+    m.sdr.clipped = s.clipped;
+    m.sdr.floor_dbfs = s.floor_dbfs;
+    m.sdr.power_dbfs = Some(s.power_dbfs);
+    m.sdr.carrier = s.carrier;
+    m.sdr.cfo_hz = s.cfo_hz;
+    m.sdr.last_data = Some(now);
+    m.sample_signal(now);
+    let paced = cfg.sdr.source == SourceKind::RtlTcp || cfg.sdr.realtime;
+    m.sdr.stream_lag_s = if paced {
+        (now - t0 - s.stream_s).max(0.0)
+    } else {
+        0.0
+    };
+}
+
+fn source_state(m: &mut Monitor, s: &SourceState, now: f64) -> Vec<Event> {
+    let was = m.sdr.up;
+    match s {
+        SourceState::Up => {
+            m.sdr.up = true;
+            m.sdr.message = None;
+        }
+        SourceState::Down(msg) => {
+            tracing::warn!(%msg, "SDR source down");
+            m.sdr.up = false;
+            m.sdr.message = Some(msg.clone());
+        }
+    }
+    if was == m.sdr.up {
+        return Vec::new();
+    }
+    m.sdr.since = Some(now);
+    let name = if m.sdr.up { "sdr_up" } else { "sdr_down" };
+    vec![m.stats_event(now).with("change", name)]
+}
+
+fn decoder_msg(m: &mut Monitor, msg: DecoderMsg, now: f64) -> Vec<Event> {
+    match msg {
+        DecoderMsg::Up => {
+            m.decoder_up = true;
+            m.decoder_message = None;
+            Vec::new()
+        }
+        DecoderMsg::Down(s) => {
+            m.decoder_up = false;
+            m.decoder_message = Some(s);
+            Vec::new()
+        }
+        DecoderMsg::Call(d) => m.on_decoded(d, now),
+    }
+}
+
+#[allow(clippy::too_many_lines)] // all task wiring in one place
+async fn run(cfg: Config, exit_at_eof: bool) -> anyhow::Result<()> {
+    let cfg = Arc::new(cfg);
+    let start = now_unix();
+    let monitor = Arc::new(Mutex::new(Monitor::new(&cfg, start)));
+    let (events_tx, _) = broadcast::channel::<Event>(1024);
+
+    // SDR source -> DSP thread -> events.
+    let (chunk_tx, chunk_rx) = mpsc::channel(64);
+    let (state_tx, mut state_rx) = mpsc::channel::<SourceState>(16);
+    let counters = Arc::new(source::SourceCounters::default());
+    spawn_source(&cfg, chunk_tx, state_tx, &counters);
+
+    let decoder_on = cfg.decoder.enabled && cfg.channel.mode.dsd_neo_flag().is_some();
+    let rx_cfg = receiver_config(&cfg);
+    let (pipe_tx, mut pipe_rx) = mpsc::unbounded_channel::<PipeMsg>();
+    let pcm_port = decoder_on.then_some(cfg.decoder.pcm_port);
+    std::thread::Builder::new()
+        .name("dsp".into())
+        .spawn(move || pipeline::run(&rx_cfg, pcm_port, chunk_rx, &pipe_tx))?;
+
+    let (dec_tx, mut dec_rx) = mpsc::channel::<DecoderMsg>(256);
+    if decoder_on {
+        tokio::spawn(decoder::run(
+            cfg.decoder.path.clone(),
+            cfg.dsd_neo_args(),
+            cfg.decoder.api_port,
+            dec_tx,
+        ));
+    } else {
+        drop(dec_tx);
+    }
+
+    if !cfg.export.otlp_endpoint.is_empty() {
+        tokio::spawn(export::run_otlp(
+            cfg.export.otlp_endpoint.clone(),
+            Duration::from_secs(u64::from(cfg.export.otlp_interval_s)),
+            Arc::clone(&monitor),
+            events_tx.subscribe(),
+            start,
+        ));
+    }
+
+    let app = web::App::new(
+        Arc::clone(&monitor),
+        events_tx.clone(),
+        cfg.export.prometheus,
+    );
+    let listener = tokio::net::TcpListener::bind(&cfg.web.listen).await?;
+    tracing::info!(listen = %cfg.web.listen, station = %cfg.station.name, "web UI and API up");
+    let server = axum::serve(listener, web::router(app)).with_graceful_shutdown(shutdown_signal());
+    let server = tokio::spawn(async move { server.await });
+
+    let stdout_json = cfg.export.stdout_json;
+    let emit = |evs: Vec<Event>| {
+        for e in evs {
+            if stdout_json {
+                export::stdout_line(&e);
+            }
+            let _ = events_tx.send(e);
+        }
+    };
+    let lock = || {
+        monitor
+            .lock()
+            .map_err(|_| anyhow::anyhow!("monitor state poisoned"))
+    };
+
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let mut stats_tick = tokio::time::interval(Duration::from_secs(600));
+    let mut eof_at: Option<f64> = None;
+    let mut dec_open = decoder_on;
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            () = &mut shutdown => break,
+            Some(s) = state_rx.recv() => {
+                let evs = source_state(&mut *lock()?, &s, now_unix());
+                emit(evs);
+            }
+            Some(p) = pipe_rx.recv() => {
+                let now = now_unix();
+                let evs = {
+                    let mut m = lock()?;
+                    match p {
+                        PipeMsg::Rx(rx, t0) => rx.into_iter().flat_map(|e| m.on_rx(e, t0, now)).collect(),
+                        PipeMsg::Stats(s, t0) => { apply_stats(&mut m, &cfg, &s, t0, now); Vec::new() }
+                        PipeMsg::Eof => { eof_at = Some(now); Vec::new() }
+                    }
+                };
+                emit(evs);
+            }
+            msg = dec_rx.recv(), if dec_open => {
+                match msg {
+                    Some(msg) => {
+                        let evs = decoder_msg(&mut *lock()?, msg, now_unix());
+                        emit(evs);
+                    }
+                    None => dec_open = false,
+                }
+            }
+            _ = tick.tick() => {
+                let now = now_unix();
+                let evs = lock()?.tick(now);
+                emit(evs);
+                if exit_at_eof && eof_at.is_some_and(|t| now - t > monitor::DECODE_WAIT_S + 0.5) {
+                    break;
+                }
+            }
+            _ = stats_tick.tick() => {
+                let now = now_unix();
+                let dropped = counters.dropped_chunks.load(std::sync::atomic::Ordering::Relaxed);
+                let e = lock()?.stats_event(now).with("dropped_chunks", dropped);
+                emit(vec![e]);
+            }
+        }
+    }
+    server.abort();
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            s.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! { () = ctrl_c => {}, () = term => {} }
+}

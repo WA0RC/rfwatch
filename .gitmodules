@@ -1,0 +1,6 @@
+[submodule "upstream/dsd-neo"]
+	path = upstream/dsd-neo
+	url = https://github.com/arancormonk/dsd-neo.git
+[submodule "upstream/mbelib-neo"]
+	path = upstream/mbelib-neo
+	url = https://github.com/arancormonk/mbelib-neo.git

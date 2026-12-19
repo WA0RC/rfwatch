@@ -1,0 +1,16 @@
+[package]
+name = "rfwatch-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "RFWatch configuration model: TOML file plus RFWATCH_<SECTION>_<KEY> environment overrides"
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.21"
+toml = "1.1.2"
+
+[lints]
+workspace = true

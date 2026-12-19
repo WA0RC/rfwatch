@@ -1,0 +1,22 @@
+# Home test bed: ferro-2w, MMDVM simplex YSF hotspot on US-KCWide.
+# Simplex on 438.750 MHz; CW ID NZ0P every 10 min.
+
+[station]
+name = "ferro-2w"
+site = "home"
+callsign = "NZ0P"
+
+[sdr]
+device = "RFW-B"
+center_hz = 438_650_000
+gain_db = 0.0
+
+[channel]
+freq_hz = 438_750_000
+mode = "ysf"
+
+[export]
+otlp_endpoint = ""
+
+[web]
+listen = "0.0.0.0:8091"

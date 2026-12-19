@@ -1,0 +1,28 @@
+# KD0JWD DMR repeater (Motorola XPR 8300, BrandMeister), output 145.230 MHz.
+# MOTOTRBO repeaters can send an analog CW ID at a configured interval; the
+# learner finds out whether this one does and how often.
+# Use a 2 m band-pass filter on this dongle: the UHF transmitters next to it
+# can overload an RTL-SDR front end.
+
+[station]
+name = "KD0JWD"
+site = "wa0rc"
+callsign = "KD0JWD"
+
+[sdr]
+device = "RFW-DMR"
+center_hz = 145_130_000
+gain_db = 0.0
+
+[channel]
+freq_hz = 145_230_000
+mode = "dmr"
+
+[id]
+beacon = false              # MMDVM-style roaming beacons don't apply to the XPR
+
+[export]
+otlp_endpoint = "http://alloy:4318"
+
+[web]
+listen = "0.0.0.0:8091"

@@ -1,0 +1,64 @@
+# RFWatch
+
+[![䷼ AI-DECLARATION: copilot](https://img.shields.io/badge/䷼%20AI--DECLARATION-copilot-fee2e2?labelColor=fee2e2)](AI-DECLARATION.md)
+
+> **Built with AI.** Most of RFWatch's code, tests and docs were written by an AI agent
+> ([Hermes Agent](https://hermes-agent.nousresearch.com) running Claude) for the WA0RC
+> station team, and reviewed and merged by a person. See [AI-DECLARATION.md](AI-DECLARATION.md).
+
+**Receive-only, over-the-air monitor for amateur repeaters and hotspots.** One small container per
+RTL-SDR dongle listens to one station's output frequency and reports what actually went out on the
+air, independent of the station's own logs:
+
+- **Last heard on RF**: carriers, decoded DMR / D-Star / YSF / M17 calls (via [DSD-neo](https://github.com/arancormonk/dsd-neo)),
+  signal level, SNR and the transmitter's frequency offset.
+- **Station ID**: decodes CW IDs (and counts DMR roaming beacons), **learns the ID interval** from what it
+  hears, shows the next expected ID, and flags an overdue one.
+- **Exports**: one JSON line per event on stdout, OTLP/HTTP logs and metrics to a collector (Grafana
+  Alloy), and Prometheus text on `/metrics`.
+- **Web UI**: status, on air now, last heard, ID countdown, signal; live over SSE.
+
+It never transmits and never connects to BrandMeister, reflectors or any other network.
+
+## Quick start
+
+```sh
+# One-time: give each dongle a serial so containers can tell them apart.
+rtl_eeprom -d 0 -s RFW-A
+
+cp examples/home-dmr.toml config/a.toml        # set freq, callsign, device serial
+docker compose -f compose.example.yaml up -d rfwatch-a
+open http://127.0.0.1:8090
+```
+
+No radio yet? Replay a synthetic hotspot recording:
+
+```sh
+rfwatch --config examples/home-dmr.toml synth --out /tmp/demo.cu8 --seconds 300 --id-every 60
+RFWATCH_SDR_SOURCE=file RFWATCH_SDR_FILE=/tmp/demo.cu8 RFWATCH_DECODER_ENABLED=false \
+  rfwatch --config examples/home-dmr.toml run
+```
+
+## Configuration
+
+A TOML file (`/config/rfwatch.toml`), and every key can be overridden with
+`RFWATCH_<SECTION>_<KEY>` (e.g. `RFWATCH_SDR_GAIN_DB=8.7`, `RFWATCH_WEB_LISTEN=0.0.0.0:8090`).
+Annotated examples: [`examples/`](examples/). `rfwatch check-config` validates a file and prints the
+effective settings.
+
+## Documentation
+
+| Document | Content |
+|---|---|
+| [docs/requirements.md](docs/requirements.md) | Goal, requirements with status, out of scope |
+| [docs/architecture.md](docs/architecture.md) | Components, data flow, API, build |
+| [docs/data-format.md](docs/data-format.md) | Event fields, metrics, LogQL/PromQL examples |
+| [docs/host-prep.md](docs/host-prep.md) | Dongle serials, udev, DVB blacklist, placement near transmitters |
+| [docs/decisions.md](docs/decisions.md) | Design decisions and why |
+| [docs/methodology.md](docs/methodology.md) | Tracking, gates, testing |
+| [docs/ux.md](docs/ux.md) | Web UI design |
+
+## License
+
+GPL-3.0-or-later. The image bundles DSD-neo and mbelib-neo (GPL / ISC, see their `LICENSE` and
+`COPYRIGHT` files under `upstream/`) and Debian's `rtl-sdr`.

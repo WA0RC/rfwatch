@@ -1,0 +1,44 @@
+# Requirements
+
+**Goal:** know what a repeater or hotspot actually transmits, from an independent receiver, so a station that
+looks healthy in its own logs but is off the air, late with its ID, drifting or overloaded gets noticed.
+
+Status is against `main`: **done** (implemented and tested), **partial**, **planned**.
+
+## Functional
+
+| ID | Requirement | Phase | Status |
+|---|---|---|---|
+| FR-1 | One instance watches one channel with one RTL-SDR, selected by serial or index | 1 | done |
+| FR-2 | Configuration from TOML, every key overridable by `RFWATCH_<SECTION>_<KEY>`; path-addressed validation errors | 1 | done |
+| FR-3 | Detect carriers (noise-floor-relative squelch with hysteresis and hang time); report start, end, duration, level, SNR | 1 | done |
+| FR-4 | Measure the transmitter's frequency offset (CFO) per transmission | 1 | done |
+| FR-5 | Decode DMR (BS and MS), D-Star, YSF and M17 headers/IDs through DSD-neo and attach them to the transmission | 1 | partial: wired and unit-tested on synthetic API rows; not yet verified on real RF |
+| FR-6 | Decode CW IDs (auto pitch 400-1300 Hz, adaptive speed) and match the station callsign | 2 | done (synthetic) |
+| FR-7 | Count MMDVM DMR roaming beacons (short undecoded DMR carriers) as IDs | 2 | partial: heuristic, needs real-RF check |
+| FR-8 | Learn the ID interval per ID kind (median of regular gaps, tolerance from spread); tell periodic from activity-triggered IDs; next expected ID; overdue flag | 2 | done |
+| FR-9 | Allow a configured ID interval that overrides the learned one (both shown) | 2 | done |
+| FR-10 | Events as JSON lines on stdout, field names compatible with the station's `dstar-rf` parser | 1 | done |
+| FR-11 | OTLP/HTTP logs and metrics to a collector | 1 | done (unit-tested; not yet against Alloy) |
+| FR-12 | Prometheus text on `/metrics` | 1 | done |
+| FR-13 | Web UI: status bar, on air, last heard (paginated), ID countdown, signal, totals; live via SSE; phone layout as swipeable pages | 1 | done |
+| FR-14 | Read-only JSON API: `/api/v1/status`, `/api/v1/heard`, `/api/v1/events` (SSE) | 1 | done |
+| FR-15 | Replay `.cu8` IQ recordings (fixtures, demos) and synthesize test recordings | 1 | done |
+| FR-16 | Correlate with ground truth ("station should be on air"): FerroSpot feed, Loki query (dstar-mon), BrandMeister | 3 | planned |
+| FR-17 | Grafana board for several monitors side by side; alert rules | 3 | planned (lives in the observability repos) |
+
+## Non-functional
+
+| ID | Requirement | Status |
+|---|---|---|
+| NFR-1 | Receive only: never transmits, never connects to an amateur network | done (no TX code; DSD-neo built without SDR backends, fed audio only) |
+| NFR-2 | Non-root container, read-only root filesystem, no capabilities, no `--privileged` | done |
+| NFR-3 | Runs on a Wyse 5070 (J5005, no AVX) and on arm64 SBCs; two instances on one host | partial: amd64 image built; arm64 builds in CI |
+| NFR-4 | Survives dongle unplug, `rtl_tcp` or decoder crash: reconnect/restart with backoff, state shown in UI and metrics | done (code); unplug test on hardware pending |
+| NFR-5 | Low telemetry volume (the WA0RC site is on metered LTE): events per transmission, metrics every 30 s | done; to be measured |
+| NFR-6 | Event and metric names are a stable interface (dashboards and alerts depend on them) | process rule |
+
+## Out of scope (v1)
+
+Transmitting or interrogating a repeater; voice audio decoding or recording; trunked systems; wideband scanning
+of several channels per dongle; TLS for OTLP (the collector runs on the same host or LAN).

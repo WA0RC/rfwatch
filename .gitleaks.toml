@@ -1,0 +1,9 @@
+# Default rules, minus third-party sources: upstream/ holds the DSD-neo and
+# mbelib-neo submodules, whose test fixtures trip generic-api-key. A history
+# scan (`gitleaks git`) only sees the submodule pointers anyway.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "third-party submodules"
+paths = ['''(^|/)upstream/''']
