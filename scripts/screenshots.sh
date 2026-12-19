@@ -33,7 +33,7 @@ curl -fsS "http://127.0.0.1:$port/healthz" >/dev/null
 shot() { # name width height [--full-page]
   "$engine" run --rm --network host -v "$out:/out:Z" "$pw_img" \
     npx -y "playwright@${pw_ver}" screenshot --browser chromium --viewport-size "$2,$3" \
-    --wait-for-timeout 2500 ${4:-} "http://127.0.0.1:$port/" "/out/$1.png" >/dev/null
+    --wait-for-timeout 2500 ${4:+"$4"} "http://127.0.0.1:$port/" "/out/$1.png" >/dev/null
 }
 shot dashboard-desktop 1280 800
 shot dashboard-mobile 390 844

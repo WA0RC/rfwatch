@@ -53,6 +53,13 @@ export function target(e: RfEvent): string {
   return "";
 }
 
+export const KIND_LABEL: Record<string, string> = {
+  call: "call",
+  carrier: "carrier",
+  cw_id: "CW ID",
+  beacon: "beacon",
+};
+
 export const ID_MODE_LABEL: Record<string, string> = {
   learning: "learning",
   periodic: "periodic",

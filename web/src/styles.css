@@ -22,6 +22,7 @@
     --muted: #59636e;
     --ok: #1a7f37;
     --bad: #cf222e;
+    --warn: #9a6700;
     --accent: #0969da;
   }
 }
@@ -194,6 +195,11 @@ td.who {
 .kind.cw_id,
 .kind.beacon {
   color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  font-weight: 600;
+}
+.card.id.warn .big {
+  color: var(--warn);
 }
 .pager {
   display: flex;

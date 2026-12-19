@@ -59,6 +59,7 @@
 |---|---|
 | `GET /api/v1/status` | Snapshot (see `Monitor::status`) |
 | `GET /api/v1/heard?offset=&limit=` | Last-heard rows (rf_end/call events), newest first, limit ≤ 500 |
+| `GET /api/v1/signal` | Channel power and noise floor, 1 s samples, last 5 minutes (sparkline) |
 | `GET /api/v1/events` | SSE: `status` immediately and every second; `event` for each event; max 16 subscribers |
 | `GET /metrics` | Prometheus text (`export.prometheus`) |
 | `GET /healthz` | `ok` |

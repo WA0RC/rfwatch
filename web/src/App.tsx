@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { fetchJson, type HeardPage, type IdEstimate, type RfEvent, type Status } from "./api";
-import { ID_MODE_LABEL, fmtAgo, fmtClock, fmtCountdown, fmtDuration, fmtFreq, target, who } from "./format";
+import { ID_MODE_LABEL, KIND_LABEL, fmtAgo, fmtClock, fmtCountdown, fmtDuration, fmtFreq, target, who } from "./format";
 
 const PAGE = 15;
 const SPARK_POINTS = 300; // 5 min of 1 s status ticks
@@ -101,7 +101,9 @@ function OnAir({ s }: { s: Status }) {
 
 function IdCard({ kind, e }: { kind: string; e: IdEstimate }) {
   const label = kind === "cw" ? "CW ID" : kind === "beacon" ? "DMR beacon" : kind;
-  const state = e.overdue ? "bad" : e.mode === "learning" ? "" : "ok";
+  // Past due but within tolerance: amber, not green; overdue (beyond tolerance): red.
+  const late = e.expected_in_s !== null && e.expected_in_s <= -2;
+  const state = e.overdue ? "bad" : e.mode === "learning" ? "" : late ? "warn" : "ok";
   return (
     <section class={`card id ${state}`} aria-label={label}>
       <h2>{label}</h2>
@@ -135,7 +137,9 @@ function Sparkline({ data }: { data: Sample[] }) {
   if (vals.length < 2) return <div class="muted">collecting…</div>;
   const lo = Math.min(...vals) - 3;
   const hi = Math.max(...vals) + 3;
-  const x = (i: number) => (i / (SPARK_POINTS - 1)) * w;
+  // Newest sample at the right edge; a short history fills from the right.
+  const pad = SPARK_POINTS - data.length;
+  const x = (i: number) => ((pad + i) / (SPARK_POINTS - 1)) * w;
   const y = (v: number) => h - ((v - lo) / (hi - lo)) * h;
   const path = (k: keyof Sample) =>
     data
@@ -221,7 +225,7 @@ function Heard({ rows }: { rows: RfEvent[] }) {
                 <td class="who">{who(e)}</td>
                 {showTo && <td>{target(e)}</td>}
                 <td>
-                  <span class={`kind ${e.kind ?? e.event}`}>{e.kind ?? e.event}</span>
+                  <span class={`kind ${e.kind ?? e.event}`}>{KIND_LABEL[e.kind ?? e.event] ?? e.kind ?? e.event}</span>
                 </td>
                 <td class="num">{e.dur !== undefined ? `${e.dur.toFixed(1)} s` : ""}</td>
                 <td class="num">{e.snr_db !== undefined ? e.snr_db.toFixed(0) : ""}</td>
