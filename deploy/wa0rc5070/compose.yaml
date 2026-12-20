@@ -41,8 +41,12 @@ services:
       # Placeholder: the observability stack's Alloy OTLP/HTTP receiver. With
       # Alloy on the host network or a published port, use the docker0 address.
       RFWATCH_EXPORT_OTLP_ENDPOINT: ${ALLOY_OTLP_ENDPOINT:-http://172.17.0.1:4318}
+      # Analyze mode (decision 39): a local event log for `rfwatch analyze`,
+      # ~2 MB/week. Stays on the Wyse; nothing in it crosses the LTE link.
+      RFWATCH_RECORD_ENABLED: "true"
     volumes:
       - ./config/wa0rc-dstar.toml:/config/rfwatch.toml:ro   # = examples/wa0rc-dstar.toml
+      - ./data/dstar:/data                                  # owned by UID 1000
     ports:
       - "10.0.0.250:8090:8090"      # station LAN only (UI, /api, /metrics for the Wyse Prometheus)
 
@@ -52,7 +56,9 @@ services:
     environment:
       RFWATCH_CONFIG: /config/rfwatch.toml
       RFWATCH_EXPORT_OTLP_ENDPOINT: ${ALLOY_OTLP_ENDPOINT:-http://172.17.0.1:4318}
+      RFWATCH_RECORD_ENABLED: "true"
     volumes:
       - ./config/wa0rc-dmr.toml:/config/rfwatch.toml:ro     # = examples/wa0rc-dmr.toml
+      - ./data/dmr:/data                                    # owned by UID 1000
     ports:
       - "10.0.0.250:8091:8091"

@@ -863,6 +863,42 @@ impl Monitor {
         e
     }
 
+    /// Event labels of channel `ch` (tests build events with them).
+    #[cfg(test)]
+    #[must_use]
+    pub fn labels_of(&self, ch: usize) -> Labels {
+        self.channels[ch].labels.clone()
+    }
+
+    /// The event log's `stats` snapshot (decision 39): [`Monitor::stats_event`]
+    /// plus `record = true`, the ADC `clipped` count, the frequency correction
+    /// and per channel `power_dbfs`, `carrier`, `cfo_hz` and `airtime_s`. Only
+    /// the event log gets these; stdout and OTLP keep the 10-minute `stats` as it
+    /// was, so nothing new ships over a metered link.
+    pub fn record_snapshot(&self, now: f64) -> Event {
+        let mut e = self
+            .stats_event(now)
+            .with("record", true)
+            .with("clipped", self.sdr.clipped)
+            .with("ppm", i64::from(self.ppm))
+            .with("ppm_fine", self.ppm_fine);
+        let round1 = |v: Option<f32>| v.map(|x| (f64::from(x) * 10.0).round() / 10.0);
+        if let Some(Value::Object(per)) = e.fields.get_mut("channels") {
+            for c in &self.channels {
+                if let Some(Value::Object(o)) = per.get_mut(&c.name) {
+                    o.insert("power_dbfs".into(), json!(round1(c.rx.power_dbfs)));
+                    o.insert("carrier".into(), json!(c.rx.carrier));
+                    o.insert("cfo_hz".into(), json!(round1(c.rx.cfo_hz)));
+                    o.insert(
+                        "airtime_s".into(),
+                        json!((c.airtime_s * 10.0).round() / 10.0),
+                    );
+                }
+            }
+        }
+        e
+    }
+
     /// Last-heard rows of `sel`, newest first.
     pub fn history(
         &self,
@@ -2167,6 +2203,17 @@ mod tests {
             "single channel keeps the top-level fields"
         );
         assert_eq!(st["channels"]["t"]["transmissions"], 0);
+        assert!(st.get("ppm").is_none(), "stdout stats keep their field set");
+        let snap = m.record_snapshot(2.0);
+        assert_eq!(snap.event, "stats");
+        assert_eq!(snap.fields["record"], true);
+        assert!(snap.fields["channels"]["t"]["carrier"].is_boolean());
+        assert_eq!(snap.fields["channels"]["t"]["airtime_s"], 0.0);
+        assert_eq!(snap.fields["channels"]["t"]["transmissions"], 0);
+        assert_eq!(
+            (&snap.fields["ppm"], &snap.fields["ppm_fine"]),
+            (&json!(0), &json!(0.0))
+        );
         assert_eq!(m.status(2.0)["channel"], "t");
         assert_eq!(m.status(2.0)["channels"].as_array().unwrap().len(), 1);
     }

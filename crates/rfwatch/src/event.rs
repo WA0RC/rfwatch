@@ -100,6 +100,11 @@ impl From<u64> for Field {
         Field(Some(Value::from(v)))
     }
 }
+impl From<i64> for Field {
+    fn from(v: i64) -> Self {
+        Field(Some(Value::from(v)))
+    }
+}
 impl From<u32> for Field {
     fn from(v: u32) -> Self {
         Field(Some(Value::from(v)))

@@ -1,6 +1,7 @@
 //! RFWatch: receive-only over-the-air monitor for repeater and hotspot channels
 //! (one or several per SDR).
 
+mod analyze;
 mod calibrate;
 mod decoder;
 mod event;
@@ -10,6 +11,7 @@ mod idgap;
 mod monitor;
 mod pipeline;
 mod query;
+mod record;
 mod source;
 mod timefmt;
 mod web;
@@ -94,6 +96,43 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Characterise the channel(s) from the event log (`[record]`) or a running
+    /// instance, and recommend `[id]`, squelch and alert settings (decision 39).
+    /// Record for 1-2 weeks first; with less it says how many more days it needs.
+    Analyze {
+        /// Log directory (default: `record.dir`).
+        #[arg(long)]
+        dir: Option<String>,
+        /// A running instance, `http://host:port`: its `/api/v1/history` (what the
+        /// in-memory ring still holds).
+        #[arg(long)]
+        url: Option<String>,
+        /// With `--url`: fetch the instance's own analysis of its log
+        /// (`/api/v1/analysis`, a few kB) instead of its events.
+        #[arg(long, requires = "url")]
+        remote: bool,
+        /// Start of the window (RFC 3339 or Unix seconds).
+        #[arg(long, value_parser = parse_time_arg)]
+        since: Option<f64>,
+        /// End of the window (exclusive).
+        #[arg(long, value_parser = parse_time_arg)]
+        until: Option<f64>,
+        /// The last N days (instead of `--since`).
+        #[arg(long, conflicts_with = "since")]
+        days: Option<f64>,
+        /// Hours east of UTC for the hour-of-day and weekday profiles (e.g. -6).
+        #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+        utc_offset_h: i32,
+        /// Documented ID behaviour (`[[rule]]` tables) to compare with.
+        #[arg(long)]
+        rules: Option<String>,
+        /// Print the report as JSON (docs/data-format.md).
+        #[arg(long)]
+        json: bool,
+        /// Also write the JSON report to this file (e.g. /data/analysis.json).
+        #[arg(long)]
+        out: Option<String>,
+    },
     /// Write a synthetic hotspot recording (cu8) for this config's channel(s): a CW ID
     /// every `--id-every` seconds and a carrier between every other pair. For demos and tests.
     Synth {
@@ -114,6 +153,7 @@ enum Cmd {
     },
 }
 
+#[allow(clippy::too_many_lines)] // one arm per subcommand
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     tracing_subscriber::fmt()
@@ -187,6 +227,32 @@ fn main() -> anyhow::Result<()> {
             },
             json,
         ),
+        Cmd::Analyze {
+            dir,
+            url,
+            remote,
+            since,
+            until,
+            days,
+            utc_offset_h,
+            rules,
+            json,
+            out,
+        } => analyze::run(
+            &cfg,
+            &analyze::Opts {
+                dir,
+                url,
+                remote,
+                since,
+                until,
+                days,
+                utc_offset_h,
+                rules,
+                json,
+                out,
+            },
+        ),
         Cmd::Run { exit_at_eof } => {
             if path.is_none() {
                 tracing::warn!(config = %cli.config.display(), "config file not found; using defaults + environment");
@@ -197,6 +263,10 @@ fn main() -> anyhow::Result<()> {
                 .block_on(run(cfg, exit_at_eof))
         }
     }
+}
+
+fn parse_time_arg(s: &str) -> Result<f64, String> {
+    query::parse_time(s).ok_or_else(|| format!("'{s}' is not RFC 3339 or Unix seconds"))
 }
 
 /// The `synth` subcommand: one channel from the config, or several from `--channel`.
@@ -562,17 +632,33 @@ async fn run(cfg: Config, exit_at_eof: bool) -> anyhow::Result<()> {
         Arc::clone(&monitor),
         events_tx.clone(),
         cfg.export.prometheus,
-    );
+    )
+    .with_config(Arc::clone(&cfg));
     let listener = tokio::net::TcpListener::bind(&cfg.web.listen).await?;
     tracing::info!(listen = %cfg.web.listen, station = %cfg.station.name, channels = cfg.channels.len(), "web UI and API up");
     let server = axum::serve(listener, web::router(app)).with_graceful_shutdown(shutdown_signal());
     let server = tokio::spawn(async move { server.await });
 
+    // Durable event log for `rfwatch analyze` (decision 39).
+    let recorder = cfg.record.enabled.then(|| {
+        tracing::info!(dir = %cfg.record.dir, retention_days = cfg.record.retention_days, max_mb = cfg.record.max_mb, "recording events");
+        std::cell::RefCell::new(record::Recorder::new(record::RecordConfig::from_config(
+            &cfg.record,
+        )))
+    });
+    let flush_record = |now: f64| {
+        if let Some(r) = &recorder {
+            tokio::task::block_in_place(|| r.borrow_mut().flush(now));
+        }
+    };
     let stdout_json = cfg.export.stdout_json;
     let emit = |evs: Vec<Event>| {
         for e in evs {
             if stdout_json {
                 export::stdout_line(&e);
+            }
+            if let Some(r) = &recorder {
+                r.borrow_mut().push(&e);
             }
             let _ = events_tx.send(e);
         }
@@ -585,6 +671,11 @@ async fn run(cfg: Config, exit_at_eof: bool) -> anyhow::Result<()> {
 
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     let mut stats_tick = tokio::time::interval(Duration::from_secs(600));
+    let mut record_stats_tick =
+        tokio::time::interval(Duration::from_secs(u64::from(cfg.record.stats_interval_s)));
+    let mut record_flush_tick =
+        tokio::time::interval(Duration::from_secs(u64::from(cfg.record.flush_s)));
+    let recording = recorder.is_some();
     let mut eof_at: Option<f64> = None;
     let mut dec_open = !decoders.is_empty();
     let shutdown = shutdown_signal();
@@ -637,8 +728,18 @@ async fn run(cfg: Config, exit_at_eof: bool) -> anyhow::Result<()> {
                 let e = lock()?.stats_event(now).with("dropped_chunks", dropped);
                 emit(vec![e]);
             }
+            _ = record_stats_tick.tick(), if recording => {
+                let now = now_unix();
+                let dropped = counters.dropped_chunks.load(std::sync::atomic::Ordering::Relaxed);
+                let e = lock()?.record_snapshot(now).with("dropped_chunks", dropped);
+                if let Some(r) = &recorder {
+                    r.borrow_mut().push_snapshot(&e);
+                }
+            }
+            _ = record_flush_tick.tick(), if recording => flush_record(now_unix()),
         }
     }
+    flush_record(now_unix());
     server.abort();
     Ok(())
 }

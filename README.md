@@ -90,6 +90,26 @@ CFO readings include the dongle's own crystal error. `rfwatch calibrate --freq 1
 reference carrier (NOAA Weather Radio, a GPSDO-locked generator) and prints the `sdr.ppm` and `sdr.ppm_fine` to set; stop the instance
 using the dongle first ([host-prep.md](docs/host-prep.md#9-calibrate-sdrppm-against-a-known-carrier)).
 
+## Analyze mode: learn the channel, then set the alerts
+
+The thresholds out of the box (10-minute ID, 60 s grace, 3-minute stuck carrier, ±1.5 kHz CFO, 0.1 % clipping) are
+starting points. To fit them to a real channel, let RFWatch log for **1-2 weeks**, then ask it:
+
+```sh
+# On the monitor's host: a /data volume, and the log on
+RFWATCH_RECORD_ENABLED=true        # [record] enabled = true; files in /data/events, about 0.3-0.6 MB/day
+# ... a week or two later
+docker compose exec rfwatch-a rfwatch analyze --days 14 --utc-offset-h -6
+rfwatch analyze --url http://monitor:8090 --remote     # from elsewhere: the instance's own report, a few tens of kB
+rfwatch analyze --url http://monitor:8090              # no log yet: what the in-memory history holds
+```
+
+The report shows traffic by hour and weekday and every ID mechanism it finds (CW, callsign in decoded headers,
+beacons, periodic short carriers, courtesy tones), with timing and class. It checks Part 97.119(a) (an ID within 10
+minutes during a communication), lists anomalies, and gives a ready-to-paste `[id]`/squelch snippet and an alert
+values table. With under 7 days of data it says how many more days it needs. `--json` for scripts, `--out` to keep
+a copy. See decision 39 and [data-format.md](docs/data-format.md#rfwatch-analyze---json).
+
 ## Documentation
 
 | Document | Content |
@@ -97,7 +117,7 @@ using the dongle first ([host-prep.md](docs/host-prep.md#9-calibrate-sdrppm-agai
 | [docs/requirements.md](docs/requirements.md) | Goal, requirements with status, out of scope |
 | [docs/architecture.md](docs/architecture.md) | Components, data flow, API, build |
 | [docs/data-format.md](docs/data-format.md) | Event fields, metrics, LogQL/PromQL examples |
-| [docs/host-prep.md](docs/host-prep.md) | Dongle serials, udev, DVB blacklist, placement near transmitters, ppm calibration |
+| [docs/host-prep.md](docs/host-prep.md) | Dongle serials, udev, DVB blacklist, placement near transmitters, ppm calibration, event-log volume |
 | [docs/decisions.md](docs/decisions.md) | Design decisions and why |
 | [docs/methodology.md](docs/methodology.md) | Tracking, gates, testing |
 | [AGENTS.md](AGENTS.md) | Rules for AI agents working in this repo |

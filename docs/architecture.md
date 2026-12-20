@@ -191,6 +191,17 @@ decisions 17 and 28).
   no compression, so it is meant for a collector on the LAN. Batching and compression for a metered WAN belong to
   that collector ([telemetry budget](telemetry-budget.md), decision 35).
 
+- **Event log** (`record.rs`, `[record]`, decision 39): when enabled, the run loop queues every emitted event
+  except `rf_start` and the 10-minute `stats`, plus its own `Monitor::record_snapshot` every
+  `record.stats_interval_s`. It writes them every `record.flush_s` (one write and one `fdatasync` per UTC day's file
+  touched, through `block_in_place`) and once more on shutdown. Retention (`retention_days`) and the size cap
+  (`max_mb`) delete the oldest `events-*.ndjson` first. Errors warn once and drop the batch; the monitor carries on.
+- **Analysis** (`analyze/`): `rfwatch analyze` and `GET /api/v1/analysis`. Events from the log, `/api/v1/history` or
+  a test go through one pure function (`analyze::report::analyze`) into a `Report`, which renders as text with a
+  TOML snippet and an alert table, or as JSON. ID mechanisms are classed over the whole window. The 97.119(a) check
+  reuses the monitor's `IdGap` tracker, and the learner (`rfwatch-learn`) is run for comparison
+  ([data format](data-format.md#rfwatch-analyze---json)).
+
 ## HTTP API (read-only)
 
 | Route | Content |
@@ -203,6 +214,7 @@ decisions 17 and 28).
 | `GET /api/v1/ids?channel=` | Per ID kind (`cw`, `beacon`) of one channel: last, count, period (in force / learned / configured), next expected, overdue; for CW the last decode (text, wpm, pitch, match) |
 | `GET /api/v1/rf?n=&kind=&channel=` | Last, median and p95 of `cfo_hz`, `rssi_dbfs` and `snr_db` over one channel's last `n` transmissions (1-500, default 20), plus the configured `ppm` |
 | `GET /api/v1/events?channel=` | SSE: `status` of the channel immediately and every second; `event` for each of its events (`*`: every channel's events, the first channel's status); max 16 subscribers |
+| `GET /api/v1/analysis?days=` | `rfwatch analyze` on this instance's event log: `{report, text}` (404 with `[record]` off; decision 39) |
 | `GET /metrics` | Prometheus text (`export.prometheus`) |
 | `GET /healthz` | `ok` |
 | anything else | Embedded web UI (SPA fallback to `index.html`) |
