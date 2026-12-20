@@ -50,9 +50,16 @@ pub struct SdrStatus {
     /// Wall time minus stream time since the stream started (grows when samples are dropped).
     pub stream_lag_s: f64,
     pub message: Option<String>,
-    /// Tuner named in the `rtl_tcp` greeting (`R820T`, `R828D`, `E4000`, ...); `None` before
-    /// the first connection and for file sources.
+    /// Tuner named in the `rtl_tcp` greeting (`R820T`, `R828D`, `E4000`, ...), or the
+    /// SoapySDR hardware key (`RSPdx`, `HackRF One`, ...); `None` before the first
+    /// connection and for file sources.
     pub tuner: Option<String>,
+    /// SoapySDR driver key (`sdrplay`, `hackrf`, ...); `None` for `rtl_tcp` and files.
+    pub driver: Option<String>,
+    /// SoapySDR RX antenna in use; `None` for `rtl_tcp` and files.
+    pub antenna: Option<String>,
+    /// IQ format the Soapy helper streams (`cs16`, ...); `None` for `rtl_tcp` and files.
+    pub iq_format: Option<String>,
     /// `sdr.gain_db` as configured (`None` = AGC).
     pub gain_requested_db: Option<f32>,
     /// Gain sent to the tuner: the nearest step it supports (`None` = AGC or not connected).
@@ -663,7 +670,7 @@ impl Monitor {
         if let Some(db) = self.sdr.gain_db {
             m.push(g(
                 "rfwatch_sdr_gain_db",
-                "Tuner gain in use (nearest step the tuner supports)",
+                "Tuner gain in use (nearest step the tuner supports; Soapy: driver-reported overall gain)",
                 f64::from(db),
             ));
         }

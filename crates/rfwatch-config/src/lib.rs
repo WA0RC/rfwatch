@@ -78,6 +78,57 @@ pub enum SourceKind {
     RtlTcp,
     /// Replay an IQ capture (`.cu8` as written by `rtl_sdr`, or `.cs8`/`.cs16`/`.cf32`).
     File,
+    /// Any SoapySDR device (`HackRF`, SDRplay, Airspy, ...) through the supervised
+    /// `rfwatch-soapy-rx` helper, which only ever opens an RX stream (decision 24).
+    Soapy,
+}
+
+/// What a source can do, checked at config time. The device itself is checked
+/// again when it opens (`rtl_tcp` snaps the gain to the tuner; the Soapy helper
+/// reports the rate, gain and format it actually runs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceLimits {
+    /// Shown in validation messages.
+    pub hardware: &'static str,
+    /// Accepted `sdr.sample_rate` ranges (it must also be a multiple of [`AUDIO_RATE`]).
+    pub sample_rates: &'static [std::ops::RangeInclusive<u32>],
+    /// Accepted `channel.freq_hz`.
+    pub freq_hz: std::ops::RangeInclusive<u64>,
+    /// Accepted `sdr.gain_db`; `None` = the source has no gain.
+    pub gain_db: Option<std::ops::RangeInclusive<f32>>,
+}
+
+/// Rates the DSP chain is sized for when the hardware imposes no tighter limit:
+/// 48 kS/s up to 61.44 MS/s (PlutoSDR's maximum).
+#[allow(clippy::single_range_in_vec_init)] // a list of ranges with one entry, not a Vec of numbers
+const GENERIC_RATES: &[std::ops::RangeInclusive<u32>] = &[48_000..=61_440_000];
+
+impl SourceKind {
+    #[must_use]
+    pub fn limits(self) -> SourceLimits {
+        match self {
+            Self::RtlTcp => SourceLimits {
+                hardware: "RTL2832U",
+                sample_rates: &[225_001..=300_000, 900_001..=3_200_000],
+                freq_hz: 24_000_000..=1_766_000_000,
+                gain_db: Some(GAIN_DB_RANGE),
+            },
+            // Captures from any SDR; the file carries no gain.
+            Self::File => SourceLimits {
+                hardware: "file replay",
+                sample_rates: GENERIC_RATES,
+                freq_hz: 1_000_000..=6_000_000_000,
+                gain_db: None,
+            },
+            // A wide sanity range; the helper checks the device's own ranges when it opens.
+            Self::Soapy => SourceLimits {
+                hardware: "SoapySDR",
+                sample_rates: GENERIC_RATES,
+                freq_hz: 1_000_000..=6_000_000_000,
+                gain_db: Some(-20.0..=100.0),
+            },
+        }
+    }
 }
 
 /// Sample format of an IQ file (interleaved I/Q, little-endian for 16/32-bit).
@@ -131,18 +182,37 @@ pub struct Sdr {
     /// Tuner centre frequency. Keep it 50-200 kHz away from the channel so the
     /// dongle's DC spike and LO leakage stay off the channel.
     pub center_hz: u64,
-    /// Must be a multiple of 48 kHz inside the RTL2832U's usable ranges.
+    /// Must be a multiple of 48 kHz inside the source's ranges ([`SourceKind::limits`]).
     pub sample_rate: u32,
     /// Fixed tuner gain in dB; `None` = tuner AGC (not recommended near transmitters).
-    /// Checked against [`GAIN_DB_RANGE`] here; once `rtl_tcp` reports the tuner, it is
-    /// snapped to the nearest step that tuner supports.
+    /// For `rtl_tcp`, checked against [`GAIN_DB_RANGE`] here; once `rtl_tcp` reports the
+    /// tuner, it is snapped to the nearest step that tuner supports. For `soapy`, the
+    /// overall gain (the driver distributes it), clamped to the device's range.
     pub gain_db: Option<f32>,
     /// Crystal correction in ppm.
     pub ppm: i32,
     /// Power the antenna port (bias tee, e.g. RTL-SDR Blog V3/V4) for an LNA or
     /// active antenna. Off unless set: `rtl_tcp -T` and command 0x0e are only
-    /// sent when this is true.
+    /// sent when this is true. `rtl_tcp` only; for `soapy`, use the driver's setting
+    /// in `settings` (e.g. `biastee` for rtlsdr, `bias_tx` for hackrf).
     pub bias_tee: bool,
+    /// SoapySDR device string for `source = "soapy"`, e.g. `driver=hackrf,serial=...`
+    /// or `driver=sdrplay`. Empty = the first device SoapySDR finds.
+    pub args: String,
+    /// SoapySDR RX antenna port (e.g. `Antenna A` on an RSPdx). Empty = driver default.
+    pub antenna: String,
+    /// Per-element gains in dB for `soapy` (e.g. `{ LNA = 16, VGA = 20 }` on a
+    /// `HackRF`). When set, `gain_db` is not sent. Element names are the driver's.
+    pub gains: BTreeMap<String, f32>,
+    /// Analog bandwidth for `soapy`; 0 = driver default.
+    pub bandwidth_hz: u32,
+    /// IQ format the `soapy` helper streams; unset = the device's native format if
+    /// RFWatch reads it, else cs16, else cf32.
+    pub stream_format: Option<FileFormat>,
+    /// Driver settings for `soapy` (`writeSetting`), e.g. `{ biastee = "true" }`.
+    pub settings: BTreeMap<String, String>,
+    /// The SoapySDR helper program.
+    pub soapy_path: String,
 }
 
 /// Accepted `sdr.gain_db` range: covers every librtlsdr tuner table (FC0012/FC0013
@@ -156,7 +226,84 @@ impl Sdr {
         self.file_format
             .or_else(|| FileFormat::from_path(&self.file))
     }
+
+    /// Checks for `source = "soapy"`. Device ranges (rate, gain, antenna names,
+    /// gain elements) are checked by the helper when the device opens.
+    fn validate_soapy(&self, bad: &mut impl FnMut(&str, String)) {
+        let name_ok = |k: &str| {
+            !k.is_empty()
+                && k.len() <= 32
+                && k.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))
+        };
+        if self.soapy_path.is_empty() {
+            bad(
+                "sdr.soapy_path",
+                "required when sdr.source = \"soapy\"".into(),
+            );
+        }
+        if self.args.len() > 256 || self.args.chars().any(char::is_control) {
+            bad(
+                "sdr.args",
+                "a SoapySDR device string (key=value,...), at most 256 characters".into(),
+            );
+        }
+        if self.antenna.len() > 64 || self.antenna.chars().any(char::is_control) {
+            bad(
+                "sdr.antenna",
+                "an antenna name, at most 64 characters".into(),
+            );
+        }
+        if self.gains.len() > MAX_SOAPY_PAIRS {
+            bad(
+                "sdr.gains",
+                format!("at most {MAX_SOAPY_PAIRS} gain elements"),
+            );
+        }
+        for (k, v) in &self.gains {
+            if !name_ok(k) {
+                bad(
+                    "sdr.gains",
+                    format!("'{k}' is not a gain element name (letters, digits, '_', '-', '.')"),
+                );
+            }
+            if !(-50.0..=150.0).contains(v) {
+                bad("sdr.gains", format!("{k} = {v} is outside -50..150 dB"));
+            }
+        }
+        if self.settings.len() > MAX_SOAPY_PAIRS {
+            bad(
+                "sdr.settings",
+                format!("at most {MAX_SOAPY_PAIRS} settings"),
+            );
+        }
+        for (k, v) in &self.settings {
+            if !name_ok(k) || v.len() > 64 || v.chars().any(char::is_control) {
+                bad(
+                    "sdr.settings",
+                    format!(
+                        "'{k}': names use letters, digits, '_', '-', '.'; values at most 64 characters"
+                    ),
+                );
+            }
+        }
+        if self.bandwidth_hz != 0 && !(10_000..=100_000_000).contains(&self.bandwidth_hz) {
+            bad(
+                "sdr.bandwidth_hz",
+                "0 (driver default) or 10000-100000000".into(),
+            );
+        }
+        if self.bias_tee {
+            bad(
+                "sdr.bias_tee",
+                "rtl_tcp only; for soapy set the driver's setting in sdr.settings (e.g. biastee = \"true\" for rtlsdr, bias_tx = \"true\" for hackrf)".into(),
+            );
+        }
+    }
 }
+
+/// Most `sdr.gains` / `sdr.settings` entries (the helper's limit).
+pub const MAX_SOAPY_PAIRS: usize = 16;
 
 impl Default for Sdr {
     fn default() -> Self {
@@ -174,6 +321,13 @@ impl Default for Sdr {
             gain_db: Some(10.0),
             ppm: 0,
             bias_tee: false,
+            args: String::new(),
+            antenna: String::new(),
+            gains: BTreeMap::new(),
+            bandwidth_hz: 0,
+            stream_format: None,
+            settings: BTreeMap::new(),
+            soapy_path: "rfwatch-soapy-rx".into(),
         }
     }
 }
@@ -459,11 +613,21 @@ impl Config {
             );
         }
 
+        let limits = self.sdr.source.limits();
         let rate = self.sdr.sample_rate;
-        if !((225_001..=300_000).contains(&rate) || (900_001..=3_200_000).contains(&rate)) {
+        if !limits.sample_rates.iter().any(|r| r.contains(&rate)) {
+            let ranges: Vec<String> = limits
+                .sample_rates
+                .iter()
+                .map(|r| format!("{}-{}", r.start(), r.end()))
+                .collect();
             bad(
                 "sdr.sample_rate",
-                format!("{rate} is outside the RTL2832U ranges 225001-300000 and 900001-3200000"),
+                format!(
+                    "{rate} is outside the {} range(s) {}",
+                    limits.hardware,
+                    ranges.join(" and ")
+                ),
             );
         }
         if !rate.is_multiple_of(AUDIO_RATE) {
@@ -472,15 +636,16 @@ impl Config {
                 format!("{rate} must be a multiple of {AUDIO_RATE} (e.g. 960000 or 1152000)"),
             );
         }
-        if let Some(g) = self.sdr.gain_db
-            && !GAIN_DB_RANGE.contains(&g)
+        if let (Some(g), Some(range)) = (self.sdr.gain_db, &limits.gain_db)
+            && !range.contains(&g)
         {
             bad(
                 "sdr.gain_db",
                 format!(
-                    "{g} is outside {}..{} dB",
-                    GAIN_DB_RANGE.start(),
-                    GAIN_DB_RANGE.end()
+                    "{g} is outside {}..{} dB for {}",
+                    range.start(),
+                    range.end(),
+                    limits.hardware
                 ),
             );
         }
@@ -521,12 +686,13 @@ impl Config {
                     );
                 }
             }
+            SourceKind::Soapy => self.sdr.validate_soapy(&mut bad),
         }
 
         let f = self.channel.freq_hz;
-        if (24_000_000..=1_766_000_000).contains(&f) {
+        if limits.freq_hz.contains(&f) {
             let offset = f.abs_diff(self.sdr.center_hz);
-            let usable = u64::from(rate) / 2 - u64::from(self.channel.bandwidth_hz);
+            let usable = (u64::from(rate) / 2).saturating_sub(u64::from(self.channel.bandwidth_hz));
             if offset > usable {
                 bad(
                     "sdr.center_hz",
@@ -538,7 +704,12 @@ impl Config {
         } else {
             bad(
                 "channel.freq_hz",
-                format!("{f} is outside the R820T range 24-1766 MHz (or not set)"),
+                format!(
+                    "{f} is outside the {} range {}-{} MHz (or not set)",
+                    limits.hardware,
+                    limits.freq_hz.start() / 1_000_000,
+                    limits.freq_hz.end() / 1_000_000
+                ),
             );
         }
         if !(6_250..=25_000).contains(&self.channel.bandwidth_hz) {
@@ -631,6 +802,60 @@ impl Config {
         if self.sdr.bias_tee {
             a.push("-T".into());
         }
+        a
+    }
+
+    /// Arguments for `rfwatch-soapy-rx` (`source = "soapy"`). Each value is one argv
+    /// entry (no shell). `gains` replaces `gain_db`; neither = AGC.
+    #[must_use]
+    pub fn soapy_args(&self) -> Vec<String> {
+        let s = &self.sdr;
+        let mut a = vec![
+            "--args".into(),
+            s.args.clone(),
+            "--rate".into(),
+            s.sample_rate.to_string(),
+            "--freq".into(),
+            s.center_hz.to_string(),
+        ];
+        if s.ppm != 0 {
+            a.push("--ppm".into());
+            a.push(s.ppm.to_string());
+        }
+        if s.gains.is_empty() {
+            if let Some(g) = s.gain_db {
+                a.push("--gain".into());
+                a.push(format!("{g}"));
+            }
+        } else {
+            for (k, v) in &s.gains {
+                a.push("--gain-element".into());
+                a.push(format!("{k}={v}"));
+            }
+        }
+        if !s.antenna.is_empty() {
+            a.push("--antenna".into());
+            a.push(s.antenna.clone());
+        }
+        if s.bandwidth_hz != 0 {
+            a.push("--bandwidth".into());
+            a.push(s.bandwidth_hz.to_string());
+        }
+        for (k, v) in &s.settings {
+            a.push("--setting".into());
+            a.push(format!("{k}={v}"));
+        }
+        a.push("--format".into());
+        a.push(
+            match s.stream_format {
+                None => "auto",
+                Some(FileFormat::Cu8) => "cu8",
+                Some(FileFormat::Cs8) => "cs8",
+                Some(FileFormat::Cs16) => "cs16",
+                Some(FileFormat::Cf32) => "cf32",
+            }
+            .into(),
+        );
         a
     }
 
@@ -745,6 +970,7 @@ mode = "dmr"
             "home-ysf.toml",
             "wa0rc-dstar.toml",
             "wa0rc-dmr.toml",
+            "soapy-rspdx.toml",
         ] {
             let p = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../examples")
@@ -883,5 +1109,163 @@ mode = "dmr"
         assert_eq!(t.rtl_tcp_args().last().map(String::as_str), Some("-T"));
         let d = c.dsd_neo_args().join(" ");
         assert_eq!(d, "-i udp:127.0.0.1:7355 -s 48000 -o null --api 9911 -fs");
+    }
+
+    const SOAPY: &str = r#"
+[station]
+name = "rspdx"
+[sdr]
+source = "soapy"
+args = "driver=sdrplay,serial=24070C4D06"
+antenna = "Antenna B"
+sample_rate = 2_016_000
+center_hz = 433_550_000
+ppm = 1
+bandwidth_hz = 600_000
+gains = { IFGR = 40, RFGR = 4 }
+settings = { rfnotch_ctrl = "false" }
+stream_format = "cs16"
+[channel]
+freq_hz = 433_650_000
+mode = "dmr"
+"#;
+
+    #[test]
+    fn soapy_config_and_helper_args() {
+        let c = Config::from_parts(SOAPY, &env(&[])).unwrap();
+        assert_eq!(c.sdr.source, SourceKind::Soapy);
+        assert_eq!(c.sdr.gains.get("IFGR"), Some(&40.0));
+        assert_eq!(c.sdr.soapy_path, "rfwatch-soapy-rx");
+        // gains replace gain_db (default 10); BTreeMap order keeps argv stable.
+        assert_eq!(
+            c.soapy_args(),
+            [
+                "--args",
+                "driver=sdrplay,serial=24070C4D06",
+                "--rate",
+                "2016000",
+                "--freq",
+                "433550000",
+                "--ppm",
+                "1",
+                "--gain-element",
+                "IFGR=40",
+                "--gain-element",
+                "RFGR=4",
+                "--antenna",
+                "Antenna B",
+                "--bandwidth",
+                "600000",
+                "--setting",
+                "rfnotch_ctrl=false",
+                "--format",
+                "cs16",
+            ]
+        );
+        // Minimal: overall gain, native format, no antenna/bandwidth/ppm.
+        let m = Config::from_parts(
+            "[sdr]\nsource = \"soapy\"\nargs = \"driver=hackrf\"\nsample_rate = 2_400_000\ngain_db = 32.5\n[channel]\nfreq_hz = 438_750_000\n",
+            &env(&[]),
+        )
+        .unwrap();
+        assert_eq!(
+            m.soapy_args().join(" "),
+            "--args driver=hackrf --rate 2400000 --freq 438650000 --gain 32.5 --format auto"
+        );
+        // Env overrides reach scalar soapy keys.
+        let e = Config::from_parts(
+            SOAPY,
+            &env(&[
+                ("RFWATCH_SDR_ARGS", "driver=hackrf"),
+                ("RFWATCH_SDR_STREAM_FORMAT", "cs8"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(e.sdr.args, "driver=hackrf");
+        assert_eq!(e.sdr.stream_format, Some(FileFormat::Cs8));
+    }
+
+    #[test]
+    fn rate_limits_are_per_source() {
+        // 2.016 MS/s and 10.08 MS/s: fine for soapy and file, 10.08 is not an RTL rate.
+        for (source, rate, ok) in [
+            ("rtl_tcp", "2016000", true),
+            ("rtl_tcp", "10080000", false),
+            ("rtl_tcp", "480000", false),
+            ("soapy", "10080000", true),
+            ("soapy", "480000", true),
+            ("soapy", "62000000", false),
+            ("soapy", "2000000", false), // not a multiple of 48 kHz
+        ] {
+            let r = Config::from_parts(
+                "[channel]\nfreq_hz = 433650000\n",
+                &env(&[
+                    ("RFWATCH_SDR_SOURCE", source),
+                    ("RFWATCH_SDR_SAMPLE_RATE", rate),
+                ]),
+            );
+            assert_eq!(r.is_ok(), ok, "{source} {rate}: {r:?}");
+            if let Err(Error::Invalid(p)) = r {
+                assert!(p.iter().all(|x| x.path == "sdr.sample_rate"), "{p:?}");
+            }
+        }
+        let file = Config::from_parts(
+            "[channel]\nfreq_hz = 433650000\n",
+            &env(&[
+                ("RFWATCH_SDR_SOURCE", "file"),
+                ("RFWATCH_SDR_FILE", "hackrf.cs8"),
+                ("RFWATCH_SDR_SAMPLE_RATE", "10080000"),
+            ]),
+        );
+        assert!(file.is_ok(), "{file:?}");
+        // Gain and frequency limits follow the source too.
+        let soapy = |k: &str, v: &str| {
+            Config::from_parts(
+                "[sdr]\nsource = \"soapy\"\n[channel]\nfreq_hz = 433650000\n",
+                &env(&[(k, v)]),
+            )
+        };
+        assert!(soapy("RFWATCH_SDR_GAIN_DB", "70").is_ok());
+        assert!(Config::from_parts(HOME_DMR, &env(&[("RFWATCH_SDR_GAIN_DB", "70")])).is_err());
+        assert!(soapy("RFWATCH_SDR_GAIN_DB", "101").is_err());
+        assert!(soapy("RFWATCH_CHANNEL_FREQ_HZ", "2400000000").is_ok());
+        assert!(
+            Config::from_parts(HOME_DMR, &env(&[("RFWATCH_CHANNEL_FREQ_HZ", "2400000000")]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn soapy_problems_are_path_addressed() {
+        let bad = |extra: &str| {
+            let text =
+                format!("[sdr]\nsource = \"soapy\"\n{extra}\n[channel]\nfreq_hz = 433650000\n");
+            match Config::from_parts(&text, &env(&[])) {
+                Err(Error::Invalid(p)) => p.into_iter().map(|x| x.path).collect::<Vec<_>>(),
+                other => panic!("{extra}: {other:?}"),
+            }
+        };
+        assert_eq!(bad("bias_tee = true"), ["sdr.bias_tee"]);
+        assert_eq!(bad("gains = { \"L NA\" = 3 }"), ["sdr.gains"]);
+        assert_eq!(bad("gains = { LNA = 200 }"), ["sdr.gains"]);
+        assert_eq!(bad("settings = { biastee = \"a\\nb\" }"), ["sdr.settings"]);
+        assert_eq!(bad("bandwidth_hz = 5"), ["sdr.bandwidth_hz"]);
+        assert_eq!(bad("soapy_path = \"\""), ["sdr.soapy_path"]);
+        assert_eq!(bad("antenna = \"A\\u0007\""), ["sdr.antenna"]);
+        // rtl_tcp-only keys are not checked for soapy (and vice versa).
+        assert!(
+            Config::from_parts(
+                "[sdr]\nsource = \"soapy\"\ndevice = \"\"\nrtl_tcp = \"x\"\n[channel]\nfreq_hz = 433650000\n",
+                &env(&[])
+            )
+            .is_ok()
+        );
+        assert!(
+            Config::from_parts(
+                "[sdr]\ngains = { \"L NA\" = 300 }\n[channel]\nfreq_hz = 433650000\n",
+                &env(&[])
+            )
+            .is_ok()
+        );
     }
 }

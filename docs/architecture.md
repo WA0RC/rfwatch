@@ -3,6 +3,7 @@
 ```
                      ┌──────────────────────── rfwatch container (one per dongle) ────────────────────────┐
  RTL-SDR ──USB──▶ rtl_tcp (child) ──TCP──▶ source ──IQ chunks──▶ DSP thread (rfwatch-dsp Receiver)
+ or any SoapySDR device ──USB──▶ rfwatch-soapy-rx (child, RX only) ──stdout──▶ source
                      │                                             │  mixer → FIR decimators → 48 kHz channel
                      │                                             │  power/noise floor/carrier detector
                      │                                             │  FM discriminator → CFO, CW tone + Morse
@@ -28,6 +29,7 @@
 | `crates/rfwatch` | The service: sources, DSP thread, decoder supervisor, `Monitor`, ground-truth client and correlator, exporters, web server, CLI |
 | `web/` | Preact UI, embedded into the binary at build time (`rust-embed`) |
 | `upstream/` | DSD-neo and mbelib-neo submodules, built into the image |
+| `helpers/soapy-rx` | `rfwatch-soapy-rx`, the receive-only SoapySDR helper (C, against Debian's `libsoapysdr0.8`; decision 24), built into the image |
 
 ## Data flow details
 
@@ -35,7 +37,8 @@ One channel per instance today; several channels per dongle are designed in [mul
 
 
 - **Source**: `rtl_tcp` client (12-byte greeting, then tuning commands: sample rate, frequency, ppm, gain mode/gain,
-  AGC off; always cu8), or IQ file replay (optionally paced in real time at `sample_rate` × bytes per sample).
+  AGC off; always cu8), the SoapySDR helper's stdout (see below; cu8, cs8, cs16 or cf32 as its header says), or IQ
+  file replay (optionally paced in real time at `sample_rate` × bytes per sample).
   Chunks of up to 32 KiB, always whole samples, go into a bounded channel tagged with their `IqFormat`; a full
   channel drops the chunk and counts it (`dropped_chunks` in the `stats` event). Each (re)connect sends a `Reset` with
   the wall-clock time of stream second 0.
@@ -44,8 +47,22 @@ One channel per instance today; several channels per dongle are designed in [mul
   `Complex32` once (full scale = 1.0 per component, so dBFS readings match across formats). Clipped component:
   cu8 code 0 or 255; cs8 -128 or 127; cs16 \|x\| ≥ 32440 (99 % of full scale, just under the top code of a
   left-justified 12/14/16-bit ADC); cf32 \|x\| ≥ 1.0 or NaN. `rfwatch_adc_clip_ratio` is clipped components /
-  (2 × samples) for every format. A file's format is `sdr.file_format`, or inferred from the extension. Sample-rate
-  limits are still the RTL2832U's, in `Config::validate`; per-source capabilities come with SoapySDR (#20, #21).
+  (2 × samples) for every format. A file's format is `sdr.file_format`, or inferred from the extension.
+- **Source limits** (`SourceKind::limits`, decision 24): `Config::validate` checks `sdr.sample_rate`,
+  `channel.freq_hz` and `sdr.gain_db` against the configured source. `rtl_tcp`: the RTL2832U rate ranges
+  (225-300 kS/s, 0.9-3.2 MS/s), 24-1766 MHz, -10..50 dB. `soapy`: 48 kS/s-61.44 MS/s, 1 MHz-6 GHz,
+  -20..100 dB (overall gain), with the device's own ranges checked by the helper when it opens. `file`: 48 kS/s-61.44 MS/s,
+  1 MHz-6 GHz. Every source still needs a multiple of 48 kHz (integer decimators; no fractional resampler yet, #20).
+- **SoapySDR helper** (`rfwatch-soapy-rx`, `helpers/soapy-rx`): RFWatch starts it with arguments from
+  `Config::soapy_args` (`rfwatch soapy-args` prints them): device string, rate, centre, ppm (if the device supports
+  correction), overall gain or per-element `sdr.gains` (neither = AGC), antenna, bandwidth, driver settings and
+  format. The helper applies them to RX channel 0, sets up one RX stream (the only stream API it uses, NFR-1),
+  writes a header line `RFWSOAPY1\tformat=…\tfull_scale=…\tdriver=…\thardware=…\trate=…\tfreq=…\tgain=…\tantenna=…\tbandwidth=…`,
+  then raw IQ. Format: `sdr.stream_format`, or the device's native one if it is cu8/cs8/cs16/cf32, else cs16, else
+  cf32. A narrower native cs16 (12-bit, full scale 2048) is shifted left to 16-bit full scale, so clipping and dBFS
+  mean the same as on other devices. RFWatch checks the header against the config (rate within 0.5 S/s, format if
+  pinned) and stays down with a message if it doesn't match. The header fills the status `sdr` block (`tuner` = Soapy
+  hardware key, `driver`, `antenna`, `iq_format`, `gain_db`). Helper logs go to RFWatch's stderr.
 - **Receiver**: the channel is shifted to 0 Hz and decimated in stages (factors 5/4/3/2) to 48 kHz; the last stage
   is the channel filter (`channel.bandwidth_hz`). Power is measured per 10 ms block. The noise floor follows drops
   quickly, rises about 3 dB per minute, and is frozen during carriers. A carrier opens at `squelch_db` above the
@@ -106,9 +123,12 @@ query endpoints are in [data-format.md](data-format.md#query-api).
 
 ## Processes and supervision
 
-`tini` is PID 1 and runs `rfwatch`, which supervises its two helpers with exponential backoff (1 s → 60 s):
-`rtl_tcp` (when `sdr.run_rtl_tcp`) and DSD-neo (when the decoder is enabled for a digital mode). Children are
-killed when RFWatch exits.
+`tini` is PID 1 and runs `rfwatch`, which supervises its helpers with exponential backoff (1 s → 60 s):
+`rtl_tcp` (when `sdr.run_rtl_tcp`) or `rfwatch-soapy-rx` (`sdr.source = "soapy"`; 1 s → 30 s, reset after a minute
+of streaming), and DSD-neo (when the decoder is enabled for a digital mode). The Soapy helper is restarted when it
+exits (unplug: `readStream` fails, exit 3), sends no IQ for 5 s, or never sends its header (20 s, enough for
+slow device opens). On a stop, RFWatch closes the pipe first, so the helper hits EPIPE and closes the device
+cleanly, and kills it after 3 s if it hangs. Children are killed when RFWatch exits.
 
 On each `rtl_tcp` connection RFWatch reads the greeting (tuner type, gain count), snaps `sdr.gain_db` to the
 nearest step in librtlsdr's table for that tuner, logs requested and effective gain, and reports both in the status
@@ -118,7 +138,9 @@ sent only when `sdr.bias_tee = true`.
 ## Build and CI
 
 - Image stages: web (Node) → rust (cross-compiled with `tonistiigi/xx`, `cargo auditable`) → dsdneo (CMake/Ninja,
-  headless, no SDR or audio backends) → runtime (Debian trixie slim, `rtl-sdr`, `tini`, non-root UID 1000).
+  headless, no SDR or audio backends) → soapyrx (`rfwatch-soapy-rx`, `-O2` without `-march`, RX-only check on
+  source and linked symbols) → runtime (Debian trixie slim, `rtl-sdr`, `libsoapysdr0.8` with the rtlsdr, hackrf
+  and airspy modules, `tini`, non-root UID 1000).
 - CI (`.github/workflows/ci.yml`): Rust fmt/clippy/test + end-to-end replay, cargo-deny, web lint/typecheck/test/
   build/audit, actionlint/hadolint/shellcheck, gitleaks, image build + smoke test, aggregated as `CI OK`.
 - Portability (NFR-3): DSD-neo and mbelib-neo build without `-march/-mcpu=native` (decision 14), and both image

@@ -88,6 +88,10 @@ jobs:
           dockerfile: Dockerfile
       - name: shellcheck
         run: shellcheck scripts/*.sh
+      # NFR-1: the SoapySDR helper only ever opens an RX stream (source check;
+      # the image build also checks the linked symbols).
+      - name: Soapy helper is receive-only
+        run: scripts/check-soapy-rx-only.sh
 
   gitleaks:
     name: Secret scan (gitleaks)
@@ -146,7 +150,7 @@ jobs:
             # HEAD is the PR merge commit; HEAD^1 is the base branch.
             changed=$(git diff --name-only HEAD^1 HEAD)
             echo "$changed"
-            if echo "$changed" | grep -Eq '^(Dockerfile|\.dockerignore|upstream/|scripts/arm64-check\.sh|\.github/workflows/ci\.yml)'; then
+            if echo "$changed" | grep -Eq '^(Dockerfile|\.dockerignore|upstream/|helpers/|scripts/check-soapy-rx-only\.sh|scripts/arm64-check\.sh|\.github/workflows/ci\.yml)'; then
               run=true
             fi
           fi
@@ -195,7 +199,7 @@ jobs:
             # HEAD is the PR merge commit; HEAD^1 is the base branch.
             changed=$(git diff --name-only HEAD^1 HEAD)
             echo "$changed"
-            if echo "$changed" | grep -Eq '^(Dockerfile|\.dockerignore|upstream/|scripts/amd64-check\.sh|\.github/workflows/ci\.yml)'; then
+            if echo "$changed" | grep -Eq '^(Dockerfile|\.dockerignore|upstream/|helpers/|scripts/check-soapy-rx-only\.sh|scripts/amd64-check\.sh|\.github/workflows/ci\.yml)'; then
               run=true
             fi
           fi

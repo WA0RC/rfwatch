@@ -33,7 +33,13 @@ done
 
 uid=$("$engine" exec "$name" id -u)
 [ "$uid" != 0 ] || fail "runs as root"
-"$engine" exec "$name" sh -c 'command -v rtl_tcp && command -v dsd-neo' >/dev/null || fail "helpers missing"
+"$engine" exec "$name" sh -c 'command -v rtl_tcp && command -v dsd-neo && command -v rfwatch-soapy-rx' >/dev/null || fail "helpers missing"
+# SoapySDR helper: opens the null device (loads every bundled module), finds no RX
+# channel and exits 2 without writing to stdout.
+soapy=$("$engine" exec "$name" sh -c 'rfwatch-soapy-rx --args driver=null --rate 960000 --freq 433550000 2>&1 >/tmp/soapy.out; echo "rc=$?"; wc -c </tmp/soapy.out')
+echo "$soapy" | grep -q 'no RX channel\|0 RX channel' || fail "rfwatch-soapy-rx: $soapy"
+echo "$soapy" | grep -q '^rc=2$' || fail "rfwatch-soapy-rx rc: $soapy"
+echo "$soapy" | grep -qx '0' || fail "rfwatch-soapy-rx wrote to stdout: $soapy"
 
 # Let the first CW ID (at 2 s) go by in real time, and the decoder start.
 sleep 12

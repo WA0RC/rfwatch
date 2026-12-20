@@ -36,6 +36,8 @@ pub enum Chunk {
 pub enum SourceState {
     /// `rtl_tcp` greeted us: the tuner and the settings actually applied (sent before `Up`).
     Tuner(TunerInfo),
+    /// The Soapy helper opened the device: what it actually runs (sent before `Up`).
+    Device(DeviceInfo),
     Up,
     Down(String),
 }
@@ -344,6 +346,205 @@ pub async fn run_rtl_tcp_server(path: String, args: Vec<String>) {
     }
 }
 
+/// What `rfwatch-soapy-rx` reports in its header line once the RX stream runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceInfo {
+    /// SoapySDR driver key (`sdrplay`, `hackrf`, `rtlsdr`, ...).
+    pub driver: String,
+    /// Hardware key (`RSPdx`, `HackRF One`, ...).
+    pub hardware: String,
+    pub format: IqFormat,
+    /// Sample value that means full scale after the helper's left-justification.
+    pub full_scale: f64,
+    pub rate: f64,
+    pub freq_hz: f64,
+    /// Overall gain the driver reports; `None` = AGC.
+    pub gain_db: Option<f32>,
+    /// `sdr.gain_db` as sent (`None` = AGC, or per-element `sdr.gains`); not in the header.
+    pub requested_gain_db: Option<f32>,
+    pub antenna: String,
+    pub bandwidth_hz: f64,
+}
+
+/// Magic at the start of the helper's header line.
+pub const SOAPY_MAGIC: &str = "RFWSOAPY1";
+
+/// Parse the helper's header line (`RFWSOAPY1\tkey=value...`, without the newline).
+pub fn parse_soapy_header(line: &str) -> anyhow::Result<DeviceInfo> {
+    let mut parts = line.split('\t');
+    anyhow::ensure!(
+        parts.next() == Some(SOAPY_MAGIC),
+        "not an rfwatch-soapy-rx header: {:?}",
+        line.chars().take(40).collect::<String>()
+    );
+    let kv: std::collections::BTreeMap<&str, &str> =
+        parts.filter_map(|p| p.split_once('=')).collect();
+    let get = |k: &str| kv.get(k).copied().unwrap_or("");
+    let num = |k: &str| -> anyhow::Result<f64> {
+        get(k)
+            .parse::<f64>()
+            .map_err(|_| anyhow::anyhow!("helper header: bad {k}={:?}", get(k)))
+    };
+    let format: IqFormat = get("format")
+        .parse()
+        .map_err(|_| anyhow::anyhow!("helper header: unknown format {:?}", get("format")))?;
+    let gain_db = match get("gain") {
+        "agc" => None,
+        _ => Some(num("gain")? as f32),
+    };
+    Ok(DeviceInfo {
+        driver: get("driver").to_string(),
+        hardware: get("hardware").to_string(),
+        format,
+        full_scale: num("full_scale")?,
+        rate: num("rate")?,
+        freq_hz: num("freq")?,
+        gain_db,
+        requested_gain_db: None,
+        antenna: get("antenna").to_string(),
+        bandwidth_hz: num("bandwidth").unwrap_or(0.0),
+    })
+}
+
+/// Run `rfwatch-soapy-rx` and stream its stdout; restart it with backoff when it
+/// exits or stalls (unplugged device, driver crash). Never returns.
+pub async fn run_soapy(
+    cfg: Arc<Config>,
+    data: mpsc::Sender<Chunk>,
+    state: mpsc::Sender<SourceState>,
+    counters: Arc<SourceCounters>,
+) {
+    let args = cfg.soapy_args();
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        tracing::info!(path = %cfg.sdr.soapy_path, ?args, "starting rfwatch-soapy-rx");
+        let started = Instant::now();
+        let mut up_for = Duration::ZERO;
+        let msg = match soapy_once(&cfg, &args, &data, &state, &counters, &mut up_for).await {
+            Ok(()) => "rfwatch-soapy-rx stopped".to_string(),
+            Err(e) => e.to_string(),
+        };
+        let _ = state.send(SourceState::Down(msg)).await;
+        // A stream that ran for a while gets a quick restart; a failing open backs off.
+        if up_for > Duration::from_secs(60) {
+            backoff = Duration::from_secs(1);
+        }
+        tracing::debug!(ran = ?started.elapsed(), ?backoff, "soapy source restarting");
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+}
+
+/// One helper run: spawn, read the header, stream until EOF or a stall.
+async fn soapy_once(
+    cfg: &Config,
+    args: &[String],
+    data: &mpsc::Sender<Chunk>,
+    state: &mpsc::Sender<SourceState>,
+    counters: &SourceCounters,
+    up_for: &mut Duration,
+) -> anyhow::Result<()> {
+    use tokio::io::AsyncBufReadExt;
+    let mut child = tokio::process::Command::new(&cfg.sdr.soapy_path)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("cannot start {}: {e}", cfg.sdr.soapy_path))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("no stdout"))?;
+    let mut out = tokio::io::BufReader::with_capacity(CHUNK * 2, stdout);
+    let result = async {
+        // Opening a device can take seconds (SDRplay service, firmware load).
+        let mut line = Vec::new();
+        let n = tokio::time::timeout(
+            Duration::from_secs(20),
+            (&mut out).take(1024).read_until(b'\n', &mut line),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("rfwatch-soapy-rx: no header within 20 s"))??;
+        if n == 0 || line.last() != Some(&b'\n') {
+            anyhow::bail!("rfwatch-soapy-rx exited before streaming");
+        }
+        let mut info = parse_soapy_header(String::from_utf8_lossy(&line).trim_end())?;
+        info.requested_gain_db = cfg.sdr.gain_db.filter(|_| cfg.sdr.gains.is_empty());
+        check_device(cfg, &info)?;
+        tracing::info!(
+            driver = %info.driver,
+            hardware = %info.hardware,
+            format = %info.format,
+            full_scale = info.full_scale,
+            rate = info.rate,
+            gain_db = ?info.gain_db,
+            antenna = %info.antenna,
+            "soapy device streaming"
+        );
+        let format = info.format;
+        state.send(SourceState::Device(info)).await?;
+        state.send(SourceState::Up).await?;
+        send(data, Chunk::Reset(now_unix()), counters);
+        let up = Instant::now();
+        let mut buf = vec![0u8; CHUNK];
+        let r: anyhow::Result<()> = loop {
+            match tokio::time::timeout(Duration::from_secs(5), out.read_exact(&mut buf)).await {
+                Err(_) => break Err(anyhow::anyhow!("no IQ data for 5 s")),
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    break Err(anyhow::anyhow!("rfwatch-soapy-rx stopped streaming"));
+                }
+                Ok(Err(e)) => break Err(e.into()),
+                Ok(Ok(_)) => send(
+                    data,
+                    Chunk::Data {
+                        format,
+                        bytes: buf.clone(),
+                    },
+                    counters,
+                ),
+            }
+        };
+        *up_for = up.elapsed();
+        r
+    }
+    .await;
+    // Closing the pipe makes a healthy helper hit EPIPE and close the device
+    // cleanly; one that hangs (stalled USB) is killed after 3 s.
+    drop(out);
+    let mut status = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+    if status.is_err() {
+        let _ = child.start_kill();
+        status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+    }
+    match (result, status) {
+        (Err(e), Ok(Ok(st))) if !st.success() => Err(anyhow::anyhow!("{e} ({st})")),
+        (r, _) => r,
+    }
+}
+
+/// The device must run what the DSP chain is set up for.
+fn check_device(cfg: &Config, info: &DeviceInfo) -> anyhow::Result<()> {
+    let want = f64::from(cfg.sdr.sample_rate);
+    anyhow::ensure!(
+        (info.rate - want).abs() < 0.5,
+        "{} runs {} S/s, sdr.sample_rate is {}; pick a rate the device supports",
+        info.hardware,
+        info.rate,
+        cfg.sdr.sample_rate
+    );
+    if let Some(f) = cfg.sdr.stream_format {
+        anyhow::ensure!(
+            iq_format(f) == info.format,
+            "helper streams {}, sdr.stream_format asks for {}",
+            info.format,
+            iq_format(f)
+        );
+    }
+    Ok(())
+}
+
 /// The DSP format for a config file format.
 #[must_use]
 pub fn iq_format(f: FileFormat) -> IqFormat {
@@ -559,6 +760,233 @@ mod tests {
             panic!("no data");
         };
         assert_eq!((format, bytes.len()), (IqFormat::Cs8, 1_000));
+    }
+
+    /// The helper's C source, checked for transmit APIs (NFR-1); the same rules as
+    /// `scripts/check-soapy-rx-only.sh`, so a plain `cargo test` catches them too.
+    const HELPER_SRC: &str = include_str!("../../../helpers/soapy-rx/rfwatch-soapy-rx.c");
+
+    #[test]
+    fn soapy_helper_is_receive_only() {
+        for tx in [
+            "SOAPY_SDR_TX",
+            "writeStream",
+            "acquireWriteBuffer",
+            "releaseWriteBuffer",
+            "readStreamStatus",
+            "SOAPY_SDR_END_BURST",
+        ] {
+            assert!(!HELPER_SRC.contains(tx), "helper uses transmit API {tx}");
+        }
+        assert_eq!(
+            HELPER_SRC.matches("SOAPY_SDR_RX").count(),
+            1,
+            "SOAPY_SDR_RX only in the RFW_RX define"
+        );
+        assert!(HELPER_SRC.contains("\n#define RFW_RX SOAPY_SDR_RX\n"));
+        assert_eq!(HELPER_SRC.matches("SoapySDRDevice_setupStream(").count(), 1);
+        assert_eq!(
+            HELPER_SRC
+                .matches("SoapySDRDevice_setupStream(dev, RFW_RX,")
+                .count(),
+            1
+        );
+        // Every direction argument is RFW_RX, never a number.
+        for (i, l) in HELPER_SRC.lines().enumerate() {
+            if let Some(rest) = l.split("SoapySDRDevice_").nth(1)
+                && let Some(args) = rest.split_once("(dev, ").map(|x| x.1)
+            {
+                assert!(
+                    !args.starts_with(|c: char| c.is_ascii_digit()),
+                    "line {}: numeric direction: {l}",
+                    i + 1
+                );
+            }
+        }
+        // The header magic the Rust side expects.
+        assert!(HELPER_SRC.contains(&format!("\"{SOAPY_MAGIC}\\t")));
+    }
+
+    #[test]
+    fn soapy_header_parses() {
+        let h = "RFWSOAPY1\tformat=cs16\tfull_scale=32768\tdriver=sdrplay\thardware=RSPdx\trate=2016000\tfreq=433550000\tgain=agc\tantenna=Antenna A\tbandwidth=1536000";
+        let d = parse_soapy_header(h).unwrap();
+        assert_eq!(
+            (d.driver.as_str(), d.hardware.as_str(), d.format),
+            ("sdrplay", "RSPdx", IqFormat::Cs16)
+        );
+        assert_eq!(
+            (d.rate, d.freq_hz, d.gain_db),
+            (2_016_000.0, 433_550_000.0, None)
+        );
+        assert_eq!(
+            (d.antenna.as_str(), d.bandwidth_hz),
+            ("Antenna A", 1_536_000.0)
+        );
+        let g = parse_soapy_header(&h.replace("gain=agc", "gain=40.5")).unwrap();
+        assert_eq!(g.gain_db, Some(40.5));
+        assert!(parse_soapy_header("RTL0junk").is_err());
+        assert!(parse_soapy_header(&h.replace("cs16", "cs12")).is_err());
+        assert!(parse_soapy_header(&h.replace("rate=2016000", "rate=x")).is_err());
+    }
+
+    /// A fake `rfwatch-soapy-rx` (shell script) so CI covers the streaming path
+    /// without hardware or SoapySDR.
+    fn fake_helper(name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rfwatch-fake-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rfwatch-soapy-rx");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn soapy_cfg(helper: &std::path::Path) -> Config {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "RFWATCH_SDR_SOAPY_PATH".into(),
+            helper.display().to_string(),
+        );
+        Config::from_parts(
+            "[sdr]\nsource = \"soapy\"\nargs = \"driver=fake\"\nantenna = \"Antenna B\"\ngain_db = 32\n[channel]\nfreq_hz = 433650000\n",
+            &env,
+        )
+        .unwrap()
+    }
+
+    async fn next_state(rx: &mut mpsc::Receiver<SourceState>) -> SourceState {
+        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("state within 10 s")
+            .expect("state channel open")
+    }
+
+    #[tokio::test]
+    async fn soapy_source_streams_and_restarts_the_helper() {
+        let helper = fake_helper(
+            "ok",
+            "printf '%s\\n' \"$@\" > \"$0.args\"\n\
+             printf 'RFWSOAPY1\\tformat=cs16\\tfull_scale=32768\\tdriver=fake\\thardware=Fake One\\trate=960000\\tfreq=433550000\\tgain=32.0\\tantenna=Antenna B\\tbandwidth=0\\n'\n\
+             head -c 131072 /dev/zero\n\
+             exit 3",
+        );
+        let cfg = Arc::new(soapy_cfg(&helper));
+        let (tx, mut rx) = mpsc::channel(64);
+        let (stx, mut srx) = mpsc::channel(16);
+        let counters = Arc::new(SourceCounters::default());
+        let task = tokio::spawn(run_soapy(Arc::clone(&cfg), tx, stx, counters));
+
+        let SourceState::Device(d) = next_state(&mut srx).await else {
+            panic!("expected Device first");
+        };
+        assert_eq!(
+            (
+                d.hardware.as_str(),
+                d.format,
+                d.gain_db,
+                d.requested_gain_db
+            ),
+            ("Fake One", IqFormat::Cs16, Some(32.0), Some(32.0))
+        );
+        assert_eq!(next_state(&mut srx).await, SourceState::Up);
+        let SourceState::Down(msg) = next_state(&mut srx).await else {
+            panic!("expected Down after the helper exits");
+        };
+        assert!(msg.contains("stopped streaming"), "{msg}");
+        assert!(msg.contains('3'), "exit status in {msg}");
+        // Backoff (1 s), then the helper runs again.
+        assert!(matches!(next_state(&mut srx).await, SourceState::Device(_)));
+        task.abort();
+
+        assert!(matches!(rx.recv().await, Some(Chunk::Reset(_))));
+        let mut bytes = 0;
+        while let Ok(Some(c)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            match c {
+                Chunk::Data { format, bytes: b } => {
+                    assert_eq!(format, IqFormat::Cs16);
+                    bytes += b.len();
+                }
+                Chunk::Reset(_) => {}
+                Chunk::Eof => panic!("live source sent Eof"),
+            }
+        }
+        assert!(bytes >= 131_072, "got {bytes} bytes");
+        let args = std::fs::read_to_string(helper.with_extension("args")).unwrap();
+        assert_eq!(args.lines().collect::<Vec<_>>(), cfg.soapy_args());
+        assert!(args.contains("Antenna B\n"), "antenna is one argv entry");
+        std::fs::remove_dir_all(helper.parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn soapy_source_reports_open_failures() {
+        // Not a helper header.
+        let junk = fake_helper("junk", "echo hello; sleep 1");
+        let (tx, _rx) = mpsc::channel(4);
+        let (stx, mut srx) = mpsc::channel(4);
+        let task = tokio::spawn(run_soapy(
+            Arc::new(soapy_cfg(&junk)),
+            tx,
+            stx,
+            Arc::default(),
+        ));
+        let SourceState::Down(msg) = next_state(&mut srx).await else {
+            panic!()
+        };
+        assert!(msg.contains("not an rfwatch-soapy-rx header"), "{msg}");
+        task.abort();
+        // The device runs a different rate than the DSP chain expects: stay down.
+        let rate = fake_helper(
+            "rate",
+            "printf 'RFWSOAPY1\\tformat=cs8\\tfull_scale=128\\tdriver=fake\\thardware=Fake\\trate=2000000\\tfreq=1\\tgain=agc\\tantenna=\\tbandwidth=0\\n'; sleep 1",
+        );
+        let (tx, _rx) = mpsc::channel(4);
+        let (stx, mut srx) = mpsc::channel(4);
+        let task = tokio::spawn(run_soapy(
+            Arc::new(soapy_cfg(&rate)),
+            tx,
+            stx,
+            Arc::default(),
+        ));
+        let SourceState::Down(msg) = next_state(&mut srx).await else {
+            panic!()
+        };
+        assert!(msg.contains("runs 2000000 S/s"), "{msg}");
+        task.abort();
+        // Exits before the header (no device): the message says so.
+        let gone = fake_helper("gone", "echo 'no device' >&2; exit 2");
+        let (tx, _rx) = mpsc::channel(4);
+        let (stx, mut srx) = mpsc::channel(4);
+        let task = tokio::spawn(run_soapy(
+            Arc::new(soapy_cfg(&gone)),
+            tx,
+            stx,
+            Arc::default(),
+        ));
+        let SourceState::Down(msg) = next_state(&mut srx).await else {
+            panic!()
+        };
+        assert!(msg.contains("exited before streaming"), "{msg}");
+        task.abort();
+        // Missing program.
+        let (tx, _rx) = mpsc::channel(4);
+        let (stx, mut srx) = mpsc::channel(4);
+        let task = tokio::spawn(run_soapy(
+            Arc::new(soapy_cfg(std::path::Path::new(
+                "/nonexistent/rfwatch-soapy-rx",
+            ))),
+            tx,
+            stx,
+            Arc::default(),
+        ));
+        let SourceState::Down(msg) = next_state(&mut srx).await else {
+            panic!()
+        };
+        assert!(msg.contains("cannot start"), "{msg}");
+        task.abort();
+        for p in [junk, rate, gone] {
+            std::fs::remove_dir_all(p.parent().unwrap()).ok();
+        }
     }
 
     #[test]

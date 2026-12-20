@@ -7,8 +7,9 @@
 > station team, and reviewed and merged by a person. See [AI-DECLARATION.md](AI-DECLARATION.md).
 
 **Receive-only, over-the-air monitor for amateur repeaters and hotspots.** One small container per
-RTL-SDR dongle listens to one station's output frequency and reports what actually went out on the
-air, independent of the station's own logs:
+RTL-SDR dongle (or other SoapySDR radio, such as a HackRF or an SDRplay RSP; experimental, see
+[host prep](docs/host-prep.md#8-soapysdr-devices-hackrf-airspy-sdrplay-)) listens to one station's output
+frequency and reports what actually went out on the air, independent of the station's own logs:
 
 - **Last heard on RF**: carriers, decoded DMR / D-Star / YSF / M17 calls (via [DSD-neo](https://github.com/arancormonk/dsd-neo)),
   signal level, SNR and the transmitter's frequency offset.
