@@ -55,6 +55,10 @@ Annotated examples: [`examples/`](examples/), including several channels on one 
 ([`home-testbed-multichannel.toml`](examples/home-testbed-multichannel.toml), `[[channel]]` list). `rfwatch
 check-config` validates a file and prints the effective settings and the channel plan.
 
+CFO readings include the dongle's own crystal error. `rfwatch calibrate --freq 162550000` measures it on a
+reference carrier (NOAA Weather Radio, a GPSDO-locked generator) and prints the `sdr.ppm` to set; stop the instance
+using the dongle first ([host-prep.md](docs/host-prep.md#9-calibrate-sdrppm-against-a-known-carrier)).
+
 ## Documentation
 
 | Document | Content |
@@ -62,7 +66,7 @@ check-config` validates a file and prints the effective settings and the channel
 | [docs/requirements.md](docs/requirements.md) | Goal, requirements with status, out of scope |
 | [docs/architecture.md](docs/architecture.md) | Components, data flow, API, build |
 | [docs/data-format.md](docs/data-format.md) | Event fields, metrics, LogQL/PromQL examples |
-| [docs/host-prep.md](docs/host-prep.md) | Dongle serials, udev, DVB blacklist, placement near transmitters |
+| [docs/host-prep.md](docs/host-prep.md) | Dongle serials, udev, DVB blacklist, placement near transmitters, ppm calibration |
 | [docs/decisions.md](docs/decisions.md) | Design decisions and why |
 | [docs/methodology.md](docs/methodology.md) | Tracking, gates, testing |
 | [docs/ux.md](docs/ux.md) | Web UI design |

@@ -1,6 +1,7 @@
 //! RFWatch: receive-only over-the-air monitor for repeater and hotspot channels
 //! (one or several per SDR).
 
+mod calibrate;
 mod decoder;
 mod event;
 mod export;
@@ -56,6 +57,39 @@ enum Cmd {
     RtlTcpArgs,
     /// Print the `rfwatch-soapy-rx` arguments for this config, one per line.
     SoapyArgs,
+    /// Measure the dongle's frequency error on a reference carrier of known frequency
+    /// (NOAA weather radio, a GPSDO-locked generator, a trusted transmitter) and print
+    /// the `sdr.ppm` to set. Uses the configured source; stop a running instance on
+    /// the same dongle first. Offset sign = CFO sign: negative = heard low = crystal fast.
+    Calibrate {
+        /// Reference frequency in Hz (e.g. 162550000).
+        #[arg(long = "freq")]
+        freq_hz: u64,
+        /// Seconds to measure (3-120).
+        #[arg(long, default_value_t = 20.0)]
+        seconds: f64,
+        /// How far from --freq the carrier may be heard (dongle error plus reference error), Hz.
+        #[arg(long, default_value_t = 10_000.0)]
+        search_hz: f64,
+        /// Live sources: tune this far below --freq, Hz (keeps the DC spike off the reference).
+        #[arg(long, default_value_t = 100_000)]
+        tune_offset_hz: u32,
+        /// Measure with this `sdr.ppm` instead of the configured one (e.g. to check a suggestion).
+        #[arg(long, allow_hyphen_values = true)]
+        ppm: Option<i32>,
+        /// Tuner gain for the measurement, dB (default: `sdr.gain_db`).
+        #[arg(long)]
+        gain_db: Option<f32>,
+        /// Reject below this carrier SNR (dB over the median 11.7 Hz bin).
+        #[arg(long, default_value_t = 15.0)]
+        min_snr_db: f64,
+        /// Reject when the one-second segments spread more than this, Hz (standard deviation).
+        #[arg(long, default_value_t = 3.0)]
+        max_spread_hz: f64,
+        /// Print the result as JSON (docs/data-format.md).
+        #[arg(long)]
+        json: bool,
+    },
     /// Write a synthetic hotspot recording (cu8) for this config's channel(s): a CW ID
     /// every `--id-every` seconds and a carrier between every other pair. For demos and tests.
     Synth {
@@ -123,6 +157,30 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or_default();
             write_synth(&cfg, &out, format, seconds, id_every, &channels)
         }
+        Cmd::Calibrate {
+            freq_hz,
+            seconds,
+            search_hz,
+            tune_offset_hz,
+            ppm,
+            gain_db,
+            min_snr_db,
+            max_spread_hz,
+            json,
+        } => calibrate::run(
+            &cfg,
+            &calibrate::Opts {
+                freq_hz,
+                seconds,
+                search_hz,
+                tune_offset_hz,
+                ppm,
+                gain_db,
+                min_snr_db,
+                max_spread_hz,
+            },
+            json,
+        ),
         Cmd::Run { exit_at_eof } => {
             if path.is_none() {
                 tracing::warn!(config = %cli.config.display(), "config file not found; using defaults + environment");

@@ -55,7 +55,7 @@ docker compose up -d rfwatch-a && curl -s localhost:8090/api/v1/status | jq .sdr
 Any RTL2832U dongle that librtlsdr drives works through `rtl_tcp`. The crystal matters: RFWatch measures each
 transmitter's frequency offset (CFO, decision 3), so the dongle's own error adds to every reading. With a TCXO
 (≤ 1 ppm, about ±440 Hz at 440 MHz) `sdr.ppm = 0` is usually fine; a plain crystal needs `sdr.ppm` measured
-against a known carrier and drifts with temperature.
+against a known carrier and drifts with temperature. `rfwatch calibrate` measures it (section 9).
 
 | Dongle | Tuner (greeting) | Reference | Bias tee | Status |
 |---|---|---|---|---|
@@ -238,3 +238,62 @@ both:
 [`examples/soapy-rspdx.toml`](../examples/soapy-rspdx.toml) is an untested starting point. It sets
 `args = "driver=sdrplay"`, `antenna = "Antenna A"`, the `IFGR`/`RFGR` gain-reduction elements, and 2.016 MS/s with
 the 1.536 MHz IF filter.
+
+## 9. Calibrate `sdr.ppm` against a known carrier
+
+RFWatch's CFO readings are the transmitter's error plus the dongle's own. A 0.5 ppm TCXO alone can put ±220 Hz on
+every reading at 438 MHz (the home test bed reads -95 to -240 Hz on 438.6-438.75 MHz, mostly dongle). `rfwatch
+calibrate` tunes the configured source to a reference whose frequency you trust, measures its carrier for
+`--seconds`, and prints the `sdr.ppm` to set (decision 32).
+
+**References.** Anything steady whose frequency is known better than the error you want to remove:
+
+- NOAA Weather Radio (US; Canada's Weatheradio uses the same channels): 162.400, 162.425, 162.450, 162.475,
+  162.500, 162.525 and 162.550 MHz. FM voice around the clock; the carrier line is what gets measured, and the voice
+  sidebands sit hundreds of hertz away. The NWS doesn't publish these transmitters as frequency standards, so
+  measure two stations: they should agree within the reported spread, and if they don't, one of them is off.
+- A GPSDO-locked signal generator or beacon (best: an unmodulated carrier, known to millihertz). Keep it weak
+  (a dummy load or a short wire), receive only on RFWatch's side.
+- A transmitter you trust, e.g. a repeater whose frequency was set against a GPSDO.
+
+**Procedure.** The dongle opens once, so stop the instance that uses it (a remote `rtl_tcp` also serves one client
+at a time). `calibrate` reads the same config as `run` (source, device, gain, ppm), tunes 100 kHz below the
+reference (`--tune-offset-hz`) to keep the DC spike away, and runs the local `rtl_tcp` itself when
+`sdr.run_rtl_tcp` is on:
+
+```sh
+docker compose stop rfwatch-a
+docker compose run --rm rfwatch-a calibrate --freq 162550000 --seconds 30 --gain-db 30
+#   offset       -103.610 Hz (-0.6374 ppm)   measured - reference, same sign as CFO
+#   dongle       +0.6374 ppm with no correction (crystal fast, hears signals low; ...)
+#   suggested    sdr.ppm = 1   (residual +0.3626 ppm: +58.9 Hz here)
+#                residual at a (438600000 Hz): +159.0 Hz
+# Set sdr.ppm = 1 in config/a.toml, then check: the offset should now be about the residual.
+docker compose run --rm rfwatch-a calibrate --freq 162550000 --seconds 30 --gain-db 30
+docker compose start rfwatch-a
+```
+
+`--ppm N` measures with another correction without editing the file. `--json` prints the result for scripts
+([data-format.md](data-format.md#rfwatch-calibrate---json)). The exit status is 1 when the measurement is rejected:
+no carrier above `--min-snr-db` (15 dB over the noise in 11.7 Hz bins), the carrier in fewer than half of the
+one-second segments, a second line within 6 dB (a strongly modulated reference, or another signal; narrow
+`--search-hz`, default ±10 kHz), or segments spreading more than `--max-spread-hz` (3 Hz). A clean carrier reads to
+millihertz; NOAA voice to a few tenths of a hertz.
+
+**Signs.** `offset_hz = measured - reference`, the same sign as CFO. A crystal running fast tunes high and hears
+everything low: negative offset, positive ppm (librtlsdr models the crystal as `nominal × (1 + ppm/10⁶)`). The
+suggestion is `sdr.ppm` minus the measured offset in ppm, rounded.
+
+**Whole ppm only.** `rtl_tcp` takes an integer, so one step is 438 Hz at 438 MHz; a TCXO dongle usually needs 0 or
+±1 and keeps a residual of up to ±0.5 ppm (±219 Hz at 438 MHz). `calibrate` prints that residual for each
+configured channel: it is the dongle's remaining share of every CFO reading there. Subtract it when comparing CFO
+against a transmitter tolerance (FerroSpot's ±1.5 kHz warning has room for it), and record it with the dongle.
+
+**Temperature.** Calibrate at the dongle's working temperature: let it stream 15-20 minutes first, in its
+enclosure. A TCXO stays within its 0.5-1 ppm over its range, but a plain crystal moves several ppm while it warms
+up and with the seasons; re-check it after moving the dongle or when CFO readings of every station shift together.
+
+**Files and other sources.** With `sdr.source = "file"`, `calibrate` measures the recording as it is
+(`sdr.center_hz` must be the recording's centre, `sdr.ppm` the correction that was in force when it was recorded);
+CI tests it this way on synthetic recordings. For `soapy`, `sdr.ppm` only takes effect when the driver supports
+frequency correction; re-run with `--ppm` to check that it moves the offset.

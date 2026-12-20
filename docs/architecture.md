@@ -25,7 +25,7 @@
 | Crate / dir | Role |
 |---|---|
 | `crates/rfwatch-config` | Config model (`[channel]` or `[[channel]]`, normalised to a list), TOML + env overrides, validation and the channel plan, `rtl_tcp` / DSD-neo argument builders |
-| `crates/rfwatch-dsp` | Pure DSP, no I/O: `Receiver` (IQ bytes + `IqFormat` in → audio + carrier/CW events), `MultiReceiver` (one IQ stream, N channels), sample formats (`iq`), filters, discriminator, carrier detector, CW decoder, synthesizer (one channel, or several in one stream with `MultiSynth`; any sample format) |
+| `crates/rfwatch-dsp` | Pure DSP, no I/O: `Receiver` (IQ bytes + `IqFormat` in → audio + carrier/CW events), `MultiReceiver` (one IQ stream, N channels), sample formats (`iq`), filters, discriminator, carrier detector, CW decoder, carrier frequency meter for `calibrate` (`calibrate`), synthesizer (one channel, or several in one stream with `MultiSynth`; any sample format) |
 | `crates/rfwatch-learn` | `IdLearner`: ID period, mode, next expected, overdue |
 | `crates/rfwatch` | The service: sources, DSP thread, decoder supervisor, `Monitor`, ground-truth client and correlator, exporters, web server, CLI |
 | `web/` | Preact UI, embedded into the binary at build time (`rust-embed`) |
@@ -65,6 +65,11 @@ decisions 17 and 28).
   `rfwatch_adc_clipped_total` count the same over the process's life (the monitor carries a finished stream's counts
   forward when the receiver restarts), for windowed ratios. A file's format is `sdr.file_format`, or inferred from
   the extension.
+- **Calibration** (`rfwatch calibrate`, decision 32): a one-shot run of the same source code (`spawn_source`) with
+  `sdr.center_hz` set `--tune-offset-hz` below the reference (files keep their centre). Chunks go straight to
+  `rfwatch_dsp::calibrate::CarrierMeter` (no `Monitor`, decoder, web server or exporters): mixer and
+  `DecimationChain` to 48 kHz, then a coarse averaged spectrum and per-second zero-padded spectra at 1 kHz. The
+  result (offset, `suggested_ppm`, residual per channel, spread, confidence) is printed as text or `--json`.
 - **Source limits** (`SourceKind::limits`, decision 24): `Config::validate` checks `sdr.sample_rate`,
   `channel.freq_hz` and `sdr.gain_db` against the configured source. `rtl_tcp`: the RTL2832U rate ranges
   (225-300 kS/s, 0.9-3.2 MS/s), 24-1766 MHz, -10..50 dB. `soapy`: 48 kS/s-61.44 MS/s, 1 MHz-6 GHz,
