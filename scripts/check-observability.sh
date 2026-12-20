@@ -57,6 +57,10 @@ check "Prometheus panels run PromQL, Loki panels LogQL" '
 check "no hard-coded uid anywhere" '
   [.. | objects | select(has("uid")) | .uid
     | select(startswith("${") | not) | select(. != "rfwatch-rf-monitors" and . != "-- Grafana --")] == []'
+# Grafana 13's state timeline ignores value mappings in thresholds colour mode (every bar "-∞+", base colour).
+check "state timelines colour by value mapping, not thresholds" '
+  [.panels[] | (., .panels[]?) | select(.type == "state-timeline")
+    | (.fieldConfig.defaults.color.mode != "thresholds") and ((.fieldConfig.defaults.mappings | length) > 0)] | all'
 check "panel ids are unique" '[.panels[] | (., .panels[]?) | .id] | (length == (unique | length))'
 check "panels fit the 24-column grid" '[.panels[] | (., .panels[]?) | .gridPos | .x + .w <= 24] | all'
 
