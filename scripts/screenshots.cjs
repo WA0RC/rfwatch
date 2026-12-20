@@ -56,7 +56,7 @@ async function noSideScroll(page, name) {
 (async () => {
   const browser = await chromium.launch({ args: ["--disable-dev-shm-usage"] });
   let ok = true;
-  const shot = async (url, file, { width, height, scheme, page: pageNo = 0, channels = 0 }) => {
+  const shot = async (url, file, { width, height, scheme, page: pageNo = 0, channels = 0, fullPage = false }) => {
     const ctx = await browser.newContext({
       viewport: { width, height },
       deviceScaleFactor: width < 640 ? 2 : 1,
@@ -80,7 +80,7 @@ async function noSideScroll(page, name) {
     }
     await page.waitForTimeout(800);
     ok = (await noSideScroll(page, file)) && ok;
-    await page.screenshot({ path: `${out}/${file}.png` });
+    await page.screenshot({ path: `${out}/${file}.png`, fullPage });
     console.log(`wrote ${file}.png`);
     if (pageNo === 0 && width >= 640) ok = (await contrast(page, scheme)) && ok;
     await ctx.close();
@@ -93,8 +93,10 @@ async function noSideScroll(page, name) {
   if (ysf) await shot(ysf, "dashboard-mobile-heard-ysf", { width: 390, height: 844, scheme: "light", page: 1 });
   if (bed) {
     const two = `${bed}?channel=ferro-2w`;
-    await shot(two, "dashboard-desktop-multichannel", { width: 1280, height: 800, scheme: "dark", channels: 3 });
-    await shot(two, "dashboard-desktop-multichannel-light", { width: 1280, height: 800, scheme: "light", channels: 3 });
+    // The channel switcher row pushes the right column past 800 px: capture the whole page so no card is cut off.
+    const full = { width: 1280, height: 800, channels: 3, fullPage: true };
+    await shot(two, "dashboard-desktop-multichannel", { ...full, scheme: "dark" });
+    await shot(two, "dashboard-desktop-multichannel-light", { ...full, scheme: "light" });
     await shot(two, "dashboard-mobile-multichannel", { width: 390, height: 844, scheme: "dark", channels: 3 });
     await shot(bed, "dashboard-mobile-multichannel-heard", { width: 390, height: 844, scheme: "light", page: 1, channels: 3 });
   }

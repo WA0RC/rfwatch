@@ -39,10 +39,4 @@ GitHub issues, one milestone per phase (0 spike on real RF, 1 MVP, 2 ID learning
 
 ## Rules for agents
 
-(Interim home until `AGENTS.md` is written.)
-
-- Never push to `main` and never merge: branch, PR, a maintainer merges.
-- Receive only: no transmit or network-connect features without a recorded decision.
-- Docs change in the same PR as the code; event/metric names change only with a decision and a migration note.
-- Run every gate above before pushing; pin base images by digest and Actions by commit SHA.
-- Upstream submodules are bumped in their own PR (mbelib-neo at DSD-neo's pinned commit).
+In [`AGENTS.md`](../AGENTS.md) at the repo root (decision 34).
