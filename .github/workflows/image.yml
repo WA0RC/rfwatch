@@ -100,12 +100,43 @@ jobs:
           cache-to: type=gha,scope=arm64,mode=max
       - run: ENGINE=docker scripts/arm64-check.sh rfwatch:arm64
 
+  amd64-check:
+    name: amd64 portability (no-AVX CPU)
+    # Gate publishing on the amd64 binaries running on a CPU without AVX
+    # (qemu-x86_64 -cpu Denverton-v2, Goldmont like the Wyse 5070's J5005):
+    # the runner has AVX2, so a native run would hide AVX code (NFR-3).
+    # PRs run the same check in CI ("Image amd64 portability").
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      # Ubuntu 26.04 dropped qemu-user-static; qemu-user ships static qemu-x86_64.
+      - name: Install qemu-user
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-user
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: rfwatch:amd64
+          cache-from: type=gha
+      - run: ENGINE=docker scripts/amd64-check.sh rfwatch:amd64
+
   publish:
     name: Build, push and attest (amd64 + arm64)
     if: >-
       (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
       ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main')
-    needs: [scan, arm64-check]
+    needs: [scan, arm64-check, amd64-check]
     runs-on: ubuntu-latest
     permissions:
       contents: read

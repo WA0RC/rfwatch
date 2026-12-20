@@ -108,5 +108,11 @@ sent only when `sdr.bias_tee = true`.
   headless, no SDR or audio backends) → runtime (Debian trixie slim, `rtl-sdr`, `tini`, non-root UID 1000).
 - CI (`.github/workflows/ci.yml`): Rust fmt/clippy/test + end-to-end replay, cargo-deny, web lint/typecheck/test/
   build/audit, actionlint/hadolint/shellcheck, gitleaks, image build + smoke test, aggregated as `CI OK`.
-- Image workflow: Grype scan (high, fixed only) gates; push to `ghcr.io/wa0rc/rfwatch` for amd64 + arm64 from `main`,
+- Portability (NFR-3): DSD-neo and mbelib-neo build without `-march/-mcpu=native` (decision 14), and both image
+  architectures run their binaries on a conservative emulated CPU, failing on SIGILL or any signal death.
+  arm64: `scripts/arm64-check.sh` under `QEMU_CPU=cortex-a53` (ARMv8.0, decision 16). amd64:
+  `scripts/amd64-check.sh` extracts the image rootfs and runs the binaries with `qemu-x86_64 -cpu
+  Denverton-v2 -L <rootfs>` (Goldmont, no AVX/AVX2/FMA/BMI, standing in for the Wyse 5070's J5005; decision 21).
+  CI runs both on PRs that touch the image build; the Image workflow runs both before it publishes.
+- Image workflow: Grype scan (high, fixed only) and both portability checks gate; push to `ghcr.io/wa0rc/rfwatch` for amd64 + arm64 from `main`,
   tags and the weekly rebuild, with SBOM and provenance attestation.

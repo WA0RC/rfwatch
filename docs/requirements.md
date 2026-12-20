@@ -33,7 +33,7 @@ Status is against `main`: **done** (implemented and tested), **partial**, **plan
 |---|---|---|
 | NFR-1 | Receive only: never transmits, never connects to an amateur network | done (no TX code; DSD-neo built without SDR backends, fed audio only) |
 | NFR-2 | Non-root container, read-only root filesystem, no capabilities, no `--privileged` | done |
-| NFR-3 | Runs on a Wyse 5070 (J5005, no AVX) and on arm64 SBCs; two instances on one host | partial: amd64 image built; arm64 builds in CI |
+| NFR-3 | Runs on a Wyse 5070 (J5005, no AVX) and on arm64 SBCs; two instances on one host | partial: amd64 and arm64 images built in CI; both run on emulated baseline CPUs (amd64: no-AVX Goldmont `Denverton-v2`; arm64: Cortex-A53), not yet two instances on real Wyse hardware |
 | NFR-4 | Survives dongle unplug, `rtl_tcp` or decoder crash: reconnect/restart with backoff, state shown in UI and metrics | done (code); unplug test on hardware pending |
 | NFR-5 | Low telemetry volume (the WA0RC site is on metered LTE): events per transmission, metrics every 30 s | done; to be measured |
 | NFR-6 | Event and metric names are a stable interface (dashboards and alerts depend on them) | process rule |

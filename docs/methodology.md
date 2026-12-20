@@ -14,6 +14,8 @@ GitHub issues, one milestone per phase (0 spike on real RF, 1 MVP, 2 ID learning
 | End-to-end replay (synthetic recording through the real binary) | `scripts/e2e-synth.sh` |
 | Web lint, typecheck, tests, build, audit | `scripts/web-gates.sh` |
 | Image smoke test | `ENGINE=podman scripts/smoke-test.sh <image>` |
+| arm64 portability (Cortex-A53, needs arm64 binfmt) | `ENGINE=podman scripts/arm64-check.sh <arm64 image>` |
+| amd64 portability (no-AVX Denverton, needs `qemu-x86_64`) | `ENGINE=podman scripts/amd64-check.sh <amd64 image>` |
 | Shell | `shellcheck scripts/*.sh` |
 | Secrets | `gitleaks dir .` |
 
