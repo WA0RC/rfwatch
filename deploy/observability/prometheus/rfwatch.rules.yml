@@ -1,5 +1,5 @@
 # RFWatch alert rules (FR-17, issue #13). Names and labels: docs/data-format.md.
-# Validate: deploy/observability/check.sh (promtool check rules + promtool test rules + dashboard lint).
+# Validate: scripts/check-observability.sh (promtool check rules + promtool test rules + dashboard lint).
 #
 # Every RFWatch series carries `station` (the watched hotspot or repeater) and `site`; the scrape adds `job` and
 # `instance` (and the rigs' Alloy adds `cluster`). Joins use `and on (station, site)` so they keep working when a
