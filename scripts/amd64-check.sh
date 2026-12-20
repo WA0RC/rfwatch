@@ -73,6 +73,15 @@ check "rfwatch --version" "$root/usr/local/bin/rfwatch" --version || fail "rfwat
 check "dsd-neo -h" "$root/usr/local/bin/dsd-neo" -h || fail "dsd-neo -h rc $?"
 # rtl_tcp -h exits non-zero by design; only a signal death is fatal.
 check "rtl_tcp -h" "$root/usr/bin/rtl_tcp" -h || true
+# The SoapySDR helper: --version loads libSoapySDR; driver=null makes a device,
+# which loads every bundled module (rtlsdr, hackrf, airspy) and fails cleanly
+# with rc 2 (the null device has no RX channel). Module search paths resolve
+# inside the rootfs through QEMU's -L.
+check "rfwatch-soapy-rx --version" "$root/usr/local/bin/rfwatch-soapy-rx" --version ||
+  fail "rfwatch-soapy-rx --version rc $?"
+rc=0; check "rfwatch-soapy-rx driver=null" "$root/usr/local/bin/rfwatch-soapy-rx" \
+  --args driver=null --rate 960000 --freq 433550000 || rc=$?
+[ "$rc" -eq 2 ] || fail "rfwatch-soapy-rx driver=null rc $rc (expected 2)"
 # Exercise the Rust DSP path too: synthesize a short recording.
 export RFWATCH_CONFIG=/nonexistent RFWATCH_STATION_NAME=amd64 RFWATCH_STATION_CALLSIGN=NZ0P \
   RFWATCH_CHANNEL_FREQ_HZ=433650000 RFWATCH_CHANNEL_MODE=dmr RFWATCH_SDR_SAMPLE_RATE=240000

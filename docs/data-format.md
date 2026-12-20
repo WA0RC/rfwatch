@@ -42,7 +42,7 @@ Labels on every series: `station`, `site` (OTLP: resource attributes). Counters 
 | `rfwatch_cfo_hz` | gauge | | frequency offset of the current carrier |
 | `rfwatch_adc_clip_ratio` | gauge | | share of ADC samples at the rails (overload): clipped I/Q components / (2 × samples); per-format thresholds in [architecture](architecture.md#data-flow-details) |
 | `rfwatch_stream_lag_seconds` | gauge | | wall minus stream time (sample loss) |
-| `rfwatch_sdr_gain_db` | gauge | | tuner gain in use: `sdr.gain_db` snapped to the nearest step the tuner supports (absent with AGC, file sources, or before `rtl_tcp` first connects) |
+| `rfwatch_sdr_gain_db` | gauge | | tuner gain in use: `sdr.gain_db` snapped to the nearest step the tuner supports; for `soapy`, the overall gain the driver reports (absent with AGC, file sources, or before the source first connects) |
 | `rfwatch_last_heard_timestamp_seconds` | gauge | | Unix time of the last carrier |
 | `rfwatch_airtime_seconds_total` | counter | | carrier seconds heard |
 | `rfwatch_transmissions_total` | counter | `kind` | transmissions by kind |
@@ -135,13 +135,17 @@ Rolling summary of finished transmissions (the last 500 are kept). Parameters: `
 ## Status `sdr` block
 
 `/api/v1/status` → `sdr` carries the receiver health fields (`up`, `since`, `last_data`, `samples`, `clipped`,
-`floor_dbfs`, `power_dbfs`, `carrier`, `cfo_hz`, `stream_lag_s`, `message`) and, from the `rtl_tcp` greeting:
+`floor_dbfs`, `power_dbfs`, `carrier`, `cfo_hz`, `stream_lag_s`, `message`) and, from the `rtl_tcp` greeting or
+the SoapySDR helper's header (decision 24):
 
 | Field | Meaning |
 |---|---|
-| `tuner` | `R820T`, `R828D`, `E4000`, `FC0012`, `FC0013`, `FC2580` or `unknown`; `null` before the first connection and for file sources |
-| `gain_requested_db` | `sdr.gain_db` as configured (`null` = AGC) |
-| `gain_db` | gain sent to the tuner, the nearest supported step (`null` = AGC or not connected) |
+| `tuner` | `rtl_tcp`: `R820T`, `R828D`, `E4000`, `FC0012`, `FC0013`, `FC2580` or `unknown`. `soapy`: the SoapySDR hardware key (`RSPdx`, `HackRF One`, ...). `null` before the first connection and for file sources |
+| `driver` | `soapy` only: SoapySDR driver key (`sdrplay`, `hackrf`, `airspy`, `rtlsdr`); otherwise `null` |
+| `antenna` | `soapy` only: RX antenna in use; otherwise `null` |
+| `iq_format` | `soapy` only: `cu8`, `cs8`, `cs16` or `cf32` as streamed; otherwise `null` |
+| `gain_requested_db` | `sdr.gain_db` as configured (`null` = AGC, or `soapy` with per-element `sdr.gains`) |
+| `gain_db` | `rtl_tcp`: gain sent to the tuner, the nearest supported step. `soapy`: overall gain the driver reports. `null` = AGC or not connected |
 | `bias_tee` | `true` only when `sdr.bias_tee` is set and RFWatch switched it on |
 
 ## Query examples

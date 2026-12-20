@@ -9,7 +9,7 @@ Status is against `main`: **done** (implemented and tested), **partial**, **plan
 
 | ID | Requirement | Phase | Status |
 |---|---|---|---|
-| FR-1 | One instance owns one RTL-SDR, selected by serial or index, and watches one channel, or several fixed channels inside the dongle's span (decision 17, [multichannel.md](multichannel.md)) | 1; several channels: 2 | one channel: done; several: planned (#28; design and synthetic fixtures done) |
+| FR-1 | One instance owns one SDR and watches one channel, or several fixed channels inside the SDR's span (decision 17, [multichannel.md](multichannel.md)). The SDR is an RTL-SDR through `rtl_tcp`, selected by serial or index, or any SoapySDR device (`HackRF`, SDRplay, Airspy, ...) through the receive-only `rfwatch-soapy-rx` helper, selected by `sdr.args` (decision 24) | 1; several channels: 2; SoapySDR: 2 | RTL-SDR, one channel: done; several: planned (#28; design and synthetic fixtures done); SoapySDR: partial (source, helper and image done and tested with a fake helper; untested on hardware; SDRplay in #22) |
 | FR-2 | Configuration from TOML, every key overridable by `RFWATCH_<SECTION>_<KEY>`; path-addressed validation errors | 1 | done |
 | FR-3 | Detect carriers (noise-floor-relative squelch with hysteresis and hang time); report start, end, duration, level, SNR | 1 | done |
 | FR-4 | Measure the transmitter's frequency offset (CFO) per transmission | 1 | done |
@@ -31,10 +31,10 @@ Status is against `main`: **done** (implemented and tested), **partial**, **plan
 
 | ID | Requirement | Status |
 |---|---|---|
-| NFR-1 | Receive only: never transmits, never connects to an amateur network | done (no TX code; DSD-neo built without SDR backends, fed audio only; the ground-truth client only reads the station's own read-only web API) |
+| NFR-1 | Receive only: never transmits, never connects to an amateur network | done (no TX code; DSD-neo built without SDR backends, fed audio only; the ground-truth client only reads the station's own read-only web API; the SoapySDR helper opens only an RX stream, enforced by `scripts/check-soapy-rx-only.sh` in CI and the image build, and by a cargo test, decision 24) |
 | NFR-2 | Non-root container, read-only root filesystem, no capabilities, no `--privileged` | done |
 | NFR-3 | Runs on a Wyse 5070 (J5005, no AVX) and on arm64 SBCs; two instances on one host | partial: amd64 and arm64 images built in CI; both run on emulated baseline CPUs (amd64: no-AVX Goldmont `Denverton-v2`; arm64: Cortex-A53), not yet two instances on real Wyse hardware |
-| NFR-4 | Survives dongle unplug, `rtl_tcp` or decoder crash: reconnect/restart with backoff, state shown in UI and metrics | done (code); unplug test on hardware pending |
+| NFR-4 | Survives dongle unplug, `rtl_tcp`, `rfwatch-soapy-rx` or decoder crash: reconnect/restart with backoff, state shown in UI and metrics | done (code; Soapy helper restart covered by a fake-helper test); unplug test on hardware pending |
 | NFR-5 | Low telemetry volume (the WA0RC site is on metered LTE): events per transmission, metrics every 30 s | done; to be measured |
 | NFR-6 | Event and metric names are a stable interface (dashboards and alerts depend on them) | process rule |
 

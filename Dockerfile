@@ -73,14 +73,35 @@ RUN set -e; \
     rm -rf /out/usr/local/include /out/usr/local/lib/cmake /out/usr/local/lib/pkgconfig /out/usr/local/share/man; \
     test -x /out/usr/local/bin/dsd-neo
 
+# --- rfwatch-soapy-rx: receive-only SoapySDR helper (decision 24) --------------
+# A ~25 KB C program against Debian's libSoapySDR, built for the target platform
+# (emulated on multi-arch builds, like DSD-neo). Generic -O2, no -march, so it
+# runs on the Pi and the Wyse 5070. The RX-only check (NFR-1) runs on the source
+# and on the linked symbols before the binary can reach the runtime stage.
+FROM docker.io/library/debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS soapyrx
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gcc libc6-dev libsoapysdr-dev binutils \
+ && rm -rf /var/lib/apt/lists/*
+COPY helpers/soapy-rx/rfwatch-soapy-rx.c /src/rfwatch-soapy-rx.c
+COPY scripts/check-soapy-rx-only.sh /src/check-soapy-rx-only.sh
+RUN set -e; \
+    cc -std=c11 -O2 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wno-sign-conversion -Werror \
+      -o /src/rfwatch-soapy-rx /src/rfwatch-soapy-rx.c -lSoapySDR -lm; \
+    sh /src/check-soapy-rx-only.sh /src/rfwatch-soapy-rx.c /src/rfwatch-soapy-rx; \
+    install -D -m 0755 /src/rfwatch-soapy-rx /out/usr/local/bin/rfwatch-soapy-rx
+
 # --- Runtime ------------------------------------------------------------------
 FROM docker.io/library/debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 ARG RFW_UID=1000
 # `upgrade` pulls Debian security fixes published after the base snapshot.
 # rtl-sdr provides rtl_tcp and librtlsdr; tini reaps the helper processes.
+# libsoapysdr0.8 and the open rtlsdr/hackrf/airspy modules serve sdr.source = "soapy"
+# (about 0.9 MB installed). The SDRplay module and API are not bundled (#22): mount
+# them, see docs/host-prep.md.
 RUN apt-get update \
  && apt-get upgrade -y \
  && apt-get install -y --no-install-recommends ca-certificates rtl-sdr libsndfile1 libssl3t64 tini \
+      libsoapysdr0.8 soapysdr0.8-module-rtlsdr soapysdr0.8-module-hackrf soapysdr0.8-module-airspy \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid "${RFW_UID}" rfwatch \
  && useradd --uid "${RFW_UID}" --gid rfwatch --no-create-home --home-dir /data --shell /usr/sbin/nologin rfwatch \
@@ -88,10 +109,12 @@ RUN apt-get update \
  && chown rfwatch:rfwatch /config /data \
  && find / -xdev -perm /6000 -exec chmod a-s {} +
 COPY --from=dsdneo /out/ /
+COPY --from=soapyrx /out/ /
 COPY --from=rust /out/ /
-# Fail the build if a shared library is missing.
+# Fail the build if a shared library is missing (helpers and Soapy modules).
 RUN set -e; ldconfig; \
-    for b in /usr/local/bin/dsd-neo /usr/local/bin/rfwatch /usr/bin/rtl_tcp; do \
+    for b in /usr/local/bin/dsd-neo /usr/local/bin/rfwatch /usr/bin/rtl_tcp /usr/local/bin/rfwatch-soapy-rx \
+             /usr/lib/*/SoapySDR/modules0.8/*.so; do \
       ldd "$b" > /tmp/ldd.txt; \
       if grep -q 'not found' /tmp/ldd.txt; then cat /tmp/ldd.txt; exit 1; fi; \
     done; \

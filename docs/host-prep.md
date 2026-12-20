@@ -151,3 +151,88 @@ gain_db = 0.0
 - Run `rtl_tcp` under systemd (`Restart=always`) on the Pi; RFWatch cannot restart a remote server.
 - Bias tee: set `sdr.bias_tee = true` in RFWatch (command 0x0e) or start the remote `rtl_tcp` with `-T`; RFWatch
   never turns it off on a remote server.
+
+## 8. SoapySDR devices (HackRF, Airspy, SDRplay, ...)
+
+`sdr.source = "soapy"` drives any device with a SoapySDR module through the image's `rfwatch-soapy-rx` helper,
+which only ever opens an RX stream (NFR-1, decision 24). The image ships `libsoapysdr0.8` with these open modules
+from Debian trixie:
+
+| Module (Debian package) | Devices | `sdr.args` | Native format |
+|---|---|---|---|
+| `soapysdr0.8-module-rtlsdr` | RTL-SDR (prefer `rtl_tcp`; Soapy is for testing) | `driver=rtlsdr,serial=RFW-A` | cs8 |
+| `soapysdr0.8-module-hackrf` | HackRF One | `driver=hackrf,serial=...` | cs8 |
+| `soapysdr0.8-module-airspy` | Airspy R2, Mini | `driver=airspy,serial=...` | cs16 / cf32 |
+
+Not bundled: SDRplay (closed API, see below), PlutoSDR (trixie has no SoapyPlutoSDR package), LimeSDR and bladeRF
+(their modules pull large libraries; ask if you need them). All of this is **untested on hardware** so far.
+
+Each device needs a udev rule like the RTL one in [step 3](#3-let-the-container-user-open-the-dongle), with the
+same group in `group_add`:
+
+```
+# /etc/udev/rules.d/60-rfwatch.rules (add to the RTL-SDR line)
+# HackRF One
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="6089", GROUP="plugdev", MODE="0660"
+# Airspy R2 / Mini
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="60a1", GROUP="plugdev", MODE="0660"
+# SDRplay RSP family (RSP1A/1B, RSP2, RSPduo, RSPdx/dx-R2): vendor 1df7, all products
+SUBSYSTEM=="usb", ATTRS{idVendor}=="1df7", GROUP="plugdev", MODE="0660"
+```
+
+No kernel driver needs blacklisting for these. `SoapySDRUtil` isn't in the image: run
+`SoapySDRUtil --find` and `SoapySDRUtil --probe="driver=hackrf"` on the host (Debian: `soapysdr-tools`) for serials,
+gain elements, antennas, rates and formats. To check that the container can open the device (prints the header to
+stderr, then streams to `/dev/null`; stop it with Ctrl-C):
+
+```sh
+docker run --rm -it --device /dev/bus/usb --group-add 46 --entrypoint sh ghcr.io/wa0rc/rfwatch:main \
+  -c 'rfwatch-soapy-rx --args driver=hackrf --rate 2016000 --freq 433550000 >/dev/null'
+```
+
+The `rfwatch-soapy-rx: streaming ...` log line shows what the device actually runs. So does `/api/v1/status` →
+`sdr` (`tuner` = hardware, `driver`, `antenna`, `iq_format`, `gain_db`).
+
+Settings:
+
+- `sdr.sample_rate` must be a rate the device accepts *and* a multiple of 48 kHz. If the driver rounds it, RFWatch
+  stays down with "runs N S/s, sdr.sample_rate is M". HackRF: 2-20 MS/s (e.g. 2 016 000 or 8 064 000). Airspy
+  offers only fixed rates (2.5/10 MS/s on the R2, 3/6 MS/s on the Mini), none of them a multiple of 48 kHz, so it
+  needs the fractional resampler (#20) first. Higher rates cost CPU (NFR-3): stay near 2 MS/s on the Wyse and Pis.
+- Gain: `sdr.gain_db` sets the overall gain, which the driver spreads over its stages. `sdr.gains` sets elements
+  directly (HackRF: `{ AMP = 0, LNA = 16, VGA = 20 }`) and replaces `gain_db`. Near transmitters, start low and
+  watch `rfwatch_adc_clip_ratio`. Leave HackRF's `AMP` at 0 next to a repeater.
+- Antenna power: `sdr.bias_tee` is for `rtl_tcp` only. Use the driver's setting instead, e.g.
+  `settings = { bias_tx = "true" }` (HackRF) or `{ biastee = "true" }` (rtlsdr), and only with an LNA or active
+  antenna that wants it.
+- HackRF, PlutoSDR, LimeSDR and bladeRF can transmit. RFWatch's helper never opens a TX stream. Don't run other
+  SoapySDR tools against the same device while RFWatch has it open.
+
+### SDRplay (RSPdx and family, #22)
+
+The SDRplay API 3.x is closed source, and whether its licence allows shipping it in this GPL image is open (#22).
+Until that's settled, neither the API nor the SoapySDRPlay3 module is bundled. #22 also has to decide where the
+service runs (in the container, or on the host with its IPC shared). Meanwhile, a user who wants to try it provides
+both:
+
+1. On the host, install the SDRplay API (it installs `sdrplay_apiService` and starts it as a systemd service) and
+   build [SoapySDRPlay3](https://github.com/pothosware/SoapySDRPlay3) against SoapySDR 0.8 for the same Debian
+   release and architecture as the image (trixie, amd64 or arm64).
+2. Mount the library and the module read-only, and point SoapySDR at them:
+
+   ```yaml
+   volumes:
+     - /usr/local/lib/libsdrplay_api.so.3.15:/opt/sdrplay/lib/libsdrplay_api.so.3:ro
+     - /usr/local/lib/SoapySDR/modules0.8/libsdrPlaySupport.so:/opt/sdrplay/modules/libsdrPlaySupport.so:ro
+   environment:
+     LD_LIBRARY_PATH: /opt/sdrplay/lib
+     SOAPY_SDR_PLUGIN_PATH: /opt/sdrplay/modules
+   ```
+
+3. The module talks to `sdrplay_apiService`. Whether it reaches the host's service from inside the container (it
+   may need `ipc: host`) is the open question in #22. That needs checking on the RSPdx before this path counts as
+   supported.
+
+[`examples/soapy-rspdx.toml`](../examples/soapy-rspdx.toml) is an untested starting point. It sets
+`args = "driver=sdrplay"`, `antenna = "Antenna A"`, the `IFGR`/`RFGR` gain-reduction elements, and 2.016 MS/s with
+the 1.536 MHz IF filter.

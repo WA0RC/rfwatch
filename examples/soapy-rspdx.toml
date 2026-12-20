@@ -1,0 +1,44 @@
+# UNTESTED: written from the SoapySDRPlay3 and SDRplay API docs; no RSPdx has
+# run this config yet (hardware test tracked in #22). Check `rfwatch check-config`
+# and the helper's "streaming ..." log line on first use.
+#
+# SDRplay RSPdx / RSPdx-R2 through SoapySDR (`sdr.source = "soapy"`, decision 24).
+# The image does NOT include the SDRplay module or the closed SDRplay API
+# (licence question in #22). Provide both, and run `sdrplay_apiService`, as
+# described in docs/host-prep.md ("SDRplay").
+
+[station]
+name = "home-rspdx"
+site = "home"
+callsign = "NZ0P"
+
+[sdr]
+source = "soapy"
+# `SoapySDRUtil --find` lists the devices and serials; driver=sdrplay alone takes
+# the first RSP.
+args = "driver=sdrplay"
+# RSPdx ports: "Antenna A" (default), "Antenna B", "Antenna C" (HF only, below 200 MHz).
+antenna = "Antenna A"
+# 2.016 MS/s: at or above the RSP's 2 MS/s hardware minimum, and a multiple of 48 kHz.
+# If the driver picks a different rate, RFWatch logs it and stays down rather than
+# demodulating at the wrong rate.
+sample_rate = 2_016_000
+center_hz = 433_550_000
+# SDRplay gain is a *reduction*: IFGR (IF gain reduction, 20-59 dB) and RFGR
+# (LNA state; 0 = most gain, the top state depends on the band). Start with
+# moderate values near a transmitter and watch rfwatch_adc_clip_ratio.
+gains = { IFGR = 40, RFGR = 4 }
+# 1.536 MHz IF filter: the narrowest that passes the whole 2.016 MS/s span.
+bandwidth_hz = 1_536_000
+# Native CS16 (14-bit ADC, left-justified by the driver).
+stream_format = "cs16"
+# Notch filters and HDR mode don't matter at UHF; driver defaults are kept.
+# settings = { rfnotch_ctrl = "false", dabnotch_ctrl = "false" }
+
+[channel]
+freq_hz = 433_650_000
+mode = "dmr"
+bandwidth_hz = 12_500
+
+[id]
+cw = true

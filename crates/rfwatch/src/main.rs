@@ -52,6 +52,8 @@ enum Cmd {
     CheckConfig,
     /// Print the `rtl_tcp` arguments for this config, one per line (used by the container).
     RtlTcpArgs,
+    /// Print the `rfwatch-soapy-rx` arguments for this config, one per line.
+    SoapyArgs,
     /// Write a synthetic hotspot recording (cu8) for this config's channel: a CW ID
     /// every `--id-every` seconds and a carrier between every other pair. For demos and tests.
     Synth {
@@ -93,6 +95,12 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::RtlTcpArgs => {
             for a in cfg.rtl_tcp_args() {
+                println!("{a}");
+            }
+            Ok(())
+        }
+        Cmd::SoapyArgs => {
+            for a in cfg.soapy_args() {
                 println!("{a}");
             }
             Ok(())
@@ -245,6 +253,14 @@ fn spawn_source(
                 Arc::clone(counters),
             ));
         }
+        SourceKind::Soapy => {
+            tokio::spawn(source::run_soapy(
+                Arc::clone(cfg),
+                chunks,
+                state,
+                Arc::clone(counters),
+            ));
+        }
         SourceKind::File => {
             let c = Arc::clone(cfg);
             tokio::spawn(async move {
@@ -281,6 +297,16 @@ fn source_state(m: &mut Monitor, s: &SourceState, now: f64) -> Vec<Event> {
             m.sdr.gain_requested_db = t.requested_gain_db;
             m.sdr.gain_db = t.gain_db();
             m.sdr.bias_tee = t.bias_tee;
+            return Vec::new();
+        }
+        SourceState::Device(d) => {
+            m.sdr.tuner = Some(d.hardware.clone());
+            m.sdr.driver = Some(d.driver.clone());
+            m.sdr.antenna = (!d.antenna.is_empty()).then(|| d.antenna.clone());
+            m.sdr.iq_format = Some(d.format.to_string());
+            m.sdr.gain_requested_db = d.requested_gain_db;
+            m.sdr.gain_db = d.gain_db;
+            m.sdr.bias_tee = false;
             return Vec::new();
         }
         SourceState::Up => {
