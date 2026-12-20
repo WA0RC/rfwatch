@@ -16,6 +16,7 @@
 | 12 | Tracking | GitHub issues with phase milestones; this file for decisions | Derek's standard for app repos |
 | 13 | AGENTS.md | Agent rules live in `docs/methodology.md` until AGENTS.md is written (that write needs Derek at the screen) | Protected-file write needs his click |
 | 14 | Portable DSD-neo build | `-DDSD_ENABLE_NATIVE=OFF -DMBELIB_ENABLE_NATIVE=OFF`, checked in CMakeCache at build time (Hermes, delegated by Derek, 2026-12-19) | Upstream defaults tune for the build CPU; the emulated arm64 build ran SIGILL on the Pi 5 and the amd64 build risks the Wyse 5070 (no AVX). The images must run on any CPU of their architecture |
+| 15 | css-what override | `overrides: {"css-select": {"css-what": "^8.1.0"}}` in `web/package.json` (Hermes, delegated by Derek, 2026-12-19) | The patched css-what (>= 8.1.0) is out of reach upstream: `@preact/preset-vite` → `vite-prerender-plugin` → `node-html-parser@6` → `css-select@5` pins `css-what@^6`. css-select 5.2.2 only uses `parse`, `isTraversal`, `SelectorType` and `AttributeAction`, unchanged in 8.x, and Node 26 loads the ESM-only package via `require`. Build-time only. Drop the override when vite-prerender-plugin moves to node-html-parser 7+ |
 
 ## Open
 
