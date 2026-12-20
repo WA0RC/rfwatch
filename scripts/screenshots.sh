@@ -1,6 +1,7 @@
 #!/bin/sh
 # Capture the web UI at desktop (1280x800, dark and light) and phone (390x844, all three swipe pages) size into
-# img/screenshots/. Two data sources, neither needs a radio:
+# img/screenshots/. The multi-channel desktop shots are full-page (1280 wide, taller than 800) so the switcher row
+# doesn't push the last card out of the frame. Two data sources, neither needs a radio:
 #   scripts/screenshots.sh --fixture   recorded test-bed API responses (web/src/fixtures/real-rf.ts): decoded DMR
 #                                      and YSF calls, DMR beacons, CW decode, tuner and gain, and the same two
 #                                      hotspots on one multi-channel monitor (channel switcher). No image needed.
@@ -96,7 +97,7 @@ cat > "$out/README.md" <<'EOF'
 
 Several channels on one dongle (`?channel=ferro-2w` selected; the switcher only appears with more than one channel):
 
-| Desktop, dark | Desktop, light | Phone: overview | Phone: last heard |
+| Desktop, dark (1280 wide, full page) | Desktop, light | Phone: overview | Phone: last heard |
 |---|---|---|---|
 | ![Multi-channel desktop, dark](dashboard-desktop-multichannel.png) | ![Multi-channel desktop, light](dashboard-desktop-multichannel-light.png) | ![Multi-channel phone](dashboard-mobile-multichannel.png) | ![Multi-channel phone, last heard](dashboard-mobile-multichannel-heard.png) |
 

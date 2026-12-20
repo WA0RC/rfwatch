@@ -9,5 +9,6 @@
 | [multichannel.md](multichannel.md) | Several channels per dongle: config, plan rules, DSP cost, labels, phases |
 | [../deploy/observability](../deploy/observability/README.md) | "RF monitors" Grafana board and Prometheus alert rules: import, labels, adding a site |
 | [decisions.md](decisions.md) | Design decisions with reasons |
-| [methodology.md](methodology.md) | Tracking, gates, testing strategy, rules for agents |
+| [methodology.md](methodology.md) | Tracking, gates, testing strategy |
+| [../AGENTS.md](../AGENTS.md) | Rules for AI agents working in this repo: receive only, gates, decisions, who merges |
 | [ux.md](ux.md) | Web UI design |

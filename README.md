@@ -4,7 +4,8 @@
 
 > **Built with AI.** Most of RFWatch's code, tests and docs were written by an AI agent
 > ([Hermes Agent](https://hermes-agent.nousresearch.com) running Claude) for the WA0RC
-> station team, and reviewed and merged by a person. See [AI-DECLARATION.md](AI-DECLARATION.md).
+> station team. The maintainer delegated development decisions and merging to the agent, behind the CI gates; see
+> [AI-DECLARATION.md](AI-DECLARATION.md) and the agent rules in [AGENTS.md](AGENTS.md).
 
 **Receive-only, over-the-air monitor for amateur repeaters and hotspots.** One small container per
 RTL-SDR dongle (or other SoapySDR radio, such as a HackRF or an SDRplay RSP; experimental, see
@@ -42,6 +43,11 @@ On a phone the cards become swipeable pages (Overview, Last heard, Receiver):
   <img src="img/screenshots/dashboard-mobile-heard.png" alt="Phone: last heard, DMR" width="260">
   <img src="img/screenshots/dashboard-mobile-receiver.png" alt="Phone: receiver page" width="260">
 </p>
+
+On a monitor with several channels on one dongle, a switcher row under the header picks the channel the cards show
+(here the YSF hotspot of three):
+
+![RFWatch web UI, desktop, three channels on one dongle](img/screenshots/dashboard-desktop-multichannel.png)
 
 The screenshots come from recorded test-bed API responses (`scripts/screenshots.sh --fixture`); see
 [img/screenshots/CAPTURED.md](img/screenshots/CAPTURED.md).
@@ -94,6 +100,7 @@ using the dongle first ([host-prep.md](docs/host-prep.md#9-calibrate-sdrppm-agai
 | [docs/host-prep.md](docs/host-prep.md) | Dongle serials, udev, DVB blacklist, placement near transmitters, ppm calibration |
 | [docs/decisions.md](docs/decisions.md) | Design decisions and why |
 | [docs/methodology.md](docs/methodology.md) | Tracking, gates, testing |
+| [AGENTS.md](AGENTS.md) | Rules for AI agents working in this repo |
 | [docs/ux.md](docs/ux.md) | Web UI design |
 
 ## License
