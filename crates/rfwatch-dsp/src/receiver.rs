@@ -1,7 +1,7 @@
 //! One channel's receiver: IQ bytes in, audio + carrier/CW events out.
 
 use crate::carrier::{CarrierDetector, CarrierEdge};
-use crate::cw::{MorseDecoder, TONE_BLOCK, ToneDetector};
+use crate::cw::{CwMessage, MorseDecoder, TONE_BLOCK, ToneDetector};
 use crate::filter::{DecimationChain, Mixer};
 use crate::fm::{Discriminator, hz_to_s16};
 use crate::{C32, count_clipped, cu8_to_iq, power_dbfs};
@@ -45,6 +45,15 @@ pub enum RxEvent {
         text: String,
         wpm: f32,
         pitch_hz: f32,
+    },
+    /// A Morse decode that failed the plausibility checks (digital modulation, noise):
+    /// not a CW ID, reported for debug logging only.
+    CwRejected {
+        t_s: f64,
+        text: String,
+        wpm: f32,
+        pitch_hz: f32,
+        reason: &'static str,
     },
 }
 
@@ -163,7 +172,7 @@ impl Receiver {
                 floor_db,
             }) => {
                 if let Some(m) = self.morse.flush() {
-                    events.push(cw_event(&m));
+                    events.push(self.cw_event(&m));
                 }
                 let cfo = (self.cfo.1 > 0).then(|| (self.cfo.0 / self.cfo.1 as f64) as f32);
                 events.push(RxEvent::CarrierEnd {
@@ -196,27 +205,39 @@ impl Receiver {
                 debug_assert_eq!(x.len(), TONE_BLOCK);
                 let tb = det.block(&x);
                 if let Some(m) = self.morse.push(tb) {
-                    events.push(cw_event(&m));
+                    events.push(self.cw_event(&m));
                 }
             }
         } else if !self.stats.carrier {
             self.stats.cfo_hz = None;
             if let Some(m) = self.morse.gap(1) {
-                events.push(cw_event(&m));
+                events.push(self.cw_event(&m));
             }
         }
     }
-}
 
-/// The Morse decoder sees exactly one push or gap per receiver block, so its
-/// block numbers are receiver blocks.
-fn cw_event(m: &crate::cw::CwMessage) -> RxEvent {
-    RxEvent::CwId {
-        t_s: m.start_block as f64 * BLOCK_S,
-        dur_s: m.dur_s,
-        text: m.text.clone(),
-        wpm: m.wpm,
-        pitch_hz: m.pitch_hz,
+    /// A plausible message becomes `CwId`, anything else `CwRejected`.
+    /// The Morse decoder sees exactly one push or gap per receiver block, so its
+    /// block numbers are receiver blocks.
+    fn cw_event(&self, m: &CwMessage) -> RxEvent {
+        let auto = self.tone.as_ref().is_some_and(ToneDetector::auto_pitch);
+        let t_s = m.start_block as f64 * BLOCK_S;
+        match m.check(auto) {
+            Ok(()) => RxEvent::CwId {
+                t_s,
+                dur_s: m.dur_s,
+                text: m.text.clone(),
+                wpm: m.wpm,
+                pitch_hz: m.pitch_hz,
+            },
+            Err(r) => RxEvent::CwRejected {
+                t_s,
+                text: m.text.clone(),
+                wpm: m.wpm,
+                pitch_hz: m.pitch_hz,
+                reason: r.as_str(),
+            },
+        }
     }
 }
 
@@ -358,6 +379,70 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// Real RF from the DMR (438.650) and YSF (438.750) hotspots decoded voice
+    /// traffic as CW "E E" at 120 wpm with the pitch at a band edge. Continuous
+    /// 4FSK at 4800 Bd must never produce a CW ID, and a real ID after it still must.
+    #[test]
+    fn fsk4_digital_voice_is_not_cw() {
+        use crate::synth::{Burst, Fsk4, Synth};
+        for (mode, fsk) in [("dmr", Fsk4::DMR), ("ysf", Fsk4::YSF)] {
+            for pitch in [None, Some(800.0)] {
+                let s = Synth {
+                    sample_rate: RATE,
+                    offset_hz: OFFSET,
+                    total_s: 16.0,
+                    noise: 0.02,
+                    seed: 3,
+                    bursts: vec![
+                        Burst {
+                            start_s: 0.5,
+                            dur_s: 9.0,
+                            cw: None,
+                            cfo_hz: -167.0,
+                            amplitude: 0.4,
+                            fsk4: Some(fsk),
+                        },
+                        Burst {
+                            start_s: 11.0,
+                            dur_s: 0.0,
+                            cw: Some("NZ0P".into()),
+                            cfo_hz: -167.0,
+                            amplitude: 0.4,
+                            fsk4: None,
+                        },
+                    ],
+                };
+                let mut rx = Receiver::new(&ReceiverConfig {
+                    cw_pitch_hz: pitch,
+                    ..cfg()
+                });
+                let mut events = Vec::new();
+                s.render(|b| events.extend(rx.process(b).events));
+                let ends: Vec<f64> = events
+                    .iter()
+                    .filter_map(|e| match e {
+                        RxEvent::CarrierEnd { t_end_s, .. } => Some(*t_end_s),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(ends.len(), 2, "{mode} {pitch:?}: {events:?}");
+                let cw: Vec<_> = events
+                    .iter()
+                    .filter_map(|e| match e {
+                        RxEvent::CwId { t_s, text, .. } => Some((*t_s, text.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(cw.len(), 1, "{mode} {pitch:?}: {cw:?}");
+                assert_eq!(cw[0].1, "NZ0P");
+                assert!(
+                    cw[0].0 > ends[0],
+                    "{mode} {pitch:?}: CW during the 4FSK burst"
+                );
+            }
+        }
     }
 
     #[test]

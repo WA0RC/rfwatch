@@ -42,16 +42,25 @@ One channel per instance today; several channels per dongle are designed in [mul
   is the channel filter (`channel.bandwidth_hz`). Power is measured per 10 ms block. The noise floor follows drops
   quickly, rises about 3 dB per minute, and is frozen during carriers. A carrier opens at `squelch_db` above the
   floor, closes 3 dB lower after `hang_ms`, and must last 30 ms to count. The CFO is the mean discriminator output
-  over the blocks with signal. CW: the discriminator is averaged down to 8 kHz; a Goertzel bank (or one fixed pitch)
-  decides tone on/off per 10 ms; a Morse decoder estimates the dot length from the marks and ends a message after 1 s
-  of silence or at carrier end.
+  over the blocks with signal. CW: the discriminator is averaged down to 8 kHz; a Goertzel bank over 400-1300 Hz
+  (50 Hz steps; one fixed pitch if `cw_pitch_hz` is set) decides tone on/off per 10 ms. A block is "on" when the
+  tone bin holds ≥ 20 % of the block energy, the tone deviates ≥ 150 Hz, and the tone bin has ≥ 25× the mean power of
+  the bank bins ≥ 200 Hz away (narrowband test: a tone scores ~200, a tone at the ratio limit in white noise ~27,
+  while 4FSK blocks that pass the ratio test mostly score 9-20). A Morse decoder estimates the dot length from the
+  marks and ends a message after 1 s of silence or at carrier end. Each message then has to look like a CW ID
+  (`CwMessage::check`): 5-45 wpm, at least three characters, and, with auto pitch, a median pitch not on a band
+  edge with ≥ 75 % of the tone blocks within 50 Hz of it; and ≥ 80 % of marks and gaps fitting Morse timing (marks
+  1 or 3 units, gaps 1, 3 or ≥ 5). Messages that fail become `RxEvent::CwRejected`, which the monitor only logs at
+  debug (`implausible CW decode ignored`, with the reason). Why: DMR and YSF 4FSK voice occasionally trips single
+  tone blocks, which decoded as "E E" at 120 wpm with the pitch on a band edge (real RF, decision 18).
 - **Times**: event time = stream-start wall time + stream seconds. `rfwatch_stream_lag_seconds` (wall minus stream
   time) grows if samples are lost.
 - **Decoder**: DSD-neo runs as a child with `-i udp:127.0.0.1:<pcm_port> -s 48000 -o null --api <api_port> -f<mode>`
   and gets our discriminator audio in 20 ms datagrams. RFWatch subscribes to the API's `event` topic. A decoded row
   arriving during a carrier is attached to it; a carrier that ends without one waits `DECODE_WAIT_S` (2.5 s) for a
   late row, then is reported without it. A decode without a carrier we saw becomes a standalone `call` event.
-- **Kinds** (`rf_end.kind`): `call` (decoded), `cw_id` (CW decoded on it), `beacon` (DMR channel, undecoded,
+- **Kinds** (`rf_end.kind`): `call` (decoded), `cw_id` (a plausible CW message decoded on it; also when the text
+  does not match the callsign, then `cw_match` is false and the ID learner is not fed), `beacon` (DMR channel, undecoded,
   0.3-5 s, if `id.beacon`), `carrier` (anything else).
 - **ID learners**: one per ID kind (`cw`, `beacon`). `call` and `carrier` transmissions count as activity, which
   separates periodic IDs from activity-triggered ones. `tick` (every 0.5 s) emits `id_overdue` / `id_ok` on changes.

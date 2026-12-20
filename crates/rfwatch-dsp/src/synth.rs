@@ -1,5 +1,6 @@
 //! Synthetic cu8 IQ for tests, demos and the screenshot fixture: FM carriers
-//! with optional CW ID keying on a noise floor. Deterministic (seeded LCG).
+//! with optional CW ID keying, or 4FSK digital-voice-like bursts (DMR, YSF), on a
+//! noise floor. Deterministic (seeded LCG).
 //!
 //! [`Synth`] is one channel; [`MultiSynth`] sums several independent channels
 //! (own offset, bursts, CW IDs and CFO) into one IQ stream, as one dongle would
@@ -22,6 +23,27 @@ pub struct Burst {
     pub cfo_hz: f64,
     /// Peak amplitude (0..1 full scale).
     pub amplitude: f64,
+    /// Modulate the carrier with random 4FSK symbols for `dur_s` (ignored with `cw`).
+    pub fsk4: Option<Fsk4>,
+}
+
+/// Continuous 4FSK, symbols at ±dev/3 and ±dev (DMR: 4800 Bd, 1944 Hz; YSF C4FM: 4800 Bd, 1800 Hz).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fsk4 {
+    pub symbol_rate: f64,
+    /// Outer deviation in Hz; the inner symbols sit at a third of it.
+    pub deviation_hz: f64,
+}
+
+impl Fsk4 {
+    pub const DMR: Self = Self {
+        symbol_rate: 4_800.0,
+        deviation_hz: 1_944.0,
+    };
+    pub const YSF: Self = Self {
+        symbol_rate: 4_800.0,
+        deviation_hz: 1_800.0,
+    };
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -112,6 +134,7 @@ impl SynthChannel {
                 cw: Some(callsign.to_string()),
                 cfo_hz,
                 amplitude: 0.4,
+                fsk4: None,
             });
             // A "call" halfway to the next ID on every other cycle.
             let mid = t + id_every_s / 2.0;
@@ -122,6 +145,7 @@ impl SynthChannel {
                     cw: None,
                     cfo_hz,
                     amplitude: 0.4,
+                    fsk4: None,
                 });
             }
             t += id_every_s;
@@ -198,6 +222,10 @@ impl MultiSynth {
             spans: Vec<f64>,
             phase: f64,
             tone: f64,
+            /// 4FSK: current symbol (burst, index), its deviation, and the shaped deviation.
+            sym: Option<(usize, u64)>,
+            sym_dev: f64,
+            shaped: f64,
         }
         let rate = f64::from(self.sample_rate);
         let n = (self.total_s * rate) as u64;
@@ -221,8 +249,13 @@ impl MultiSynth {
                 spans: ch.bursts.iter().map(Burst::span).collect(),
                 phase: 0.0,
                 tone: 0.0,
+                sym: None,
+                sym_dev: 0.0,
+                shaped: 0.0,
             })
             .collect();
+        // One-pole symbol shaping (~2.4 kHz), standing in for the RRC filter.
+        let shape = 1.0 - (-TAU * 2_400.0 / rate).exp();
         let mut buf = Vec::with_capacity(65_536);
         for i in 0..n {
             let t = i as f64 / rate;
@@ -243,7 +276,21 @@ impl MultiSynth {
                         .copied()
                         .unwrap_or(false);
                 o.tone += TAU * 800.0 / rate;
-                let dev = if key { 1_500.0 * o.tone.sin() } else { 0.0 };
+                let dev = match (&b.cw, b.fsk4) {
+                    (None, Some(fsk)) => {
+                        let idx = ((t - b.start_s) * fsk.symbol_rate) as u64;
+                        if o.sym != Some((bi, idx)) {
+                            o.sym = Some((bi, idx));
+                            let level = [-3.0, -1.0, 1.0, 3.0]
+                                [((rnd() + 1.0) * 2.0).clamp(0.0, 3.0) as usize];
+                            o.sym_dev = level * fsk.deviation_hz / 3.0;
+                        }
+                        o.shaped += shape * (o.sym_dev - o.shaped);
+                        o.shaped
+                    }
+                    _ if key => 1_500.0 * o.tone.sin(),
+                    _ => 0.0,
+                };
                 o.phase = (o.phase + TAU * (o.ch.offset_hz + b.cfo_hz + dev) / rate) % TAU;
                 x.0 += b.amplitude * o.phase.cos();
                 x.1 += b.amplitude * o.phase.sin();
@@ -322,6 +369,7 @@ mod tests {
             cw: cw.map(str::to_string),
             cfo_hz,
             amplitude: 0.3,
+            fsk4: None,
         }
     }
 
