@@ -9,7 +9,7 @@ Status is against `main`: **done** (implemented and tested), **partial**, **plan
 
 | ID | Requirement | Phase | Status |
 |---|---|---|---|
-| FR-1 | One instance watches one channel with one RTL-SDR, selected by serial or index | 1 | done |
+| FR-1 | One instance owns one RTL-SDR, selected by serial or index, and watches one channel, or several fixed channels inside the dongle's span (decision 17, [multichannel.md](multichannel.md)) | 1; several channels: 2 | one channel: done; several: planned (#28; design and synthetic fixtures done) |
 | FR-2 | Configuration from TOML, every key overridable by `RFWATCH_<SECTION>_<KEY>`; path-addressed validation errors | 1 | done |
 | FR-3 | Detect carriers (noise-floor-relative squelch with hysteresis and hang time); report start, end, duration, level, SNR | 1 | done |
 | FR-4 | Measure the transmitter's frequency offset (CFO) per transmission | 1 | done |
@@ -40,5 +40,6 @@ Status is against `main`: **done** (implemented and tested), **partial**, **plan
 
 ## Out of scope (v1)
 
-Transmitting or interrogating a repeater; voice audio decoding or recording; trunked systems; wideband scanning
-of several channels per dongle; TLS for OTLP (the collector runs on the same host or LAN).
+Transmitting or interrogating a repeater; voice audio decoding or recording; trunked systems; scanning or
+retuning (several *fixed* channels inside one dongle's span are in scope, decision 17; channels beyond one span
+need another dongle and instance); TLS for OTLP (the collector runs on the same host or LAN).
