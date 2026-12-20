@@ -2,16 +2,17 @@
 
 ```
                      ┌──────────────────────── rfwatch container (one per dongle) ────────────────────────┐
- RTL-SDR ──USB──▶ rtl_tcp (child) ──TCP──▶ source ──IQ chunks──▶ DSP thread (rfwatch-dsp Receiver)
+ RTL-SDR ──USB──▶ rtl_tcp (child) ──TCP──▶ source ──IQ chunks──▶ DSP thread (rfwatch-dsp MultiReceiver:
+                     │                                             │  convert + clip count once, then per channel:)
  or any SoapySDR device ──USB──▶ rfwatch-soapy-rx (child, RX only) ──stdout──▶ source
                      │                                             │  mixer → FIR decimators → 48 kHz channel
                      │                                             │  power/noise floor/carrier detector
                      │                                             │  FM discriminator → CFO, CW tone + Morse
-                     │                                             ├──▶ 48 kHz s16 audio ──UDP──▶ DSD-neo (child)
+                     │                                             ├──▶ 48 kHz s16 audio ──UDP──▶ DSD-neo (child per digital channel)
                      │                                             │                                  │ NDJSON API (loopback)
                      │                                             ▼                                  ▼
-                     │                                     Monitor (state: carrier ↔ decode matching,
-                     │                                     ID learners, history, counters)
+                     │                                     Monitor (per channel: carrier ↔ decode matching,
+                     │                                     ID learners, counters; per stream: SDR, history)
                      │                                             │
                      │          ┌──────────────┬──────────────────┼─────────────────┐
                      │          ▼              ▼                  ▼                 ▼
@@ -23,8 +24,8 @@
 
 | Crate / dir | Role |
 |---|---|
-| `crates/rfwatch-config` | Config model, TOML + env overrides, validation, `rtl_tcp` / DSD-neo argument builders |
-| `crates/rfwatch-dsp` | Pure DSP, no I/O: `Receiver` (IQ bytes + `IqFormat` in → audio + carrier/CW events), sample formats (`iq`), filters, discriminator, carrier detector, CW decoder, synthesizer (one channel, or several in one stream with `MultiSynth`; any sample format) |
+| `crates/rfwatch-config` | Config model (`[channel]` or `[[channel]]`, normalised to a list), TOML + env overrides, validation and the channel plan, `rtl_tcp` / DSD-neo argument builders |
+| `crates/rfwatch-dsp` | Pure DSP, no I/O: `Receiver` (IQ bytes + `IqFormat` in → audio + carrier/CW events), `MultiReceiver` (one IQ stream, N channels), sample formats (`iq`), filters, discriminator, carrier detector, CW decoder, synthesizer (one channel, or several in one stream with `MultiSynth`; any sample format) |
 | `crates/rfwatch-learn` | `IdLearner`: ID period, mode, next expected, overdue |
 | `crates/rfwatch` | The service: sources, DSP thread, decoder supervisor, `Monitor`, ground-truth client and correlator, exporters, web server, CLI |
 | `web/` | Preact UI, embedded into the binary at build time (`rust-embed`) |
@@ -34,7 +35,19 @@
 
 ## Data flow details
 
-One channel per instance today; several channels per dongle are designed in [multichannel.md](multichannel.md).
+One instance owns one SDR and watches one or more fixed channels inside its span ([multichannel.md](multichannel.md),
+decisions 17 and 28).
+
+- **Channels**: `channel` is one `[channel]` table or a `[[channel]]` list (at most 8); the config crate normalises
+  both to `Config::channels`. A single table keeps the single-channel rules and its `name` defaults to
+  `station.name`; a list needs a unique `name` per channel (`[a-z0-9_-]{1,32}`) and passes the channel-plan rules
+  (inside `0.375 × sample_rate` with half the bandwidth, off DC by a bandwidth, `(bw_a + bw_b)/2 + 12.5 kHz` apart,
+  unique frequencies; IQ-image pairs and more than five channels only warn). `check-config` appends the plan
+  (offsets, edge margins, nearest neighbour, decoder ports) as `#` comments. Per-channel `callsign`, `decoder`,
+  `decoder_pcm_port`/`decoder_api_port` and `[channel.id]` override the instance-wide keys.
+- **Fan-out**: the DSP thread runs `MultiReceiver`: the chunk is converted and its clipping counted once, then each
+  channel's `Receiver` mixes, decimates and detects on its own. Events go to the `Monitor` tagged with the channel
+  index; stats carry every channel's power, floor, carrier and CFO plus the stream's sample and clip counts.
 
 
 - **Source**: `rtl_tcp` client (12-byte greeting, then tuning commands: sample rate, frequency, ppm, gain mode/gain,
@@ -64,7 +77,8 @@ One channel per instance today; several channels per dongle are designed in [mul
   mean the same as on other devices. RFWatch checks the header against the config (rate within 0.5 S/s, format if
   pinned) and stays down with a message if it doesn't match. The header fills the status `sdr` block (`tuner` = Soapy
   hardware key, `driver`, `antenna`, `iq_format`, `gain_db`). Helper logs go to RFWatch's stderr.
-- **Receiver**: the channel is shifted to 0 Hz and decimated in stages (factors 5/4/3/2) to 48 kHz; the last stage
+- **Receiver**: the channel is shifted to 0 Hz (a phasor NCO: one complex multiply per sample, re-anchored to
+  the exact phase every 4096 samples) and decimated in stages (factors 5/4/3/2) to 48 kHz; the last stage
   is the channel filter (`channel.bandwidth_hz`). Power is measured per 10 ms block. The noise floor follows drops
   quickly, rises about 3 dB per minute, and is frozen during carriers. A carrier opens at `squelch_db` above the
   floor, closes 3 dB lower after `hang_ms`, and must last 30 ms to count. The CFO is the mean discriminator output
@@ -81,8 +95,10 @@ One channel per instance today; several channels per dongle are designed in [mul
   tone blocks, which decoded as "E E" at 120 wpm with the pitch on a band edge (real RF, decision 18).
 - **Times**: event time = stream-start wall time + stream seconds. `rfwatch_stream_lag_seconds` (wall minus stream
   time) grows if samples are lost.
-- **Decoder**: DSD-neo runs as a child with `-i udp:127.0.0.1:<pcm_port> -s 48000 -o null --api <api_port> -f<mode>`
-  and gets our discriminator audio in 20 ms datagrams: s16 at 8 kHz full scale (`AUDIO_FULL_SCALE_HZ`), limited
+- **Decoder**: one DSD-neo child per channel with a digital mode and the decoder on, each with
+  `-i udp:127.0.0.1:<pcm_port> -s 48000 -o null --api <api_port> -f<mode>` (ports `decoder.pcm_port + i` and
+  `decoder.api_port + i` for channel `i`, unless the channel sets its own; validation rejects collisions and the web
+  port), supervised and restarted on its own, and fed that channel's discriminator audio in 20 ms datagrams: s16 at 8 kHz full scale (`AUDIO_FULL_SCALE_HZ`), limited
   to ±6.5 kHz (`AUDIO_LIMIT_HZ`, -1.8 dBFS; decision 27). The audio is not squelched: between carriers it is
   discriminator noise, which in a 12.5 kHz channel goes past 8 kHz on 5-10 % of samples. Clamped at the s16 rail,
   that made DSD-neo warn `Input Level CLIP` (it counts samples at +32767/-32768 per 20 ms block and warns at 0.1 %;
@@ -92,11 +108,13 @@ One channel per instance today; several channels per dongle are designed in [mul
   DSD-neo's level warnings therefore never fire on RFWatch audio; RF overload shows as `rfwatch_adc_clip_ratio`.
   RFWatch subscribes to the API's `event` topic. A decoded row
   arriving during a carrier is attached to it; a carrier that ends without one waits `DECODE_WAIT_S` (2.5 s) for a
-  late row, then is reported without it. A decode without a carrier we saw becomes a standalone `call` event.
+  late row, then is reported without it. A decode without a carrier we saw becomes a standalone `call` event. Matching is per channel: a decode only
+  meets carriers of its own channel.
 - **Kinds** (`rf_end.kind`): `call` (decoded), `cw_id` (a plausible CW message decoded on it; also when the text
   does not match the callsign, then `cw_match` is false and the ID learner is not fed), `beacon` (DMR channel, undecoded,
   0.3-5 s, if `id.beacon`), `carrier` (anything else).
-- **ID learners**: one per ID kind (`cw`, `beacon`). `call` and `carrier` transmissions count as activity, which
+- **ID learners**: one set per channel, one learner per ID kind (`cw`, `beacon`), configured by `[id]` plus the
+  channel's `[channel.id]`. `call` and `carrier` transmissions count as activity, which
   separates periodic IDs from activity-triggered ones. `tick` (every 0.5 s) emits `id_overdue` / `id_ok` on changes.
 - **Ground truth** (FR-16, decision 23; off unless `groundtruth.source` is set): a client task reads FerroSpot's
   typed SSE stream (`/api/v1/stream?topics=calls,modem,health`, anonymous, HTTPS through rustls/ring with the
@@ -111,12 +129,13 @@ One channel per instance today; several channels per dongle are designed in [mul
   either source overlaps is `gt_unexpected` (only if the stream was up since before it; `cw_id` and `beacon` are
   exempt, since FerroSpot reports neither). Snapshots open windows for active calls and close known ones, but
   ended calls in them are not judged (they may predate RFWatch). Windows without an end are dropped after 15 min.
+  With several channels, the correlator sees the first channel only (one FerroSpot station per stream).
 
 ## HTTP API (read-only)
 
 | Route | Content |
 |---|---|
-| `GET /api/v1/status` | Snapshot (see `Monitor::status`); `groundtruth` is `null` when off |
+| `GET /api/v1/status` | Snapshot (see `Monitor::status`) of the first channel, plus `channel` and `channels` (one summary per channel: name, frequency, offset, mode, carrier, floor, power, CFO, decoder, last heard, transmissions, airtime); `groundtruth` is `null` when off. `?channel=` routes are not there yet (#28) |
 | `GET /api/v1/heard?offset=&limit=` | Last-heard rows (rf_end/call events), newest first, limit ≤ 500 |
 | `GET /api/v1/signal` | Channel power and noise floor, 1 s samples, last 5 minutes (sparkline) |
 | `GET /api/v1/history?since=&until=&kind=&min_dur_s=&after=&limit=` | Kept events (`rf_end`, `cw_id`, `call`, `id_overdue`, `id_ok`, `gt_missing`, `gt_unexpected`), oldest first, cursor pages; `oldest` and `truncated` report retention. Ring of `web.query_history` events (default 20 000, ≥ 24 h of a busy hotspot), memory only. Limit 1-5000, default 500 |
@@ -134,7 +153,8 @@ query endpoints are in [data-format.md](data-format.md#query-api).
 
 `tini` is PID 1 and runs `rfwatch`, which supervises its helpers with exponential backoff (1 s → 60 s):
 `rtl_tcp` (when `sdr.run_rtl_tcp`) or `rfwatch-soapy-rx` (`sdr.source = "soapy"`; 1 s → 30 s, reset after a minute
-of streaming), and DSD-neo (when the decoder is enabled for a digital mode). The Soapy helper is restarted when it
+of streaming), and DSD-neo (one per channel with the decoder enabled for a digital mode; a crash on one channel
+does not touch the others). The Soapy helper is restarted when it
 exits (unplug: `readStream` fails, exit 3), sends no IQ for 5 s, or never sends its header (20 s, enough for
 slow device opens). On a stop, RFWatch closes the pipe first, so the helper hits EPIPE and closes the device
 cleanly, and kills it after 3 s if it hangs. Children are killed when RFWatch exits.

@@ -256,6 +256,7 @@ mod tests {
         .unwrap();
         let mut m = Monitor::new(&cfg, now_unix());
         m.on_rx(
+            0,
             RxEvent::CarrierStart {
                 t_s: 0.0,
                 rssi_dbfs: -40.0,
@@ -264,6 +265,7 @@ mod tests {
             now_unix(),
         );
         m.on_rx(
+            0,
             RxEvent::CarrierEnd {
                 t_start_s: 0.0,
                 t_end_s: 2.0,
@@ -361,7 +363,9 @@ mod tests {
 
         let (_, b) = get_body(app(), "/metrics").await;
         assert!(
-            b.contains("rfwatch_carrier_duration_seconds{station=\"ferro-2w\",site=\"default\"} 0"),
+            b.contains(
+                "rfwatch_carrier_duration_seconds{station=\"ferro-2w\",site=\"default\",channel=\"ferro-2w\"} 0"
+            ),
             "{b}"
         );
     }

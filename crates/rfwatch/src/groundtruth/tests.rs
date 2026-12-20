@@ -8,6 +8,7 @@ const T0: f64 = 1_797_736_000.0;
 fn labels() -> Labels {
     Labels {
         station: "ferro-pi5".into(),
+        channel: None,
         site: "home".into(),
         mode: "dmr".into(),
     }

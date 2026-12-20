@@ -49,8 +49,9 @@ synthetic recording in another format. Sample rates are still limited to the RTL
 
 A TOML file (`/config/rfwatch.toml`), and every key can be overridden with
 `RFWATCH_<SECTION>_<KEY>` (e.g. `RFWATCH_SDR_GAIN_DB=8.7`, `RFWATCH_WEB_LISTEN=0.0.0.0:8090`).
-Annotated examples: [`examples/`](examples/). `rfwatch check-config` validates a file and prints the
-effective settings.
+Annotated examples: [`examples/`](examples/), including several channels on one dongle
+([`home-testbed-multichannel.toml`](examples/home-testbed-multichannel.toml), `[[channel]]` list). `rfwatch
+check-config` validates a file and prints the effective settings and the channel plan.
 
 ## Documentation
 

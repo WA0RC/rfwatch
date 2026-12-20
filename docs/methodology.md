@@ -11,7 +11,7 @@ GitHub issues, one milestone per phase (0 spike on real RF, 1 MVP, 2 ID learning
 | Gate | Command |
 |---|---|
 | Rust fmt, clippy `-D warnings`, tests | `scripts/rust-gates.sh` |
-| End-to-end replay (synthetic recording through the real binary) | `scripts/e2e-synth.sh` |
+| End-to-end replay (synthetic recording through the real binary) | `scripts/e2e-synth.sh`, `scripts/e2e-multich.sh` (three channels on one 2.4 MS/s stream) |
 | Web lint, typecheck, tests, build, audit | `scripts/web-gates.sh` |
 | Image smoke test | `ENGINE=podman scripts/smoke-test.sh <image>` |
 | arm64 portability (Cortex-A53, needs arm64 binfmt) | `ENGINE=podman scripts/arm64-check.sh <arm64 image>` |
@@ -26,7 +26,9 @@ GitHub issues, one milestone per phase (0 spike on real RF, 1 MVP, 2 ID learning
   text/speed/pitch, CFO within 5 Hz).
 - **Service:** `Monitor` is synchronous and takes `now`, so carrier/decode matching, learners and overdue
   transitions are tested without a clock; router tests use `tower::ServiceExt::oneshot`.
-- **Whole binary:** `scripts/e2e-synth.sh` replays a 150 s synthetic hotspot recording and checks the JSON events.
+- **Whole binary:** `scripts/e2e-synth.sh` replays a 150 s synthetic hotspot recording and checks the JSON events;
+  `scripts/e2e-multich.sh` replays three hotspots in one 2.4 MS/s recording (two on adjacent 25 kHz channels) and
+  checks that each channel reports only its own carriers, CW IDs and CFO.
 - **Real RF (phase 0):** record IQ from the home rigs with `rtl_sdr`, keep the captures as fixtures, and check the
   decoder path against what the rigs logged (FerroSpot MQTT `received network` lines = transmitted to RF).
 

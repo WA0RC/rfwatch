@@ -6,31 +6,74 @@ use crate::C32;
 
 /// Numerically controlled oscillator that shifts a signal by `-offset_hz`
 /// (moves a channel at `offset_hz` down to 0 Hz).
+///
+/// A rotating phasor: one complex multiply per sample instead of a `sin_cos`
+/// (docs/multichannel.md section 3). The phasor is re-anchored to the exact
+/// phase every [`Mixer::ANCHOR`] samples, so neither its magnitude nor its phase
+/// drifts however long the stream runs.
 #[derive(Debug, Clone)]
 pub struct Mixer {
+    /// Exact phase (radians, wrapped) at the next anchor.
     phase: f64,
+    /// Phase step per sample.
     step: f64,
+    /// `exp(i * step)`.
+    rot: num_complex::Complex<f64>,
+    /// Current oscillator value.
+    osc: num_complex::Complex<f64>,
+    /// Samples until the next anchor.
+    left: usize,
 }
 
 impl Mixer {
+    /// Samples between re-anchoring the phasor to `sin_cos` of the exact phase.
+    pub const ANCHOR: usize = 4_096;
+
     #[must_use]
     pub fn new(offset_hz: f64, sample_rate: f64) -> Self {
+        let step = -std::f64::consts::TAU * offset_hz / sample_rate;
         Self {
             phase: 0.0,
-            step: -2.0 * std::f64::consts::PI * offset_hz / sample_rate,
+            step,
+            rot: num_complex::Complex::from_polar(1.0, step),
+            osc: num_complex::Complex::new(1.0, 0.0),
+            left: 0,
         }
     }
 
+    fn anchor(&mut self) {
+        let (sin, cos) = self.phase.sin_cos();
+        self.osc = num_complex::Complex::new(cos, sin);
+        let n = Self::ANCHOR as f64;
+        self.phase = (self.phase + self.step * n).rem_euclid(std::f64::consts::TAU);
+        self.left = Self::ANCHOR;
+    }
+
+    #[inline]
+    fn next(&mut self) -> C32 {
+        if self.left == 0 {
+            self.anchor();
+        }
+        self.left -= 1;
+        let o = C32::new(self.osc.re as f32, self.osc.im as f32);
+        self.osc *= self.rot;
+        o
+    }
+
+    /// Mix `x` in place.
     pub fn process(&mut self, x: &mut [C32]) {
         for s in x {
-            let (sin, cos) = self.phase.sin_cos();
-            *s *= C32::new(cos as f32, sin as f32);
-            self.phase += self.step;
-            if self.phase > std::f64::consts::PI {
-                self.phase -= std::f64::consts::TAU;
-            } else if self.phase < -std::f64::consts::PI {
-                self.phase += std::f64::consts::TAU;
-            }
+            *s *= self.next();
+        }
+    }
+
+    /// Mix `input` into `out` (cleared first): the shared IQ chunk stays untouched
+    /// for the other channels.
+    pub fn process_into(&mut self, input: &[C32], out: &mut Vec<C32>) {
+        out.clear();
+        out.reserve(input.len());
+        for &s in input {
+            out.push(s * self.next());
         }
     }
 }
@@ -65,6 +108,11 @@ pub fn lowpass(num_taps: usize, cutoff: f32) -> Vec<f32> {
 }
 
 /// FIR low-pass followed by keep-one-in-`factor`.
+///
+/// The delay line is stored twice (`buf[i]` and `buf[i + n]`), so the window of
+/// the last `n` samples is always one contiguous slice; the dot product runs
+/// over plain slices with four partial sums, which the compiler vectorises
+/// (SSE2/NEON baseline, no wider SIMD assumed).
 #[derive(Debug, Clone)]
 pub struct FirDecimator {
     taps: Vec<f32>,
@@ -80,7 +128,7 @@ impl FirDecimator {
         let n = taps.len();
         Self {
             taps,
-            buf: vec![C32::new(0.0, 0.0); n],
+            buf: vec![C32::new(0.0, 0.0); 2 * n],
             pos: 0,
             factor: factor.max(1),
             count: 0,
@@ -91,20 +139,39 @@ impl FirDecimator {
         let n = self.taps.len();
         for &x in input {
             self.buf[self.pos] = x;
-            self.pos = (self.pos + 1) % n;
+            self.buf[self.pos + n] = x;
+            self.pos += 1;
+            if self.pos == n {
+                self.pos = 0;
+            }
             self.count += 1;
             if self.count == self.factor {
                 self.count = 0;
                 // Oldest sample sits at `pos`; taps are symmetric so direction doesn't matter.
-                let mut acc = C32::new(0.0, 0.0);
-                let (head, tail) = self.buf.split_at(self.pos);
-                for (s, t) in tail.iter().chain(head.iter()).zip(&self.taps) {
-                    acc += s * t;
-                }
-                out.push(acc);
+                out.push(dot(&self.buf[self.pos..self.pos + n], &self.taps));
             }
         }
     }
+}
+
+/// `sum(x[i] * t[i])` with four partial sums per component.
+#[inline]
+fn dot(x: &[C32], t: &[f32]) -> C32 {
+    let mut re = [0.0f32; 4];
+    let mut im = [0.0f32; 4];
+    let (xc, xr) = x.as_chunks::<4>();
+    let (tc, tr) = t.as_chunks::<4>();
+    for (xs, ts) in xc.iter().zip(tc) {
+        for k in 0..4 {
+            re[k] += xs[k].re * ts[k];
+            im[k] += xs[k].im * ts[k];
+        }
+    }
+    let mut acc = C32::new(re.iter().sum(), im.iter().sum());
+    for (s, &k) in xr.iter().zip(tr) {
+        acc += s * k;
+    }
+    acc
 }
 
 /// A cascade of decimators from `in_rate` down to `out_rate` (an integer ratio),
@@ -113,6 +180,7 @@ impl FirDecimator {
 pub struct DecimationChain {
     stages: Vec<FirDecimator>,
     scratch: Vec<C32>,
+    cur: Vec<C32>,
 }
 
 impl DecimationChain {
@@ -159,17 +227,36 @@ impl DecimationChain {
         Self {
             stages,
             scratch: Vec::new(),
+            cur: Vec::new(),
         }
     }
 
-    pub fn process(&mut self, input: &[C32], out: &mut Vec<C32>) {
-        let mut cur: Vec<C32> = input.to_vec();
-        for st in &mut self.stages {
-            self.scratch.clear();
-            st.process(&cur, &mut self.scratch);
-            std::mem::swap(&mut cur, &mut self.scratch);
+    /// Multiply-accumulates per input sample (complex sample x real tap = 2 MACs
+    /// per tap per output), for the CPU budget in `docs/multichannel.md`.
+    #[must_use]
+    pub fn macs_per_input_sample(&self) -> f64 {
+        let mut rate = 1.0;
+        let mut macs = 0.0;
+        for st in &self.stages {
+            rate /= st.factor as f64;
+            macs += 2.0 * st.taps.len() as f64 * rate;
         }
-        out.extend_from_slice(&cur);
+        macs
+    }
+
+    pub fn process(&mut self, input: &[C32], out: &mut Vec<C32>) {
+        let Some((first, rest)) = self.stages.split_first_mut() else {
+            out.extend_from_slice(input);
+            return;
+        };
+        self.cur.clear();
+        first.process(input, &mut self.cur);
+        for st in rest {
+            self.scratch.clear();
+            st.process(&self.cur, &mut self.scratch);
+            std::mem::swap(&mut self.cur, &mut self.scratch);
+        }
+        out.extend_from_slice(&self.cur);
     }
 }
 
@@ -193,6 +280,41 @@ mod tests {
         for s in &x {
             assert!((s.re - 1.0).abs() < 1e-3 && s.im.abs() < 1e-3, "{s}");
         }
+    }
+
+    /// The phasor NCO matches `sin_cos` per sample over a long run (no drift), at
+    /// the test bed's offsets and rate, and through every anchor boundary.
+    #[test]
+    fn phasor_nco_matches_exact_oscillator() {
+        let rate = 2_400_000.0;
+        for offset in [100_000.0, 200_000.0, -312_345.6, 18_750.0] {
+            let mut m = Mixer::new(offset, rate);
+            let n = 2_400_000; // one second, 585 anchors
+            let mut x = vec![C32::new(1.0, 0.0); n];
+            // Odd chunk sizes so anchors fall mid-chunk.
+            for c in x.chunks_mut(10_007) {
+                m.process(c);
+            }
+            let step = -std::f64::consts::TAU * offset / rate;
+            let mut worst = 0.0f32;
+            for (i, s) in x.iter().enumerate().step_by(997) {
+                let (sin, cos) = (step * i as f64).sin_cos();
+                worst = worst.max((s - C32::new(cos as f32, sin as f32)).norm());
+            }
+            assert!(worst < 1e-5, "offset {offset}: error {worst}");
+            let mut y = Vec::new();
+            Mixer::new(offset, rate).process_into(&vec![C32::new(0.5, 0.0); 9_000], &mut y);
+            let (sin, cos) = (step * 8_999.0).sin_cos();
+            assert!((y[8_999] - C32::new(0.5 * cos as f32, 0.5 * sin as f32)).norm() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn chain_cost_matches_the_design_table() {
+        // docs/multichannel.md section 3: 2.4 MS/s -> 5, 5, 2 with 41, 41, 63 taps.
+        let c = DecimationChain::new(2_400_000, 48_000, 12_500);
+        let macs = c.macs_per_input_sample() * 2_400_000.0;
+        assert!((macs / 1e6 - 53.3).abs() < 0.5, "{macs}");
     }
 
     #[test]

@@ -1,4 +1,9 @@
 //! One channel's receiver: IQ bytes in, audio + carrier/CW events out.
+//!
+//! [`Receiver`] is the per-channel part (mixer, decimator chain, power, carrier,
+//! discriminator, CFO, CW). [`MultiReceiver`] is the shared front for several
+//! channels on one IQ stream (`docs/multichannel.md` section 3): it converts each
+//! chunk once, counts clipping once, and fans the samples out to every channel.
 
 use crate::carrier::{CarrierDetector, CarrierEdge};
 use crate::cw::{CwMessage, MorseDecoder, TONE_BLOCK, ToneDetector};
@@ -89,6 +94,8 @@ pub struct Receiver {
     blocks: u64,
     cfo: (f64, u64),
     stats: RxStats,
+    iq: Vec<C32>,
+    mixed: Vec<C32>,
     chan: Vec<C32>,
     hz: Vec<f32>,
 }
@@ -108,9 +115,18 @@ impl Receiver {
             blocks: 0,
             cfo: (0.0, 0),
             stats: RxStats::default(),
+            iq: Vec::new(),
+            mixed: Vec::new(),
             chan: Vec::new(),
             hz: Vec::new(),
         }
+    }
+
+    /// Multiply-accumulates per input sample: mixer (one complex multiply, 4 MACs,
+    /// plus the oscillator's own 4) and the decimator chain.
+    #[must_use]
+    pub fn macs_per_input_sample(&self) -> f64 {
+        8.0 + self.chain.macs_per_input_sample()
     }
 
     #[must_use]
@@ -120,13 +136,22 @@ impl Receiver {
 
     /// Process raw IQ bytes in `format` (whole samples; a trailing partial sample is ignored).
     pub fn process(&mut self, format: IqFormat, bytes: &[u8]) -> RxOutput {
-        self.stats.samples += (bytes.len() / format.bytes_per_sample()) as u64;
         self.stats.clipped += format.count_clipped(bytes) as u64;
-        let mut iq = Vec::new();
+        let mut iq = std::mem::take(&mut self.iq);
+        iq.clear();
         format.to_iq(bytes, &mut iq);
-        self.mixer.process(&mut iq);
+        let out = self.process_iq(&iq);
+        self.iq = iq;
+        out
+    }
+
+    /// Process complex samples already converted by a shared front end
+    /// ([`MultiReceiver`]); `iq` is left untouched.
+    pub fn process_iq(&mut self, iq: &[C32]) -> RxOutput {
+        self.stats.samples += iq.len() as u64;
+        self.mixer.process_into(iq, &mut self.mixed);
         self.chan.clear();
-        self.chain.process(&iq, &mut self.chan);
+        self.chain.process(&self.mixed, &mut self.chan);
         self.hz.clear();
         self.disc.process(&self.chan, &mut self.hz);
 
@@ -239,6 +264,76 @@ impl Receiver {
                 reason: r.as_str(),
             },
         }
+    }
+}
+
+/// Several channels on one IQ stream: one conversion and one clip count per
+/// chunk, then one [`Receiver`] per channel, all on the caller's thread.
+#[derive(Debug)]
+pub struct MultiReceiver {
+    receivers: Vec<Receiver>,
+    iq: Vec<C32>,
+    samples: u64,
+    clipped: u64,
+}
+
+impl MultiReceiver {
+    #[must_use]
+    pub fn new(cfgs: &[ReceiverConfig]) -> Self {
+        Self {
+            receivers: cfgs.iter().map(Receiver::new).collect(),
+            iq: Vec::new(),
+            samples: 0,
+            clipped: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.receivers.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.receivers.is_empty()
+    }
+
+    /// One output per channel, in config order.
+    pub fn process(&mut self, format: IqFormat, bytes: &[u8]) -> Vec<RxOutput> {
+        self.clipped += format.count_clipped(bytes) as u64;
+        self.iq.clear();
+        format.to_iq(bytes, &mut self.iq);
+        self.samples += self.iq.len() as u64;
+        let iq = &self.iq;
+        self.receivers
+            .iter_mut()
+            .map(|r| r.process_iq(iq))
+            .collect()
+    }
+
+    /// Channel `i`'s stats; `samples` and `clipped` are the stream's (shared by all).
+    #[must_use]
+    pub fn stats(&self, i: usize) -> RxStats {
+        RxStats {
+            samples: self.samples,
+            clipped: self.clipped,
+            ..self.receivers[i].stats()
+        }
+    }
+
+    /// Every channel's stats, in config order.
+    #[must_use]
+    pub fn all_stats(&self) -> Vec<RxStats> {
+        (0..self.receivers.len()).map(|i| self.stats(i)).collect()
+    }
+
+    /// Multiply-accumulates per input sample over all channels.
+    #[must_use]
+    pub fn macs_per_input_sample(&self) -> f64 {
+        self.receivers
+            .iter()
+            .map(Receiver::macs_per_input_sample)
+            .sum()
     }
 }
 
@@ -501,5 +596,266 @@ mod tests {
             .collect();
         assert!(events.is_empty(), "{events:?}");
         assert!(rx.stats().floor_dbfs.is_some());
+    }
+
+    mod multi {
+        use super::super::*;
+        use crate::synth::{Burst, Fsk4, MultiSynth, SynthChannel};
+
+        const RATE: u32 = 480_000;
+        /// Five channels on a 25 kHz raster, all on one side of DC (as on the test bed).
+        const OFFSETS: [f64; 5] = [50_000.0, 75_000.0, 100_000.0, 125_000.0, 150_000.0];
+
+        fn rx_cfg(offset_hz: f64) -> ReceiverConfig {
+            ReceiverConfig {
+                sample_rate: RATE,
+                offset_hz,
+                bandwidth_hz: 12_500,
+                squelch_db: 10.0,
+                hang_ms: 400,
+                cw: true,
+                cw_pitch_hz: None,
+            }
+        }
+
+        fn burst(start_s: f64, dur_s: f64, cw: Option<&str>, cfo_hz: f64, amplitude: f64) -> Burst {
+            Burst {
+                start_s,
+                dur_s,
+                cw: cw.map(str::to_string),
+                cfo_hz,
+                amplitude,
+                fsk4: None,
+            }
+        }
+
+        fn run(m: &MultiSynth, offsets: &[f64]) -> (MultiReceiver, Vec<Vec<RxEvent>>) {
+            let cfgs: Vec<_> = offsets.iter().map(|&o| rx_cfg(o)).collect();
+            let mut rx = MultiReceiver::new(&cfgs);
+            let mut events = vec![Vec::new(); offsets.len()];
+            m.render(|b| {
+                for (ev, o) in events.iter_mut().zip(rx.process(IqFormat::Cu8, b)) {
+                    ev.extend(o.events);
+                }
+            });
+            (rx, events)
+        }
+
+        /// Five channels, overlapping on air, each with its own CW ID or carrier
+        /// and CFO: every channel reports exactly its own transmission.
+        #[test]
+        fn five_channels_each_see_only_their_own() {
+            // (CW text, CFO, start): IDs on 0, 2, 4; plain carriers on 1 and 3.
+            let plan: [(Option<&str>, f64, f64); 5] = [
+                (Some("NZ0P"), -190.0, 1.0),
+                (None, -95.0, 1.6),
+                (Some("N0CALL"), 60.0, 2.2),
+                (None, 150.0, 2.8),
+                (Some("W1AW"), 230.0, 3.4),
+            ];
+            let m = MultiSynth {
+                sample_rate: RATE,
+                total_s: 12.0,
+                noise: 0.02,
+                seed: 5,
+                channels: OFFSETS
+                    .iter()
+                    .zip(&plan)
+                    .map(|(&offset_hz, &(cw, cfo, start))| SynthChannel {
+                        offset_hz,
+                        bursts: vec![burst(start, 4.0, cw, cfo, 0.15)],
+                    })
+                    .collect(),
+            };
+            let (rx, events) = run(&m, &OFFSETS);
+            for (i, ((ev, &(cw, cfo, start)), o)) in
+                events.iter().zip(&plan).zip(OFFSETS).enumerate()
+            {
+                let ends: Vec<(f64, f32)> = ev
+                    .iter()
+                    .filter_map(|e| match e {
+                        RxEvent::CarrierEnd {
+                            t_start_s, cfo_hz, ..
+                        } => Some((*t_start_s, cfo_hz.unwrap_or(f32::NAN))),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(ends.len(), 1, "channel {i} ({o} Hz): {ev:?}");
+                assert!(
+                    (ends[0].0 - start).abs() < 0.05,
+                    "channel {i}: start {}",
+                    ends[0].0
+                );
+                assert!(
+                    (f64::from(ends[0].1) - cfo).abs() < 15.0,
+                    "channel {i}: CFO {} vs {cfo}",
+                    ends[0].1
+                );
+                let ids: Vec<&str> = ev
+                    .iter()
+                    .filter_map(|e| match e {
+                        RxEvent::CwId { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(ids, cw.into_iter().collect::<Vec<_>>(), "channel {i}");
+            }
+            // Clipping and samples are per stream: every channel reports the same.
+            let st = rx.all_stats();
+            assert!(
+                st.iter()
+                    .all(|s| s.samples == 12 * u64::from(RATE) && s.clipped == st[0].clipped)
+            );
+            assert_eq!(rx.len(), 5);
+        }
+
+        /// docs/multichannel.md section 9: a silent channel 25 kHz from a strong
+        /// active one (DMR-like 4FSK, the widest signal on the bed) stays below
+        /// -30 dB relative to it, raises no carrier, and its floor barely moves.
+        #[test]
+        fn adjacent_channel_crosstalk_stays_below_30_db() {
+            let mut active = burst(1.0, 6.0, None, 120.0, 0.6);
+            active.fsk4 = Some(Fsk4::DMR);
+            let m = MultiSynth {
+                sample_rate: RATE,
+                total_s: 8.0,
+                noise: 0.01,
+                seed: 9,
+                channels: vec![SynthChannel {
+                    offset_hz: OFFSETS[1],
+                    bursts: vec![active],
+                }],
+            };
+            let offs = [OFFSETS[0], OFFSETS[1], OFFSETS[2]];
+            let cfgs: Vec<_> = offs.iter().map(|&o| rx_cfg(o)).collect();
+            let mut rx = MultiReceiver::new(&cfgs);
+            let mut events = vec![Vec::new(); 3];
+            let mut idle_floor = [None; 3];
+            let mut during: Vec<[f32; 3]> = Vec::new();
+            let mut t = 0.0;
+            m.render(|b| {
+                for (ev, o) in events.iter_mut().zip(rx.process(IqFormat::Cu8, b)) {
+                    ev.extend(o.events);
+                }
+                t += (b.len() / 2) as f64 / f64::from(RATE);
+                let st = rx.all_stats();
+                if (0.8..0.95).contains(&t) {
+                    for (f, s) in idle_floor.iter_mut().zip(&st) {
+                        *f = s.floor_dbfs;
+                    }
+                }
+                if (2.0..6.5).contains(&t) {
+                    during.push([st[0].power_dbfs, st[1].power_dbfs, st[2].power_dbfs]);
+                }
+            });
+            assert!(during.len() > 10, "{}", during.len());
+            let mean = |k: usize| during.iter().map(|p| p[k]).sum::<f32>() / during.len() as f32;
+            let (p_lo, p_on, p_hi) = (mean(0), mean(1), mean(2));
+            for (name, p) in [("below", p_lo), ("above", p_hi)] {
+                assert!(
+                    p - p_on < -30.0,
+                    "neighbour {name}: {:.1} dB relative",
+                    p - p_on
+                );
+            }
+            assert_eq!(
+                events[1]
+                    .iter()
+                    .filter(|e| matches!(e, RxEvent::CarrierEnd { .. }))
+                    .count(),
+                1
+            );
+            for k in [0, 2] {
+                assert!(events[k].is_empty(), "silent channel {k}: {:?}", events[k]);
+                let rise = rx.stats(k).floor_dbfs.unwrap() - idle_floor[k].unwrap();
+                assert!(rise.abs() < 3.0, "channel {k} floor moved {rise:.1} dB");
+            }
+        }
+
+        /// A one-channel `MultiReceiver` is exactly today's Receiver.
+        #[test]
+        fn one_channel_multi_equals_receiver() {
+            let m = MultiSynth {
+                sample_rate: RATE,
+                total_s: 6.0,
+                noise: 0.02,
+                seed: 3,
+                channels: vec![SynthChannel {
+                    offset_hz: -60_000.0,
+                    bursts: vec![burst(1.0, 0.0, Some("NZ0P"), 180.0, 1.1)],
+                }],
+            };
+            let mut single = Receiver::new(&rx_cfg(-60_000.0));
+            let mut multi = MultiReceiver::new(&[rx_cfg(-60_000.0)]);
+            let (mut a, mut b) = (RxOutput::default(), RxOutput::default());
+            m.render(|c| {
+                let o = single.process(IqFormat::Cu8, c);
+                a.audio.extend(o.audio);
+                a.events.extend(o.events);
+                let mut o = multi.process(IqFormat::Cu8, c);
+                let o = o.remove(0);
+                b.audio.extend(o.audio);
+                b.events.extend(o.events);
+            });
+            assert_eq!(a, b);
+            assert!(a.events.iter().any(|e| matches!(e, RxEvent::CwId { .. })));
+            assert_eq!(single.stats(), multi.stats(0));
+            assert!(multi.stats(0).clipped > 0, "overdriven burst should clip");
+        }
+
+        /// Throughput at 2.4 MS/s for 1 and 5 channels (the test bed plan), in
+        /// MAC/s and share of one core. Not a pass/fail test:
+        /// `cargo test --release -p rfwatch-dsp -- --ignored --nocapture bench`.
+        #[test]
+        #[ignore = "timing; run in release with --ignored --nocapture"]
+        fn bench_fanout_2400k() {
+            const FAST: u32 = 2_400_000;
+            let secs = 10.0;
+            let offs = [100_000.0, 150_000.0, 200_000.0, 250_000.0, 300_000.0];
+            let m = MultiSynth {
+                sample_rate: FAST,
+                total_s: secs,
+                noise: 0.02,
+                seed: 1,
+                channels: offs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &o)| {
+                        SynthChannel::hotspot(o, secs, 4.0, "NZ0P", 100.0, 0.5 + 0.3 * i as f64)
+                    })
+                    .collect(),
+            };
+            let mut bytes = Vec::new();
+            m.render(|b| bytes.extend_from_slice(b));
+            for n in [1usize, 2, 3, 5] {
+                let cfgs: Vec<_> = offs[..n]
+                    .iter()
+                    .map(|&o| ReceiverConfig {
+                        sample_rate: FAST,
+                        ..rx_cfg(o)
+                    })
+                    .collect();
+                let mut best = f64::INFINITY;
+                let mut macs = 0.0;
+                for _ in 0..3 {
+                    let mut rx = MultiReceiver::new(&cfgs);
+                    macs = rx.macs_per_input_sample();
+                    let t = std::time::Instant::now();
+                    for c in bytes.chunks(262_144) {
+                        std::hint::black_box(rx.process(IqFormat::Cu8, c));
+                    }
+                    best = best.min(t.elapsed().as_secs_f64());
+                }
+                let samples = secs * f64::from(FAST);
+                println!(
+                    "bench: {n} channel(s) at 2.4 MS/s: {:.1} M MAC/s needed ({:.1} M MAC/s per channel), {:.3} s per {secs} s of IQ = {:.1} % of one core, {:.0} M MAC/s achieved",
+                    macs * f64::from(FAST) / 1e6,
+                    macs * f64::from(FAST) / 1e6 / n as f64,
+                    best,
+                    100.0 * best / secs,
+                    macs * samples / best / 1e6
+                );
+            }
+        }
     }
 }

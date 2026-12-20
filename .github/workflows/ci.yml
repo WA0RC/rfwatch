@@ -37,6 +37,7 @@ jobs:
         run: |
           cargo build --release --locked -p rfwatch
           scripts/e2e-synth.sh --native
+          scripts/e2e-multich.sh --native
 
   cargo-deny:
     name: Rust supply chain (cargo-deny)

@@ -1,7 +1,9 @@
 # Several channels per dongle (design)
 
-Status: **design accepted** (decision 17). Synthetic fixtures exist (`synth --channel`, `MultiSynth`); the runtime
-is still single-channel. Tracking: #28.
+Status: **runtime phases 1-2 done** (decisions 17 and 28): `[[channel]]` config and plan validation, DSP fan-out
+with a phasor NCO, one DSD-neo per digital channel, per-channel events, learners and metric labels, and
+`scripts/e2e-multich.sh` in CI. Still open: `?channel=` API routes and the UI switcher, overload flags, Pi
+measurements and the real-RF check (section 10). Example: `examples/home-testbed-multichannel.toml`. Tracking: #28.
 
 **Goal:** one RTL-SDR, one RFWatch instance, several fixed channels inside the dongle's span. The first user is
 the FerroSpot test bed: ferro-pi5 (DMR duplex, TX 438.650 MHz), ferro-2w (YSF simplex, TX 438.750 MHz) and later
@@ -120,6 +122,32 @@ about 13 % of a Pi 5 core (A76, 2.4 GHz) or 17 % of a Pi 4 core (A72, 1.8 GHz), 
    channels onto the bank's raster (a 12.5 kHz raster doubles M), needs an FFT dependency and fine mixers for
    off-raster channels anyway. Not worth it for ≤ 5 channels; revisit only if measurements say so.
 
+**Implemented** (option 1): `MultiReceiver` converts each chunk once and counts clipping once, then runs one
+`Receiver` per channel. The mixer is a rotating phasor (one complex multiply per sample) re-anchored to the exact
+`sin_cos` phase every 4096 samples, so it neither drifts in phase nor in magnitude (`phasor_nco_matches_exact_oscillator`:
+error < 1e-5 over one second at 2.4 MS/s). The FIR decimators keep their delay line twice so every window is one
+contiguous slice, with four partial sums the compiler vectorises on the SSE2/NEON baseline (no AVX assumed).
+
+**Measured** (`cargo test --release -p rfwatch-dsp -- --ignored --nocapture bench`, toolbox container on an
+Intel i9-13900KS, x86-64 baseline target, 10 s of the 5-channel test-bed plan at 2.4 MS/s, best of 3, decoders and
+monitor excluded):
+
+| Channels | Needed (M MAC/s) | CPU time per 10 s of IQ | Share of one core | Achieved (G MAC/s) |
+|---|---|---|---|---|
+| 1 | 72.5 | 0.191 s | 1.9 % | 3.8 |
+| 2 | 145.0 | 0.348 s | 3.5 % | 4.2 |
+| 3 | 217.4 | 0.504 s | 5.0 % | 4.3 |
+| 5 | 362.4 | 0.818 s | 8.2 % | 4.4 |
+
+"Needed" counts the mixer as 8 MACs per sample (signal and oscillator multiply) plus the FIR taps, hence 72.5 rather
+than the 63 M above. Fit: about 1.6 % of a core per channel plus 0.3 % for the shared conversion. Before the FIR
+change the same run took 15 % for five channels; with `sin_cos` per sample it would add the 25-50 % estimated above.
+
+**Pi 5 extrapolation (not measured yet):** an A76 at 2.4 GHz runs this kind of 128-bit float code roughly 3-4×
+slower than a 13900KS P-core (clock 2.4 vs 5.8 GHz, narrower core), so five channels should take about 25-35 % of
+one Pi 5 core and one channel 6-8 %, inside the 50 % target. A Pi 4 (A72, 1.8 GHz) is perhaps twice as slow again
+(50-70 %, at the limit). The shared front end (option 2) is the next step only if the Pi measurement disagrees.
+
 Threads: one DSP thread runs all receivers per chunk. If that thread exceeds ~50 % of a core, give each receiver
 its own thread fed with a shared `Arc<[C32]>` chunk (the Pi has 4 cores; DSD-neo children take the rest).
 
@@ -137,7 +165,7 @@ its own thread fed with a shared `Arc<[C32]>` chunk (the Pi has 4 cores; DSD-neo
 
 ## 4. Decoders
 
-One DSD-neo child per channel with a digital mode and `decoder = true`; CW-only/analog channels get none.
+**Implemented.** One DSD-neo child per channel with a digital mode and `decoder = true`; CW-only/analog channels get none.
 Ports, by the channel's index `i` in config order: `pcm_port = decoder.pcm_port + i`, `api_port =
 decoder.api_port + i` (defaults 7355… and 9911…), unless the channel sets its own. Validation rejects collisions.
 Each child has its own supervisor and backoff; a crash on one channel doesn't touch the others. Decodes are matched
@@ -232,14 +260,14 @@ Tests:
 
 - [x] Decision 17, FR-1 and out-of-scope amended, this design
 - [x] Multi-channel synthetic fixtures (`MultiSynth`, `synth --channel`) and spectral/cross-talk tests
-- [ ] Config: `channel` as table or list, `name`, `callsign`, `decoder`, `[channel.id]`; plan validation; `check-config` plan output; `examples/ferrospot-bed.toml`
-- [ ] DSP: split `Receiver` into shared front (conversion, clipping) and per-channel part; phasor NCO
-- [ ] Pipeline: N receivers on one DSP thread; per-channel audio to per-channel UDP ports
-- [ ] Decoder supervisor per digital channel; port allocation
-- [ ] Monitor: per-channel state, learners, history; `channel` on events; `stats` reshaped
-- [ ] Exporters: `channel` label, `rfwatch_channel_info`, docs/data-format.md table and migration note
-- [ ] API `?channel=`, `/api/v1/channels`; UI overview and switcher
-- [ ] `scripts/e2e-multich.sh` in CI
-- [ ] Measure CPU (Pi 5, Pi 4, Wyse); shared front end only if over budget
+- [x] Config: `channel` as table or list, `name`, `callsign`, `decoder`, `[channel.id]`; plan validation; `check-config` plan output; `examples/home-testbed-multichannel.toml` (decision 28)
+- [x] DSP: split `Receiver` into shared front (conversion, clipping) and per-channel part; phasor NCO
+- [x] Pipeline: N receivers on one DSP thread; per-channel audio to per-channel UDP ports
+- [x] Decoder supervisor per digital channel; port allocation
+- [x] Monitor: per-channel state, learners, history; `channel` on events; `stats` reshaped
+- [x] Exporters: `channel` label, `rfwatch_channel_info`, docs/data-format.md table and migration note
+- [ ] API `?channel=`, `/api/v1/channels`; UI overview and switcher (today: first channel, plus `status.channels`)
+- [x] `scripts/e2e-multich.sh` in CI
+- [ ] Measure CPU (Pi 5, Pi 4, Wyse); shared front end only if over budget (toolbox x86 measured, section 3)
 - [ ] Overload: `clipped` flag per transmission, desense detection
 - [ ] Real-RF check on the FerroSpot bed (needs the maintainer's approval of the frequency move)

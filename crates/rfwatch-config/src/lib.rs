@@ -1,9 +1,13 @@
 //! RFWatch configuration.
 //!
-//! One RFWatch instance watches one channel with one SDR. The configuration
-//! comes from a TOML file, and every scalar key can be overridden by an
-//! environment variable named `RFWATCH_<SECTION>_<KEY>` (for example
-//! `RFWATCH_SDR_GAIN_DB=12.5` or `RFWATCH_WEB_LISTEN=0.0.0.0:8090`).
+//! One RFWatch instance owns one SDR and watches one or more fixed channels
+//! inside its span (decision 17, `docs/multichannel.md`). `channel` is either a
+//! single `[channel]` table (one channel, today's configs) or a `[[channel]]`
+//! list; both normalise to [`Config::channels`]. The configuration comes from a
+//! TOML file, and every scalar key can be overridden by an environment variable
+//! named `RFWATCH_<SECTION>_<KEY>` (for example `RFWATCH_SDR_GAIN_DB=12.5` or
+//! `RFWATCH_WEB_LISTEN=0.0.0.0:8090`). For a `[[channel]]` list, channel keys
+//! are `RFWATCH_CHANNEL_<NAME>_<KEY>` (name upper-cased, `-` as `_`).
 //! Environment values are parsed as TOML scalars (integer, float, boolean),
 //! falling back to a string.
 
@@ -37,17 +41,50 @@ const SECTIONS: &[&str] = &[
     "groundtruth",
 ];
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+/// Most channels per instance (CPU budget, `docs/multichannel.md` section 3).
+pub const MAX_CHANNELS: usize = 8;
+/// Above this many channels `check-config` warns about CPU.
+pub const WARN_CHANNELS: usize = 5;
+/// Usable share of the sample rate, each side of DC: `abs(offset) + bw/2 <= 0.375 fs`.
+pub const USABLE_SPAN: f64 = 0.375;
+/// Guard band between two channels' edges.
+pub const GUARD_HZ: u64 = 12_500;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
     pub station: Station,
     pub sdr: Sdr,
-    pub channel: Channel,
+    /// The channels, in config order. Written as one `[channel]` table or a
+    /// `[[channel]]` list; always at least one after loading.
+    #[serde(rename = "channel")]
+    pub channels: Vec<Channel>,
     pub id: Id,
     pub decoder: Decoder,
     pub export: Export,
     pub web: Web,
     pub groundtruth: GroundTruth,
+    /// `true` when the file used the `[[channel]]` list shape: list configs get
+    /// the channel-plan rules and `channel[i].` paths; a single `[channel]`
+    /// table keeps the single-channel rules it always had.
+    #[serde(skip)]
+    pub channel_list: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            station: Station::default(),
+            sdr: Sdr::default(),
+            channels: vec![Channel::default()],
+            id: Id::default(),
+            decoder: Decoder::default(),
+            export: Export::default(),
+            web: Web::default(),
+            groundtruth: GroundTruth::default(),
+            channel_list: false,
+        }
+    }
 }
 
 /// What is being watched. `name` becomes the `station` label on every event and metric.
@@ -375,26 +412,114 @@ impl Mode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Channel {
+    /// The `channel` label on events and metrics, `[a-z0-9_-]{1,32}`, unique.
+    /// Required in a `[[channel]]` list; a single `[channel]` defaults to `station.name`.
+    pub name: String,
     pub freq_hz: u64,
     pub mode: Mode,
+    /// CW match target for this channel; unset = `station.callsign`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callsign: Option<String>,
     /// Channel filter width.
     pub bandwidth_hz: u32,
     /// Carrier detection threshold above the learned noise floor.
     pub squelch_db: f32,
     /// A carrier must stay below the threshold this long before it counts as ended.
     pub hang_ms: u32,
+    /// Run a DSD-neo child for this channel; unset = `decoder.enabled` for digital
+    /// modes (`fm` never has one). `false` = CW/carrier only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decoder: Option<bool>,
+    /// UDP port this channel's audio goes to; unset = `decoder.pcm_port + index`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decoder_pcm_port: Option<u16>,
+    /// This channel's DSD-neo API port; unset = `decoder.api_port + index`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decoder_api_port: Option<u16>,
+    /// Per-channel `[id]` keys (`[channel.id]`); unset keys come from `[id]`.
+    #[serde(skip_serializing_if = "IdOverride::is_empty")]
+    pub id: IdOverride,
 }
 
 impl Default for Channel {
     fn default() -> Self {
         Self {
+            name: String::new(),
             freq_hz: 0,
             mode: Mode::Auto,
+            callsign: None,
             bandwidth_hz: 12_500,
             squelch_db: 10.0,
             hang_ms: 400,
+            decoder: None,
+            decoder_pcm_port: None,
+            decoder_api_port: None,
+            id: IdOverride::default(),
         }
     }
+}
+
+/// `[channel.id]`: any `[id]` key, for one channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct IdOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cw: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cw_pitch_hz: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_interval_s: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_samples: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grace_s: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub beacon: Option<bool>,
+}
+
+impl IdOverride {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// `base` with this override's keys applied.
+    #[must_use]
+    pub fn apply(&self, base: &Id) -> Id {
+        Id {
+            cw: self.cw.unwrap_or(base.cw),
+            cw_pitch_hz: self.cw_pitch_hz.unwrap_or(base.cw_pitch_hz),
+            expected_interval_s: self.expected_interval_s.unwrap_or(base.expected_interval_s),
+            min_samples: self.min_samples.unwrap_or(base.min_samples),
+            grace_s: self.grace_s.unwrap_or(base.grace_s),
+            beacon: self.beacon.unwrap_or(base.beacon),
+        }
+    }
+}
+
+/// `true` for a valid channel name / label value: `[a-z0-9_-]{1,32}`.
+#[must_use]
+pub fn channel_name_ok(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c))
+}
+
+/// One row of the channel plan (`check-config`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanRow {
+    pub name: String,
+    pub freq_hz: u64,
+    pub mode: Mode,
+    /// `freq_hz - sdr.center_hz`.
+    pub offset_hz: i64,
+    /// Room left to the usable span edge (`0.375 fs`), Hz; negative = outside.
+    pub edge_margin_hz: i64,
+    /// Distance to the nearest other channel, Hz.
+    pub neighbour_hz: Option<u64>,
+    /// `(pcm_port, api_port)` when the channel runs a decoder.
+    pub ports: Option<(u16, u16)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -545,10 +670,39 @@ impl Config {
             .parse()
             .map_err(|e: toml::de::Error| Error::Parse(e.to_string()))?;
         apply_env(&mut root, env)?;
+        // `[channel]` (one table) and `[[channel]]` (a list) both become a list.
+        let channel_list = match root.remove("channel") {
+            None => {
+                root.insert(
+                    "channel".into(),
+                    toml::Value::Array(vec![toml::Table::new().into()]),
+                );
+                false
+            }
+            Some(t @ toml::Value::Table(_)) => {
+                root.insert("channel".into(), toml::Value::Array(vec![t]));
+                false
+            }
+            Some(toml::Value::Array(a)) => {
+                if a.is_empty() {
+                    return Err(Error::Parse(
+                        "channel: the [[channel]] list is empty".into(),
+                    ));
+                }
+                root.insert("channel".into(), toml::Value::Array(a));
+                true
+            }
+            Some(_) => {
+                return Err(Error::Parse(
+                    "channel: must be a table or a list of tables".into(),
+                ));
+            }
+        };
         let cfg: Config = toml::Value::Table(root)
             .try_into()
             .map_err(|e: toml::de::Error| Error::Parse(e.to_string()))?;
         let mut cfg = cfg;
+        cfg.channel_list = channel_list;
         cfg.fill_defaults();
         let problems = cfg.validate();
         if problems.is_empty() {
@@ -558,11 +712,140 @@ impl Config {
         }
     }
 
+    /// The first channel (the only one in a single-channel config).
+    #[must_use]
+    pub fn channel(&self) -> &Channel {
+        &self.channels[0]
+    }
+
+    /// TOML path prefix of channel `i`: `channel` for a single table, `channel[i]` in a list.
+    #[must_use]
+    pub fn channel_path(&self, i: usize) -> String {
+        if self.channel_list {
+            format!("channel[{i}]")
+        } else {
+            "channel".into()
+        }
+    }
+
+    /// The `[id]` settings in force on channel `i` (`[id]` plus `[channel.id]`).
+    #[must_use]
+    pub fn channel_id(&self, i: usize) -> Id {
+        self.channels[i].id.apply(&self.id)
+    }
+
+    /// CW match target of channel `i` (upper-case; empty = any plausible callsign).
+    #[must_use]
+    pub fn channel_callsign(&self, i: usize) -> String {
+        self.channels[i]
+            .callsign
+            .as_deref()
+            .unwrap_or(&self.station.callsign)
+            .to_ascii_uppercase()
+    }
+
+    /// Channel `i` runs a DSD-neo child.
+    #[must_use]
+    pub fn decoder_on(&self, i: usize) -> bool {
+        let c = &self.channels[i];
+        c.mode.dsd_neo_flag().is_some() && c.decoder.unwrap_or(self.decoder.enabled)
+    }
+
+    /// `(pcm_port, api_port)` of channel `i`: its own, else `decoder.*_port + i`.
+    /// `None` if the allocated port would overflow (a validation problem).
+    #[must_use]
+    pub fn decoder_ports(&self, i: usize) -> Option<(u16, u16)> {
+        let c = &self.channels[i];
+        let k = u16::try_from(i).ok()?;
+        let pcm = match c.decoder_pcm_port {
+            Some(p) => p,
+            None => self.decoder.pcm_port.checked_add(k)?,
+        };
+        let api = match c.decoder_api_port {
+            Some(p) => p,
+            None => self.decoder.api_port.checked_add(k)?,
+        };
+        Some((pcm, api))
+    }
+
+    /// The channel plan: offsets, edge margins, neighbours and ports.
+    #[must_use]
+    pub fn plan(&self) -> Vec<PlanRow> {
+        let span = USABLE_SPAN * f64::from(self.sdr.sample_rate);
+        self.channels
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let offset = c.freq_hz as i64 - self.sdr.center_hz as i64;
+                let edge = span - (offset.unsigned_abs() as f64 + f64::from(c.bandwidth_hz) / 2.0);
+                PlanRow {
+                    name: c.name.clone(),
+                    freq_hz: c.freq_hz,
+                    mode: c.mode,
+                    offset_hz: offset,
+                    edge_margin_hz: edge.round() as i64,
+                    neighbour_hz: self
+                        .channels
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, _)| *j != i)
+                        .map(|(_, o)| o.freq_hz.abs_diff(c.freq_hz))
+                        .min(),
+                    ports: self.decoder_on(i).then(|| self.decoder_ports(i)).flatten(),
+                }
+            })
+            .collect()
+    }
+
+    /// Advice that doesn't stop the monitor: IQ-image pairs, many channels.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<Problem> {
+        let mut w = Vec::new();
+        if self.channels.len() > WARN_CHANNELS {
+            w.push(Problem {
+                path: "channel".into(),
+                message: format!(
+                    "{} channels: above {WARN_CHANNELS} the DSP may need more than half a core (docs/multichannel.md section 3)",
+                    self.channels.len()
+                ),
+            });
+        }
+        let off = |c: &Channel| c.freq_hz as i64 - self.sdr.center_hz as i64;
+        for (i, a) in self.channels.iter().enumerate() {
+            for (j, b) in self.channels.iter().enumerate().skip(i + 1) {
+                let bw = i64::from(a.bandwidth_hz.max(b.bandwidth_hz));
+                if (off(a) + off(b)).abs() < bw {
+                    w.push(Problem {
+                        path: format!("{}.freq_hz", self.channel_path(j)),
+                        message: format!(
+                            "sits on the IQ image of {} ({} Hz from the mirror of {} Hz); keep all channels on one side of DC",
+                            a.name,
+                            (off(a) + off(b)).abs(),
+                            off(a)
+                        ),
+                    });
+                }
+            }
+        }
+        w
+    }
+
     /// Derived defaults that depend on other keys.
     fn fill_defaults(&mut self) {
-        if self.sdr.center_hz == 0 && self.channel.freq_hz != 0 {
-            // Default: tune 100 kHz below the channel, off the DC spike.
-            self.sdr.center_hz = self.channel.freq_hz.saturating_sub(100_000);
+        let lowest = self
+            .channels
+            .iter()
+            .map(|c| c.freq_hz)
+            .filter(|f| *f != 0)
+            .min();
+        if self.sdr.center_hz == 0
+            && let Some(f) = lowest
+        {
+            // Default: tune 100 kHz below the (lowest) channel, off the DC spike.
+            self.sdr.center_hz = f.saturating_sub(100_000);
+        }
+        if !self.channel_list && self.channels[0].name.is_empty() {
+            self.channels[0].name.clone_from(&self.station.name);
         }
     }
 
@@ -689,38 +972,7 @@ impl Config {
             SourceKind::Soapy => self.sdr.validate_soapy(&mut bad),
         }
 
-        let f = self.channel.freq_hz;
-        if limits.freq_hz.contains(&f) {
-            let offset = f.abs_diff(self.sdr.center_hz);
-            let usable = (u64::from(rate) / 2).saturating_sub(u64::from(self.channel.bandwidth_hz));
-            if offset > usable {
-                bad(
-                    "sdr.center_hz",
-                    format!(
-                        "channel is {offset} Hz from the centre; at {rate} S/s keep it within {usable} Hz"
-                    ),
-                );
-            }
-        } else {
-            bad(
-                "channel.freq_hz",
-                format!(
-                    "{f} is outside the {} range {}-{} MHz (or not set)",
-                    limits.hardware,
-                    limits.freq_hz.start() / 1_000_000,
-                    limits.freq_hz.end() / 1_000_000
-                ),
-            );
-        }
-        if !(6_250..=25_000).contains(&self.channel.bandwidth_hz) {
-            bad("channel.bandwidth_hz", "must be 6250-25000".into());
-        }
-        if !(3.0..=40.0).contains(&self.channel.squelch_db) {
-            bad("channel.squelch_db", "must be 3-40 dB".into());
-        }
-        if !(50..=5_000).contains(&self.channel.hang_ms) {
-            bad("channel.hang_ms", "must be 50-5000 ms".into());
-        }
+        self.validate_channels(&limits, &mut bad);
 
         if self.id.cw_pitch_hz != 0 && !(300..=2_000).contains(&self.id.cw_pitch_hz) {
             bad("id.cw_pitch_hz", "0 (auto) or 300-2000 Hz".into());
@@ -744,6 +996,7 @@ impl Config {
                 "api_port and pcm_port must be set and different".into(),
             );
         }
+        self.validate_ports(&mut bad);
 
         let ep = &self.export.otlp_endpoint;
         if !ep.is_empty() && !ep.starts_with("http://") {
@@ -769,6 +1022,175 @@ impl Config {
         }
         p.extend(self.groundtruth.problems());
         p
+    }
+
+    /// Per-channel keys and, for a `[[channel]]` list, the channel plan
+    /// (`docs/multichannel.md` section 2).
+    #[allow(clippy::too_many_lines)] // one flat list of checks reads best
+    fn validate_channels(&self, limits: &SourceLimits, bad: &mut impl FnMut(&str, String)) {
+        let rate = self.sdr.sample_rate;
+        if self.channels.len() > MAX_CHANNELS {
+            bad(
+                "channel",
+                format!(
+                    "{} channels; at most {MAX_CHANNELS} per instance",
+                    self.channels.len()
+                ),
+            );
+        }
+        for (i, c) in self.channels.iter().enumerate() {
+            let p = self.channel_path(i);
+            let f = c.freq_hz;
+            // A single table keeps its name from station.name, which has its own rule.
+            let defaulted = !self.channel_list && c.name == self.station.name;
+            if !defaulted && !channel_name_ok(&c.name) {
+                bad(
+                    &format!("{p}.name"),
+                    if c.name.is_empty() {
+                        "required in a [[channel]] list ([a-z0-9_-], 1-32 characters)".into()
+                    } else {
+                        format!(
+                            "'{}' must be 1-32 characters of a-z, 0-9, '_' or '-'",
+                            c.name
+                        )
+                    },
+                );
+            }
+            if let Some(cs) = &c.callsign
+                && !cs.chars().all(|c| c.is_ascii_alphanumeric() || c == '/')
+            {
+                bad(
+                    &format!("{p}.callsign"),
+                    "use only letters, digits and '/'".into(),
+                );
+            }
+            if !limits.freq_hz.contains(&f) {
+                bad(
+                    &format!("{p}.freq_hz"),
+                    format!(
+                        "{f} is outside the {} range {}-{} MHz (or not set)",
+                        limits.hardware,
+                        limits.freq_hz.start() / 1_000_000,
+                        limits.freq_hz.end() / 1_000_000
+                    ),
+                );
+            } else if self.channel_list {
+                let offset = f.abs_diff(self.sdr.center_hz);
+                let half_bw = u64::from(c.bandwidth_hz) / 2;
+                let span = (USABLE_SPAN * f64::from(rate)) as u64;
+                if offset + half_bw > span {
+                    bad(
+                        &format!("{p}.freq_hz"),
+                        format!(
+                            "{offset} Hz from sdr.center_hz; at {rate} S/s keep offset + bandwidth/2 within {span} Hz (0.375 x sample rate)"
+                        ),
+                    );
+                }
+                if offset.saturating_sub(half_bw) < u64::from(c.bandwidth_hz) {
+                    bad(
+                        &format!("{p}.freq_hz"),
+                        format!(
+                            "{offset} Hz from sdr.center_hz is too close to the DC spike; keep it at least {} Hz away",
+                            half_bw + u64::from(c.bandwidth_hz)
+                        ),
+                    );
+                }
+            } else {
+                // One [channel] table: the single-channel rule it always had.
+                let offset = f.abs_diff(self.sdr.center_hz);
+                let usable = (u64::from(rate) / 2).saturating_sub(u64::from(c.bandwidth_hz));
+                if offset > usable {
+                    bad(
+                        "sdr.center_hz",
+                        format!(
+                            "channel is {offset} Hz from the centre; at {rate} S/s keep it within {usable} Hz"
+                        ),
+                    );
+                }
+            }
+            if !(6_250..=25_000).contains(&c.bandwidth_hz) {
+                bad(&format!("{p}.bandwidth_hz"), "must be 6250-25000".into());
+            }
+            if !(3.0..=40.0).contains(&c.squelch_db) {
+                bad(&format!("{p}.squelch_db"), "must be 3-40 dB".into());
+            }
+            if !(50..=5_000).contains(&c.hang_ms) {
+                bad(&format!("{p}.hang_ms"), "must be 50-5000 ms".into());
+            }
+            // [id] is checked under its own path; [channel.id] keys under the channel's.
+            if let Some(h) = c.id.cw_pitch_hz
+                && h != 0
+                && !(300..=2_000).contains(&h)
+            {
+                bad(
+                    &format!("{p}.id.cw_pitch_hz"),
+                    "0 (auto) or 300-2000 Hz".into(),
+                );
+            }
+            if c.id.min_samples.is_some_and(|n| n < 3) {
+                bad(&format!("{p}.id.min_samples"), "at least 3".into());
+            }
+            for (j, o) in self.channels.iter().enumerate().take(i) {
+                if !c.name.is_empty() && o.name == c.name {
+                    bad(
+                        &format!("{p}.name"),
+                        format!("'{}' is already used by {}", c.name, self.channel_path(j)),
+                    );
+                }
+                if o.freq_hz == f {
+                    bad(
+                        &format!("{p}.freq_hz"),
+                        format!("{f} is already used by {}", self.channel_path(j)),
+                    );
+                } else {
+                    let need =
+                        u64::from(o.bandwidth_hz).midpoint(u64::from(c.bandwidth_hz)) + GUARD_HZ;
+                    let d = o.freq_hz.abs_diff(f);
+                    if d < need {
+                        bad(
+                            &format!("{p}.freq_hz"),
+                            format!(
+                                "{d} Hz from {} ({}); channels need at least {need} Hz between centres",
+                                o.name,
+                                self.channel_path(j)
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Decoder ports: allocated or set per channel, unique, not the web port.
+    fn validate_ports(&self, bad: &mut impl FnMut(&str, String)) {
+        let web_port = self.web.listen.parse::<SocketAddr>().ok().map(|a| a.port());
+        let mut used: Vec<(u16, String)> = Vec::new();
+        for i in 0..self.channels.len() {
+            if !self.decoder_on(i) {
+                continue;
+            }
+            let p = self.channel_path(i);
+            let Some((pcm, api)) = self.decoder_ports(i) else {
+                bad(
+                    &format!("{p}.decoder_pcm_port"),
+                    format!(
+                        "decoder.pcm_port/api_port + {i} is above 65535; set the channel's ports"
+                    ),
+                );
+                continue;
+            };
+            for (port, key) in [(pcm, "decoder_pcm_port"), (api, "decoder_api_port")] {
+                let path = format!("{p}.{key}");
+                if port == 0 {
+                    bad(&path, "must not be 0".into());
+                } else if Some(port) == web_port {
+                    bad(&path, format!("{port} is the web.listen port"));
+                } else if let Some((_, other)) = used.iter().find(|(q, _)| *q == port) {
+                    bad(&path, format!("{port} is already used by {other}"));
+                }
+                used.push((port, path));
+            }
+        }
     }
 
     /// Arguments for `rtl_tcp` serving this dongle on the configured address.
@@ -859,20 +1281,24 @@ impl Config {
         a
     }
 
-    /// Arguments for DSD-neo reading our PCM over UDP and serving its API on loopback.
+    /// Arguments for channel `i`'s DSD-neo, reading its PCM over UDP and serving
+    /// its API on loopback (ports from [`Config::decoder_ports`]).
     #[must_use]
-    pub fn dsd_neo_args(&self) -> Vec<String> {
+    pub fn dsd_neo_args(&self, i: usize) -> Vec<String> {
+        let (pcm, api) = self
+            .decoder_ports(i)
+            .unwrap_or((self.decoder.pcm_port, self.decoder.api_port));
         let mut a = vec![
             "-i".into(),
-            format!("udp:127.0.0.1:{}", self.decoder.pcm_port),
+            format!("udp:127.0.0.1:{pcm}"),
             "-s".into(),
             AUDIO_RATE.to_string(),
             "-o".into(),
             "null".into(),
             "--api".into(),
-            self.decoder.api_port.to_string(),
+            api.to_string(),
         ];
-        if let Some(flag) = self.channel.mode.dsd_neo_flag() {
+        if let Some(flag) = self.channels[i].mode.dsd_neo_flag() {
             a.push(flag.into());
         }
         a.extend(self.decoder.extra_args.iter().cloned());
@@ -900,14 +1326,42 @@ fn apply_env(root: &mut toml::Table, env: &BTreeMap<String, String>) -> Result<(
             });
         }
         let value = parse_scalar(raw);
-        let table = root
+        let entry = root
             .entry(section.to_string())
             .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-        let toml::Value::Table(t) = table else {
-            return Err(Error::Env {
-                name: name.clone(),
-                message: format!("[{section}] is not a table"),
-            });
+        let (t, key) = match entry {
+            toml::Value::Table(t) => (t, key),
+            // `[[channel]]`: RFWATCH_CHANNEL_<NAME>_<KEY>, the longest name that matches.
+            toml::Value::Array(list) if section == "channel" => {
+                let found = list
+                    .iter_mut()
+                    .filter_map(|v| {
+                        let toml::Value::Table(t) = v else {
+                            return None;
+                        };
+                        let n = t
+                            .get("name")?
+                            .as_str()?
+                            .to_ascii_lowercase()
+                            .replace('-', "_");
+                        let k = key.strip_prefix(&n)?.strip_prefix('_')?;
+                        (!k.is_empty()).then_some((n.len(), t, k))
+                    })
+                    .max_by_key(|(n, _, _)| *n);
+                let Some((_, t, k)) = found else {
+                    return Err(Error::Env {
+                        name: name.clone(),
+                        message: "with a [[channel]] list, channel keys are RFWATCH_CHANNEL_<NAME>_<KEY> for a configured name".into(),
+                    });
+                };
+                (t, k)
+            }
+            _ => {
+                return Err(Error::Env {
+                    name: name.clone(),
+                    message: format!("[{section}] is not a table"),
+                });
+            }
         };
         t.insert(key.to_string(), value);
     }
@@ -958,7 +1412,14 @@ mode = "dmr"
     #[test]
     fn example_parses_and_validates() {
         let c = Config::from_parts(HOME_DMR, &env(&[])).unwrap();
-        assert_eq!(c.channel.mode, Mode::Dmr);
+        assert_eq!(c.channel().mode, Mode::Dmr);
+        assert_eq!(c.channels.len(), 1);
+        assert_eq!(
+            c.channel().name,
+            "ferro-pi5",
+            "single [channel] is named after the station"
+        );
+        assert!(!c.channel_list);
         assert_eq!(c.sdr.sample_rate, 960_000);
         assert_eq!(c.station.callsign, "NZ0P");
     }
@@ -971,6 +1432,7 @@ mode = "dmr"
             "wa0rc-dstar.toml",
             "wa0rc-dmr.toml",
             "soapy-rspdx.toml",
+            "home-testbed-multichannel.toml",
         ] {
             let p = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../examples")
@@ -1035,7 +1497,7 @@ mode = "dmr"
         assert_eq!(c.web.listen, "0.0.0.0:9000");
         assert_eq!(c.web.query_history, 20_000);
         assert!(!c.id.cw);
-        assert_eq!(c.channel.freq_hz, 433_700_000);
+        assert_eq!(c.channel().freq_hz, 433_700_000);
     }
 
     #[test]
@@ -1107,7 +1569,7 @@ mode = "dmr"
         assert!(!c.sdr.bias_tee, "bias tee must default off");
         let t = Config::from_parts(HOME_DMR, &env(&[("RFWATCH_SDR_BIAS_TEE", "true")])).unwrap();
         assert_eq!(t.rtl_tcp_args().last().map(String::as_str), Some("-T"));
-        let d = c.dsd_neo_args().join(" ");
+        let d = c.dsd_neo_args(0).join(" ");
         assert_eq!(d, "-i udp:127.0.0.1:7355 -s 48000 -o null --api 9911 -fs");
     }
 
@@ -1266,6 +1728,262 @@ mode = "dmr"
                 &env(&[])
             )
             .is_ok()
+        );
+    }
+
+    const BED: &str = r#"
+[station]
+name = "ferro-bed"
+callsign = "NZ0P"
+[sdr]
+center_hz = 438_550_000
+sample_rate = 2_400_000
+[[channel]]
+name = "ferro-pi5"
+freq_hz = 438_650_000
+mode = "dmr"
+[[channel]]
+name = "ferro-2w"
+freq_hz = 438_750_000
+mode = "ysf"
+callsign = "N0CALL"
+[channel.id]
+beacon = false
+expected_interval_s = 900
+[[channel]]
+name = "m17-a"
+freq_hz = 438_700_000
+mode = "m17"
+decoder = false
+"#;
+
+    fn problems(text: &str, e: &[(&str, &str)]) -> Vec<String> {
+        match Config::from_parts(text, &env(e)) {
+            Err(Error::Invalid(p)) => p.into_iter().map(|x| x.path).collect(),
+            other => panic!("expected invalid: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn channel_list_loads_with_per_channel_keys() {
+        let c = Config::from_parts(BED, &env(&[])).unwrap();
+        assert!(c.channel_list);
+        let names: Vec<_> = c.channels.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["ferro-pi5", "ferro-2w", "m17-a"]);
+        assert_eq!(c.channel_callsign(0), "NZ0P");
+        assert_eq!(c.channel_callsign(1), "N0CALL");
+        assert!(c.channel_id(0).beacon && !c.channel_id(1).beacon);
+        assert_eq!(c.channel_id(1).expected_interval_s, 900);
+        assert_eq!(c.channel_id(1).min_samples, c.id.min_samples);
+        assert!(c.decoder_on(0) && c.decoder_on(1) && !c.decoder_on(2));
+        assert_eq!(c.decoder_ports(1), Some((7356, 9912)));
+        assert_eq!(
+            c.dsd_neo_args(1).join(" "),
+            "-i udp:127.0.0.1:7356 -s 48000 -o null --api 9912 -fy"
+        );
+        let plan = c.plan();
+        assert_eq!(plan[0].offset_hz, 100_000);
+        assert_eq!(plan[1].edge_margin_hz, 900_000 - 200_000 - 6_250);
+        assert_eq!(plan[2].neighbour_hz, Some(50_000));
+        assert_eq!(plan[2].ports, None);
+        assert!(c.warnings().is_empty(), "{:?}", c.warnings());
+        // check-config output round-trips.
+        let text = toml::to_string_pretty(&c).unwrap();
+        let back = Config::from_parts(&text, &env(&[])).unwrap();
+        assert_eq!(back.channels, c.channels);
+    }
+
+    #[test]
+    fn single_table_is_a_one_element_list() {
+        let c = Config::from_parts(HOME_DMR, &env(&[])).unwrap();
+        assert_eq!(c.channels.len(), 1);
+        assert_eq!(c.channel_path(0), "channel");
+        assert_eq!(c.decoder_ports(0), Some((7355, 9911)));
+        // An explicit name in a single table must be label-safe.
+        let named = HOME_DMR.replace("[channel]\n", "[channel]\nname = \"pi5\"\n");
+        assert_eq!(
+            Config::from_parts(&named, &env(&[]))
+                .unwrap()
+                .channel()
+                .name,
+            "pi5"
+        );
+        let bad = HOME_DMR.replace("[channel]\n", "[channel]\nname = \"Pi 5\"\n");
+        assert_eq!(problems(&bad, &[]), ["channel.name"]);
+        // The single-table shape keeps its old offset rule: 300 kHz at 960 kS/s is fine
+        // (the list rule would cap it at 360 kHz - 6.25 kHz, also fine), DC is allowed.
+        let dc = HOME_DMR.replace("center_hz = 433_550_000", "center_hz = 433_650_000");
+        assert!(Config::from_parts(&dc, &env(&[])).is_ok());
+        let wide = HOME_DMR.replace("center_hz = 433_550_000", "center_hz = 433_200_000");
+        assert!(
+            Config::from_parts(&wide, &env(&[])).is_ok(),
+            "450 kHz at 960 kS/s"
+        );
+        assert!(
+            Config::from_parts(
+                "[[channel]]\nname = \"a\"\nfreq_hz = 438750000\n",
+                &env(&[])
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            Config::from_parts("channel = []\n", &env(&[])),
+            Err(Error::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn channel_plan_rules_are_path_addressed() {
+        use std::fmt::Write as _;
+        let bed = |from: &str, to: &str| BED.replace(from, to);
+        // Outside the usable span: 0.375 x 2.4 MS/s = 900 kHz incl. half the bandwidth.
+        assert_eq!(
+            problems(&bed("freq_hz = 438_700_000", "freq_hz = 439_445_000"), &[]),
+            ["channel[2].freq_hz"]
+        );
+        assert!(
+            Config::from_parts(
+                &bed("freq_hz = 438_700_000", "freq_hz = 439_443_750"),
+                &env(&[])
+            )
+            .is_ok()
+        );
+        // On DC: 12.5 kHz channel needs >= 18.75 kHz.
+        assert_eq!(
+            problems(&bed("freq_hz = 438_700_000", "freq_hz = 438_568_000"), &[]),
+            ["channel[2].freq_hz"]
+        );
+        assert!(
+            Config::from_parts(
+                &bed("freq_hz = 438_700_000", "freq_hz = 438_568_750"),
+                &env(&[])
+            )
+            .is_ok()
+        );
+        // Spacing: 25 kHz for two 12.5 kHz channels.
+        assert_eq!(
+            problems(&bed("freq_hz = 438_700_000", "freq_hz = 438_730_000"), &[]),
+            ["channel[2].freq_hz"]
+        );
+        assert!(
+            Config::from_parts(
+                &bed("freq_hz = 438_700_000", "freq_hz = 438_725_000"),
+                &env(&[])
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            problems(&bed("freq_hz = 438_700_000", "freq_hz = 438_650_000"), &[]),
+            ["channel[2].freq_hz"]
+        );
+        // Names: required, label-safe, unique.
+        assert_eq!(
+            problems(&bed("name = \"m17-a\"", "name = \"ferro-2w\""), &[]),
+            ["channel[2].name"]
+        );
+        assert_eq!(
+            problems(&bed("name = \"m17-a\"", "name = \"M17 A\""), &[]),
+            ["channel[2].name"]
+        );
+        assert_eq!(
+            problems(&bed("name = \"m17-a\"\n", ""), &[]),
+            ["channel[2].name"]
+        );
+        assert_eq!(
+            problems(
+                &bed(
+                    "name = \"m17-a\"",
+                    &format!("name = \"{}\"", "x".repeat(33))
+                ),
+                &[]
+            ),
+            ["channel[2].name"]
+        );
+        // Per-channel [id] keys are checked under the channel's path.
+        assert_eq!(
+            problems(&bed("expected_interval_s = 900", "min_samples = 2"), &[]),
+            ["channel[1].id.min_samples"]
+        );
+        assert!(matches!(
+            Config::from_parts(&bed("beacon = false", "becaon = false"), &env(&[])),
+            Err(Error::Parse(_))
+        ));
+        // At most 8 channels.
+        let mut many = String::from("[sdr]\ncenter_hz = 438_000_000\nsample_rate = 2_400_000\n");
+        for i in 0..9 {
+            let _ = write!(
+                many,
+                "[[channel]]\nname = \"c{i}\"\nfreq_hz = {}\n",
+                438_100_000 + i * 50_000
+            );
+        }
+        assert_eq!(
+            problems(&many, &[("RFWATCH_DECODER_ENABLED", "false")]),
+            ["channel"]
+        );
+    }
+
+    #[test]
+    fn decoder_ports_are_allocated_and_checked() {
+        // A channel's own port colliding with another's allocated one.
+        let p = problems(
+            &BED.replace("mode = \"ysf\"", "mode = \"ysf\"\ndecoder_pcm_port = 7355"),
+            &[],
+        );
+        assert_eq!(p, ["channel[1].decoder_pcm_port"]);
+        // The web port.
+        let p = problems(BED, &[("RFWATCH_WEB_LISTEN", "127.0.0.1:9912")]);
+        assert_eq!(p, ["channel[1].decoder_api_port"]);
+        // Analog/CW-only channels need no ports: m17-a's would be 7357/9913.
+        assert!(Config::from_parts(BED, &env(&[("RFWATCH_WEB_LISTEN", "127.0.0.1:9913")])).is_ok());
+        // decoder.enabled = false switches every channel off unless it opts in.
+        let c = Config::from_parts(BED, &env(&[("RFWATCH_DECODER_ENABLED", "false")])).unwrap();
+        assert!((0..3).all(|i| !c.decoder_on(i)));
+        // Overflow of the allocation.
+        let p = problems(BED, &[("RFWATCH_DECODER_API_PORT", "65535")]);
+        assert_eq!(p, ["channel[1].decoder_pcm_port"]);
+    }
+
+    #[test]
+    fn image_pairs_and_counts_warn() {
+        let c = Config::from_parts(
+            &BED.replace("freq_hz = 438_700_000", "freq_hz = 438_450_000"),
+            &env(&[]),
+        )
+        .unwrap();
+        let w = c.warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(w[0].path, "channel[2].freq_hz");
+        assert!(
+            w[0].message.contains("IQ image of ferro-pi5"),
+            "{}",
+            w[0].message
+        );
+    }
+
+    #[test]
+    fn env_overrides_reach_named_list_channels() {
+        let c = Config::from_parts(
+            BED,
+            &env(&[
+                ("RFWATCH_CHANNEL_FERRO_2W_SQUELCH_DB", "14"),
+                ("RFWATCH_CHANNEL_M17_A_DECODER", "true"),
+                ("RFWATCH_SDR_GAIN_DB", "3"),
+            ]),
+        )
+        .unwrap();
+        assert!((c.channels[1].squelch_db - 14.0).abs() < 1e-6);
+        assert!((c.channels[0].squelch_db - 10.0).abs() < 1e-6);
+        assert!(c.decoder_on(2));
+        // The single-table form doesn't name a channel in a list.
+        let e =
+            Config::from_parts(BED, &env(&[("RFWATCH_CHANNEL_FREQ_HZ", "438700000")])).unwrap_err();
+        assert!(matches!(e, Error::Env { .. }), "{e}");
+        let e =
+            Config::from_parts(BED, &env(&[("RFWATCH_CHANNEL_NOPE_FREQ_HZ", "1")])).unwrap_err();
+        assert!(
+            e.to_string().contains("RFWATCH_CHANNEL_<NAME>_<KEY>"),
+            "{e}"
         );
     }
 }

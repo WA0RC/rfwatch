@@ -9,7 +9,13 @@ These names are an interface: the Grafana boards and alert rules depend on them.
 One JSON object per line on stdout (Docker logs → Alloy → Loki), the same object as the body of each OTLP log
 record, and the same rows in `/api/v1/heard` and the SSE `event` stream.
 
-Common fields: `ts` (RFC 3339 UTC), `event`, `app` = `rfwatch`, `station`, `site`, `mode`, `source` = `rf-monitor`.
+Common fields: `ts` (RFC 3339 UTC), `event`, `app` = `rfwatch`, `station`, `channel`, `site`, `mode`, `source` = `rf-monitor`.
+
+`channel` is the configured channel name on every per-channel event (`rf_start`, `rf_end`, `call`, `cw_id`,
+`id_overdue`, `id_ok`; also `gt_missing`/`gt_unexpected`, which belong to the first channel). A single `[channel]`
+table is named after `station.name` unless it sets `name`, so single-channel output gains this one field and loses
+none. Stream events (`stats`) have no `channel`, and their `mode` is the channels' common mode or `mixed`
+(decision 28).
 
 | `event` | When | Fields |
 |---|---|---|
@@ -20,41 +26,55 @@ Common fields: `ts` (RFC 3339 UTC), `event`, `app` = `rfwatch`, `station`, `site
 | `id_overdue` / `id_ok` | An ID kind became overdue / recovered | `id_kind` (`cw`, `beacon`), `expected`, `late_s`, `period_s`, `id_mode` |
 | `gt_missing` | The station reported a transmission (FerroSpot: a network call, or an RF call it repeats while duplex) and no carrier overlapped it within ± `groundtruth.tolerance_ms`. Judged tolerance + 1 s after its end, only if the SDR was up from its start (decision 23) | `gt_source` (`ferrospot-sse`), `gt_kind` (`network_call` / `rf_repeat`), `expected` (start, station clock), `dur` (s), `fs_mode` (FerroSpot's mode: `DMR`, `YSF`, …), `slot`, `from`, `to`, `tolerance_s`. `ts` is the expected end |
 | `gt_unexpected` | A `call` or `carrier` transmission that no station report overlaps (any FerroSpot call, also an RF call it did not repeat). Same delay; only if the ground-truth stream was up from before it. `cw_id` and `beacon` transmissions are never unexpected (FerroSpot does not report them) | `gt_source`, `rf_kind` (`call` / `carrier`), `start`, `dur`, `tolerance_s`. `ts` is the end |
-| `stats` | Every 10 min, and on SDR up/down (`change` = `sdr_up` / `sdr_down`) | `sdr_up`, `decoder_up`, `samples`, `clip_ppm`, `floor_dbfs`, `stream_lag_s`, `transmissions`, `dropped_chunks` |
+| `stats` | Every 10 min, and on SDR up/down (`change` = `sdr_up` / `sdr_down`) | per stream: `sdr_up`, `samples`, `clip_ppm`, `stream_lag_s`, `dropped_chunks`; per channel: `channels` = `{ "<name>": { "decoder_up", "floor_dbfs", "transmissions" } }`. Single-channel configs also keep `decoder_up`, `floor_dbfs` and `transmissions` at the top level |
 
 Example:
 
 ```json
-{"ts":"2026-12-19T12:17:17.596Z","event":"rf_end","app":"rfwatch","station":"ferro-pi5","site":"home","mode":"dmr","source":"rf-monitor","cc":1,"cfo_hz":179.4,"dst_id":313136,"dur":3.5,"floor_dbfs":-50.1,"freq_hz":438650000,"kind":"call","peak_dbfs":-7.9,"rssi_dbfs":-8.0,"slot":1,"snr_db":42.2,"src_id":3192577,"start":"2026-12-19T12:17:14.086Z"}
+{"ts":"2026-12-19T12:17:17.596Z","event":"rf_end","app":"rfwatch","station":"ferro-pi5","channel":"ferro-pi5","site":"home","mode":"dmr","source":"rf-monitor","cc":1,"cfo_hz":179.4,"dst_id":313136,"dur":3.5,"floor_dbfs":-50.1,"freq_hz":438650000,"kind":"call","peak_dbfs":-7.9,"rssi_dbfs":-8.0,"slot":1,"snr_db":42.2,"src_id":3192577,"start":"2026-12-19T12:17:14.086Z"}
 ```
 
 ## Metrics
 
-Labels on every series: `station`, `site` (OTLP: resource attributes). Counters end in `_total` in Prometheus.
+Labels on every series: `station`, `site` (OTLP: resource attributes). Per-channel series also carry `channel` (the
+configured name; single `[channel]` configs: `station.name`). Counters end in `_total` in Prometheus.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `rfwatch_sdr_up` | gauge | | 1 while IQ arrives |
-| `rfwatch_decoder_up` | gauge | | 1 while DSD-neo runs and its API is connected |
-| `rfwatch_carrier_active` | gauge | | 1 during a carrier |
-| `rfwatch_carrier_duration_seconds` | gauge | | seconds the current carrier has been on, 0 when idle (stuck-carrier alerts fire during the TX) |
-| `rfwatch_noise_floor_dbfs` | gauge | | channel noise floor |
-| `rfwatch_channel_power_dbfs` | gauge | | channel power, last 10 ms |
-| `rfwatch_cfo_hz` | gauge | | frequency offset of the current carrier |
-| `rfwatch_adc_clip_ratio` | gauge | | share of ADC samples at the rails (overload): clipped I/Q components / (2 × samples); per-format thresholds in [architecture](architecture.md#data-flow-details) |
+| `rfwatch_channel_info` | gauge | `channel`, `freq_hz`, `mode` | 1 per configured channel |
+| `rfwatch_decoder_up` | gauge | `channel` | 1 while that channel's DSD-neo runs and its API is connected; only on channels that run a decoder (digital mode, decoder on) |
+| `rfwatch_carrier_active` | gauge | `channel` | 1 during a carrier |
+| `rfwatch_carrier_duration_seconds` | gauge | `channel` | seconds the current carrier has been on, 0 when idle (stuck-carrier alerts fire during the TX) |
+| `rfwatch_noise_floor_dbfs` | gauge | `channel` | channel noise floor |
+| `rfwatch_channel_power_dbfs` | gauge | `channel` | channel power, last 10 ms |
+| `rfwatch_cfo_hz` | gauge | `channel` | frequency offset of the current carrier |
+| `rfwatch_adc_clip_ratio` | gauge | | share of ADC samples at the rails (overload): clipped I/Q components / (2 × samples); per-format thresholds in [architecture](architecture.md#data-flow-details). Per stream: all channels share the ADC |
 | `rfwatch_stream_lag_seconds` | gauge | | wall minus stream time (sample loss) |
 | `rfwatch_sdr_gain_db` | gauge | | tuner gain in use: `sdr.gain_db` snapped to the nearest step the tuner supports; for `soapy`, the overall gain the driver reports (absent with AGC, file sources, or before the source first connects) |
-| `rfwatch_last_heard_timestamp_seconds` | gauge | | Unix time of the last carrier |
-| `rfwatch_airtime_seconds_total` | counter | | carrier seconds heard |
-| `rfwatch_transmissions_total` | counter | `kind` | transmissions by kind |
-| `rfwatch_id_overdue` | gauge | `id_kind` | 1 when overdue |
-| `rfwatch_id_confidence` | gauge | `id_kind` | 0-1 |
-| `rfwatch_id_period_seconds` | gauge | `id_kind` | period in force |
-| `rfwatch_id_last_timestamp_seconds` | gauge | `id_kind` | last ID |
-| `rfwatch_id_expected_next_timestamp_seconds` | gauge | `id_kind` | next ID due |
+| `rfwatch_last_heard_timestamp_seconds` | gauge | `channel` | Unix time of the last carrier |
+| `rfwatch_airtime_seconds_total` | counter | `channel` | carrier seconds heard |
+| `rfwatch_transmissions_total` | counter | `channel`, `kind` | transmissions by kind |
+| `rfwatch_id_overdue` | gauge | `channel`, `id_kind` | 1 when overdue |
+| `rfwatch_id_confidence` | gauge | `channel`, `id_kind` | 0-1 |
+| `rfwatch_id_period_seconds` | gauge | `channel`, `id_kind` | period in force |
+| `rfwatch_id_last_timestamp_seconds` | gauge | `channel`, `id_kind` | last ID |
+| `rfwatch_id_expected_next_timestamp_seconds` | gauge | `channel`, `id_kind` | next ID due |
 | `rfwatch_groundtruth_up` | gauge | | 1 while the ground-truth stream is connected. This and the next two only exist when `groundtruth.source` is set |
 | `rfwatch_groundtruth_events_total` | counter | `result` (`matched` / `missing` / `unexpected`) | station TX reports heard on RF, station TX reports not heard (`gt_missing`), carriers no report explains (`gt_unexpected`) |
 | `rfwatch_groundtruth_clock_offset_seconds` | gauge | | station clock minus RFWatch's, from the last FerroSpot heartbeat (includes the network delay); absent until one arrived. Keep it well inside the tolerance |
+
+**Migration (decision 28, issue #28).** No metric or event was renamed or removed. The `channel` label was added to
+the per-channel series above (`rfwatch_decoder_up`, `rfwatch_carrier_active`, `rfwatch_carrier_duration_seconds`,
+`rfwatch_noise_floor_dbfs`, `rfwatch_channel_power_dbfs`, `rfwatch_cfo_hz`, `rfwatch_last_heard_timestamp_seconds`,
+`rfwatch_airtime_seconds_total`, `rfwatch_transmissions_total`, the five `rfwatch_id_*`), and
+`rfwatch_channel_info` is new. Existing selectors keep matching (`{station="ferro-pi5"}`), but series identity
+changes once: graphs show a break and counters start a new series at the upgrade. On multi-channel monitors, joins
+between two per-channel metrics need `on (station, channel)`; a join with a per-stream metric (`rfwatch_sdr_up`)
+keeps `on (station)`. `rfwatch_decoder_up` now only exists on channels that run a decoder: an FM or
+`decoder = false` channel no longer exports a constant 0 (`max by (station)` keeps the old meaning). Dashboards add a
+`channel` variable. Events gain the `channel` field; `stats` moves
+`decoder_up`, `floor_dbfs` and `transmissions` under `channels` (kept at the top level for single-channel configs).
 
 `/api/v1/status` has a `groundtruth` object (`null` when off): `source`, `url`, `up`, `up_since`, `message` (why
 the stream is down), `broker_connected` (FerroSpot's MQTT feed), `duplex`, `tolerance_s`, `clock_offset_s`,
@@ -164,6 +184,8 @@ sum(count_over_time({app="rfwatch", station="WA0RC-B"} | json | event="rf_end" [
 rfwatch_carrier_active{station="WA0RC-B"} == 0
 # ID overdue, only when the monitor itself is healthy
 max by (station, id_kind) (rfwatch_id_overdue) == 1 and on (station) rfwatch_sdr_up == 1
+# ... per channel on a multi-channel monitor
+max by (station, channel, id_kind) (rfwatch_id_overdue) == 1 and on (station) rfwatch_sdr_up == 1
 # Time until the next ID
 rfwatch_id_expected_next_timestamp_seconds - time()
 # Carrier stuck on (fires during the TX)
