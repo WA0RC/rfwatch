@@ -7,6 +7,7 @@
 | [data-format.md](data-format.md) | Event fields, metric names, example LogQL/PromQL and alert rules |
 | [host-prep.md](host-prep.md) | Preparing a host and dongles; placement near transmitters |
 | [multichannel.md](multichannel.md) | Several channels per dongle: config, plan rules, DSP cost, labels, phases |
+| [../deploy/observability](../deploy/observability/README.md) | "RF monitors" Grafana board and Prometheus alert rules: import, labels, adding a site |
 | [decisions.md](decisions.md) | Design decisions with reasons |
 | [methodology.md](methodology.md) | Tracking, gates, testing strategy, rules for agents |
 | [ux.md](ux.md) | Web UI design |

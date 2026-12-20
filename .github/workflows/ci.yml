@@ -93,6 +93,16 @@ jobs:
       - name: Soapy helper is receive-only
         run: scripts/check-soapy-rx-only.sh
 
+  observability:
+    name: Observability (promtool rules + tests, dashboard lint)
+    # FR-17: deploy/observability alert rules and the RF monitors board.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ENGINE=docker scripts/check-observability.sh
+
   gitleaks:
     name: Secret scan (gitleaks)
     runs-on: ubuntu-latest
@@ -229,7 +239,7 @@ jobs:
     name: CI OK
     # Single required status check for branch protection.
     if: always()
-    needs: [rust, cargo-deny, web, lint-misc, gitleaks, image-smoke, image-arm64, image-amd64]
+    needs: [rust, cargo-deny, web, lint-misc, observability, gitleaks, image-smoke, image-arm64, image-amd64]
     runs-on: ubuntu-latest
     steps:
       - name: All jobs passed

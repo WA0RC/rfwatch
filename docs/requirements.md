@@ -25,7 +25,7 @@ Status is against `main`: **done** (implemented and tested), **partial**, **plan
 | FR-14 | Read-only JSON API: `/api/v1/status`, `/api/v1/heard`, `/api/v1/events` (SSE); query endpoints for after-the-fact checks: `/api/v1/history`, `/api/v1/ids`, `/api/v1/rf` (decision 20) | 1 | done |
 | FR-15 | Replay IQ recordings in cu8, cs8, cs16 or cf32 (`.cu8`/`.cs8`/`.cs16`/`.cf32`, or `sdr.file_format`) for fixtures and demos, and synthesize test recordings in each format | 1 | done |
 | FR-16 | Correlate with ground truth ("station should be on air"): FerroSpot feed, Loki query (dstar-mon), BrandMeister | 3 | partial: FerroSpot SSE (`groundtruth.source = "ferrospot-sse"`, decision 23) done, unit-tested on recorded and synthetic stream payloads, not yet run against the rigs; Loki and BrandMeister planned (#12) |
-| FR-17 | Grafana board for several monitors side by side; alert rules | 3 | planned (lives in the observability repos) |
+| FR-17 | Grafana board for several monitors side by side; alert rules | 3 | partial: "RF monitors" board and alert rules in `deploy/observability` (decision 26), promtool unit tests and a dashboard lint in CI, every panel query run against a replay stack and the rigs' Loki; not yet imported into the Unraid stack, thresholds still to be set from 1-2 weeks of baseline (#13) |
 
 ## Non-functional
 
