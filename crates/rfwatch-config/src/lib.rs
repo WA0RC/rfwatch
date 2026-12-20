@@ -63,8 +63,38 @@ impl Default for Station {
 pub enum SourceKind {
     /// An `rtl_tcp` server (the container runs one on loopback for the local dongle).
     RtlTcp,
-    /// Replay an 8-bit unsigned IQ capture (`.cu8`, as written by `rtl_sdr`).
+    /// Replay an IQ capture (`.cu8` as written by `rtl_sdr`, or `.cs8`/`.cs16`/`.cf32`).
     File,
+}
+
+/// Sample format of an IQ file (interleaved I/Q, little-endian for 16/32-bit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileFormat {
+    /// Unsigned 8-bit (`rtl_sdr`).
+    Cu8,
+    /// Signed 8-bit (`HackRF`).
+    Cs8,
+    /// Signed 16-bit little-endian.
+    Cs16,
+    /// 32-bit float little-endian.
+    Cf32,
+}
+
+impl FileFormat {
+    /// Infer from the file extension (`.cu8`, `.cs8`, `.cs16`, `.cf32`, any case).
+    #[must_use]
+    pub fn from_path(path: &str) -> Option<Self> {
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let (_, ext) = name.rsplit_once('.')?;
+        match ext.to_ascii_lowercase().as_str() {
+            "cu8" => Some(Self::Cu8),
+            "cs8" => Some(Self::Cs8),
+            "cs16" => Some(Self::Cs16),
+            "cf32" => Some(Self::Cf32),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -81,6 +111,8 @@ pub struct Sdr {
     pub device: String,
     /// IQ file for `source = "file"`.
     pub file: String,
+    /// Sample format of `file`; unset = inferred from its extension.
+    pub file_format: Option<FileFormat>,
     /// Pace file replay at the real sample rate (otherwise as fast as possible).
     pub realtime: bool,
     /// Tuner centre frequency. Keep it 50-200 kHz away from the channel so the
@@ -94,6 +126,15 @@ pub struct Sdr {
     pub ppm: i32,
 }
 
+impl Sdr {
+    /// The file's sample format: `file_format`, else the one its extension names.
+    #[must_use]
+    pub fn resolved_file_format(&self) -> Option<FileFormat> {
+        self.file_format
+            .or_else(|| FileFormat::from_path(&self.file))
+    }
+}
+
 impl Default for Sdr {
     fn default() -> Self {
         Self {
@@ -103,6 +144,7 @@ impl Default for Sdr {
             rtl_tcp_path: "rtl_tcp".into(),
             device: "0".into(),
             file: String::new(),
+            file_format: None,
             realtime: true,
             center_hz: 0,
             sample_rate: 960_000,
@@ -435,6 +477,14 @@ impl Config {
             SourceKind::File => {
                 if self.sdr.file.is_empty() {
                     bad("sdr.file", "required when sdr.source = \"file\"".into());
+                } else if self.sdr.resolved_file_format().is_none() {
+                    bad(
+                        "sdr.file_format",
+                        format!(
+                            "cannot infer the IQ format of '{}' from its extension; name it .cu8, .cs8, .cs16 or .cf32, or set file_format",
+                            self.sdr.file
+                        ),
+                    );
                 }
             }
         }
@@ -661,6 +711,43 @@ mode = "dmr"
             let text = std::fs::read_to_string(&p).unwrap();
             Config::from_parts(&text, &env(&[])).unwrap_or_else(|e| panic!("{f}: {e}"));
         }
+    }
+
+    #[test]
+    fn file_format_inferred_or_explicit() {
+        let file = |name: &str, fmt: Option<&str>| {
+            let mut e = vec![("RFWATCH_SDR_SOURCE", "file"), ("RFWATCH_SDR_FILE", name)];
+            if let Some(f) = fmt {
+                e.push(("RFWATCH_SDR_FILE_FORMAT", f));
+            }
+            Config::from_parts(HOME_DMR, &env(&e))
+        };
+        for (name, f) in [
+            ("/r/a.cu8", FileFormat::Cu8),
+            ("b.CS8", FileFormat::Cs8),
+            ("c.cs16", FileFormat::Cs16),
+            ("d.x/e.cf32", FileFormat::Cf32),
+        ] {
+            let c = file(name, None).unwrap();
+            assert_eq!(c.sdr.file_format, None);
+            assert_eq!(c.sdr.resolved_file_format(), Some(f), "{name}");
+        }
+        // Explicit format wins over (or replaces) the extension.
+        let c = file("capture.bin", Some("cs16")).unwrap();
+        assert_eq!(c.sdr.resolved_file_format(), Some(FileFormat::Cs16));
+        let c = file("x.cu8", Some("cf32")).unwrap();
+        assert_eq!(c.sdr.resolved_file_format(), Some(FileFormat::Cf32));
+        // Unknown extension without an explicit format is a validation problem.
+        let Err(Error::Invalid(p)) = file("capture.bin", None) else {
+            panic!("expected invalid");
+        };
+        assert!(p.iter().any(|p| p.path == "sdr.file_format"), "{p:?}");
+        let dir_dot = file("/data.v2/capture", None);
+        assert!(dir_dot.is_err());
+        // Unknown format names are rejected by the parser.
+        assert!(matches!(file("x.cu8", Some("cs12")), Err(Error::Parse(_))));
+        // rtl_tcp ignores file settings.
+        assert!(Config::from_parts(HOME_DMR, &env(&[("RFWATCH_SDR_FILE", "x.bin")])).is_ok());
     }
 
     #[test]

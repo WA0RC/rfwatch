@@ -37,7 +37,7 @@ Labels on every series: `station`, `site` (OTLP: resource attributes). Counters 
 | `rfwatch_noise_floor_dbfs` | gauge | | channel noise floor |
 | `rfwatch_channel_power_dbfs` | gauge | | channel power, last 10 ms |
 | `rfwatch_cfo_hz` | gauge | | frequency offset of the current carrier |
-| `rfwatch_adc_clip_ratio` | gauge | | share of ADC samples at the rails (overload) |
+| `rfwatch_adc_clip_ratio` | gauge | | share of ADC samples at the rails (overload): clipped I/Q components / (2 × samples); per-format thresholds in [architecture](architecture.md#data-flow-details) |
 | `rfwatch_stream_lag_seconds` | gauge | | wall minus stream time (sample loss) |
 | `rfwatch_last_heard_timestamp_seconds` | gauge | | Unix time of the last carrier |
 | `rfwatch_airtime_seconds_total` | counter | | carrier seconds heard |

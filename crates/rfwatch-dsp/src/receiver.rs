@@ -4,7 +4,7 @@ use crate::carrier::{CarrierDetector, CarrierEdge};
 use crate::cw::{CwMessage, MorseDecoder, TONE_BLOCK, ToneDetector};
 use crate::filter::{DecimationChain, Mixer};
 use crate::fm::{Discriminator, hz_to_s16};
-use crate::{C32, count_clipped, cu8_to_iq, power_dbfs};
+use crate::{C32, IqFormat, power_dbfs};
 
 /// Channel sample rate after decimation (also the decoder's audio rate).
 pub const CHANNEL_RATE: u32 = 48_000;
@@ -118,11 +118,12 @@ impl Receiver {
         self.stats.clone()
     }
 
-    /// Process raw cu8 IQ bytes.
-    pub fn process(&mut self, bytes: &[u8]) -> RxOutput {
-        self.stats.samples += (bytes.len() / 2) as u64;
-        self.stats.clipped += count_clipped(bytes) as u64;
-        let mut iq = cu8_to_iq(bytes);
+    /// Process raw IQ bytes in `format` (whole samples; a trailing partial sample is ignored).
+    pub fn process(&mut self, format: IqFormat, bytes: &[u8]) -> RxOutput {
+        self.stats.samples += (bytes.len() / format.bytes_per_sample()) as u64;
+        self.stats.clipped += format.count_clipped(bytes) as u64;
+        let mut iq = Vec::new();
+        format.to_iq(bytes, &mut iq);
         self.mixer.process(&mut iq);
         self.chan.clear();
         self.chain.process(&iq, &mut self.chan);
@@ -301,7 +302,7 @@ mod tests {
         let mut events = Vec::new();
         let mut audio = 0;
         for chunk in iq.chunks(16_384) {
-            let o = rx.process(chunk);
+            let o = rx.process(IqFormat::Cu8, chunk);
             audio += o.audio.len();
             events.extend(o.events);
         }
@@ -366,7 +367,7 @@ mod tests {
         let mut rx = Receiver::new(&cfg());
         let events: Vec<_> = iq
             .chunks(10_000)
-            .flat_map(|c| rx.process(c).events)
+            .flat_map(|c| rx.process(IqFormat::Cu8, c).events)
             .collect();
         assert!(
             events.iter().all(|e| !matches!(e, RxEvent::CwId { .. })),
@@ -453,7 +454,7 @@ mod tests {
         let mut rx = Receiver::new(&cfg());
         let events: Vec<_> = iq
             .chunks(8_192)
-            .flat_map(|c| rx.process(c).events)
+            .flat_map(|c| rx.process(IqFormat::Cu8, c).events)
             .collect();
         assert!(events.is_empty(), "{events:?}");
         assert!(rx.stats().floor_dbfs.is_some());

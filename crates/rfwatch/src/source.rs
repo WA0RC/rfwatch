@@ -1,6 +1,8 @@
-//! IQ sources: an `rtl_tcp` client and a `.cu8` file replayer.
+//! IQ sources: an `rtl_tcp` client (always cu8) and a file replayer
+//! (`.cu8`/`.cs8`/`.cs16`/`.cf32`).
 //!
-//! Both feed raw cu8 bytes into a bounded channel. A full channel (the DSP
+//! Both feed raw IQ bytes, tagged with their [`IqFormat`], into a bounded
+//! channel; the DSP thread converts them to complex floats. A full channel (the DSP
 //! thread can't keep up) drops the chunk and counts it, rather than letting
 //! `rtl_tcp` buffer without limit.
 
@@ -8,21 +10,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rfwatch_config::Config;
+use rfwatch_config::{Config, FileFormat};
+use rfwatch_dsp::IqFormat;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use crate::timefmt::now_unix;
 
-/// Bytes per chunk handed to the DSP thread (16 k IQ pairs).
+/// Bytes per chunk handed to the DSP thread (16 k cu8 IQ pairs; a multiple of
+/// every format's sample size, so chunks hold whole samples).
 pub const CHUNK: usize = 32_768;
 
 #[derive(Debug)]
 pub enum Chunk {
     /// A new stream starts now (Unix seconds): reset stream time.
     Reset(f64),
-    Data(Vec<u8>),
+    /// Raw IQ: whole samples in `format`.
+    Data { format: IqFormat, bytes: Vec<u8> },
     /// File replay finished.
     Eof,
 }
@@ -141,7 +146,14 @@ async fn stream_once(
         let n = tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut buf))
             .await
             .map_err(|_| anyhow::anyhow!("no IQ data for 5 s"))??;
-        send(data, Chunk::Data(buf[..n].to_vec()), counters);
+        send(
+            data,
+            Chunk::Data {
+                format: IqFormat::Cu8,
+                bytes: buf[..n].to_vec(),
+            },
+            counters,
+        );
     }
 }
 
@@ -174,28 +186,75 @@ pub async fn run_rtl_tcp_server(path: String, args: Vec<String>) {
     }
 }
 
-/// Replay a cu8 file, paced at the sample rate if `realtime`.
+/// The DSP format for a config file format.
+#[must_use]
+pub fn iq_format(f: FileFormat) -> IqFormat {
+    match f {
+        FileFormat::Cu8 => IqFormat::Cu8,
+        FileFormat::Cs8 => IqFormat::Cs8,
+        FileFormat::Cs16 => IqFormat::Cs16,
+        FileFormat::Cf32 => IqFormat::Cf32,
+    }
+}
+
+/// Fill `buf` from `r` until it is full or the input ends; returns bytes read.
+async fn read_full<R: AsyncReadExt + Unpin>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..]).await? {
+            0 => break,
+            k => n += k,
+        }
+    }
+    Ok(n)
+}
+
+/// Replay an IQ file in `sdr.file_format` (or the format its extension names),
+/// paced at the sample rate if `realtime`.
 pub async fn run_file(
     cfg: Arc<Config>,
     data: mpsc::Sender<Chunk>,
     state: mpsc::Sender<SourceState>,
 ) -> anyhow::Result<()> {
-    let mut f = tokio::fs::File::open(&cfg.sdr.file).await?;
-    let _ = state.send(SourceState::Up).await;
+    let format = cfg
+        .sdr
+        .resolved_file_format()
+        .map(iq_format)
+        .ok_or_else(|| anyhow::anyhow!("no IQ format for {}", cfg.sdr.file))?;
+    let f = tokio::fs::File::open(&cfg.sdr.file).await?;
+    tracing::info!(file = %cfg.sdr.file, %format, "replaying IQ file");
+    replay(f, format, &cfg, &data).await?;
+    let _ = state.send(SourceState::Down("end of file".into())).await;
+    Ok(())
+}
+
+async fn replay<R: AsyncReadExt + Unpin>(
+    mut f: R,
+    format: IqFormat,
+    cfg: &Config,
+    data: &mpsc::Sender<Chunk>,
+) -> anyhow::Result<()> {
     let start = now_unix();
     data.send(Chunk::Reset(start)).await?;
-    let bytes_per_s = 2.0 * f64::from(cfg.sdr.sample_rate);
+    let bps = format.bytes_per_sample();
+    let bytes_per_s = (bps as f64) * f64::from(cfg.sdr.sample_rate);
     let t0 = Instant::now();
     let mut total = 0usize;
     let mut buf = vec![0u8; CHUNK];
     loop {
-        let n = f.read(&mut buf).await?;
+        let n = read_full(&mut f, &mut buf).await?;
+        // Whole samples only; a truncated last sample is dropped.
+        let n = n / bps * bps;
         if n == 0 {
             break;
         }
         total += n;
         // Blocking send: file replay never drops.
-        data.send(Chunk::Data(buf[..n].to_vec())).await?;
+        data.send(Chunk::Data {
+            format,
+            bytes: buf[..n].to_vec(),
+        })
+        .await?;
         if cfg.sdr.realtime {
             let due = Duration::from_secs_f64(total as f64 / bytes_per_s);
             if let Some(wait) = due.checked_sub(t0.elapsed()) {
@@ -204,7 +263,6 @@ pub async fn run_file(
         }
     }
     data.send(Chunk::Eof).await?;
-    let _ = state.send(SourceState::Down("end of file".into())).await;
     Ok(())
 }
 
@@ -231,5 +289,46 @@ mod tests {
         assert_eq!(c[2], [0x05, 0xff, 0xff, 0xff, 0xfd]); // -3 ppm
         assert_eq!(c[4], [0x03, 0, 0, 0, 1]);
         assert_eq!(c[5], [0x04, 0, 0, 0, 125]);
+    }
+
+    #[test]
+    fn chunk_holds_whole_samples_of_every_format() {
+        for f in IqFormat::ALL {
+            assert_eq!(CHUNK % f.bytes_per_sample(), 0, "{f}");
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_sends_whole_samples_and_paces_by_format() {
+        let mut env = BTreeMap::new();
+        env.insert("RFWATCH_SDR_REALTIME".into(), "true".into());
+        env.insert("RFWATCH_SDR_SOURCE".into(), "file".into());
+        env.insert("RFWATCH_SDR_FILE".into(), "x.cf32".into());
+        env.insert("RFWATCH_SDR_SAMPLE_RATE".into(), "240000".into());
+        let cfg = Config::from_parts("[channel]\nfreq_hz = 433650000\n", &env).unwrap();
+        assert_eq!(cfg.sdr.resolved_file_format(), Some(FileFormat::Cf32));
+        // 0.05 s of cf32 at 240 kS/s plus 3 stray bytes; a reader that returns short reads.
+        let len = 12_000 * 8 + 3;
+        let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let reader = tokio::io::BufReader::with_capacity(1_000, &bytes[..]);
+        let (tx, mut rx) = mpsc::channel(64);
+        let t = Instant::now();
+        replay(reader, IqFormat::Cf32, &cfg, &tx).await.unwrap();
+        let el = t.elapsed();
+        assert!(el >= Duration::from_millis(45), "paced {el:?}");
+        let mut got = 0;
+        assert!(matches!(rx.recv().await, Some(Chunk::Reset(_))));
+        loop {
+            match rx.recv().await {
+                Some(Chunk::Data { format, bytes }) => {
+                    assert_eq!(format, IqFormat::Cf32);
+                    assert_eq!(bytes.len() % 8, 0);
+                    got += bytes.len();
+                }
+                Some(Chunk::Eof) => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(got, 12_000 * 8);
     }
 }

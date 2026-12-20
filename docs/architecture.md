@@ -2,7 +2,7 @@
 
 ```
                      ┌──────────────────────── rfwatch container (one per dongle) ────────────────────────┐
- RTL-SDR ──USB──▶ rtl_tcp (child) ──TCP──▶ source ──cu8 chunks──▶ DSP thread (rfwatch-dsp Receiver)
+ RTL-SDR ──USB──▶ rtl_tcp (child) ──TCP──▶ source ──IQ chunks──▶ DSP thread (rfwatch-dsp Receiver)
                      │                                             │  mixer → FIR decimators → 48 kHz channel
                      │                                             │  power/noise floor/carrier detector
                      │                                             │  FM discriminator → CFO, CW tone + Morse
@@ -23,7 +23,7 @@
 | Crate / dir | Role |
 |---|---|
 | `crates/rfwatch-config` | Config model, TOML + env overrides, validation, `rtl_tcp` / DSD-neo argument builders |
-| `crates/rfwatch-dsp` | Pure DSP, no I/O: `Receiver` (cu8 in → audio + carrier/CW events), filters, discriminator, carrier detector, CW decoder, synthesizer (one channel, or several in one stream with `MultiSynth`) |
+| `crates/rfwatch-dsp` | Pure DSP, no I/O: `Receiver` (IQ bytes + `IqFormat` in → audio + carrier/CW events), sample formats (`iq`), filters, discriminator, carrier detector, CW decoder, synthesizer (one channel, or several in one stream with `MultiSynth`; any sample format) |
 | `crates/rfwatch-learn` | `IdLearner`: ID period, mode, next expected, overdue |
 | `crates/rfwatch` | The service: sources, DSP thread, decoder supervisor, `Monitor`, exporters, web server, CLI |
 | `web/` | Preact UI, embedded into the binary at build time (`rust-embed`) |
@@ -35,9 +35,17 @@ One channel per instance today; several channels per dongle are designed in [mul
 
 
 - **Source**: `rtl_tcp` client (12-byte greeting, then tuning commands: sample rate, frequency, ppm, gain mode/gain,
-  AGC off), or `.cu8` file replay (optionally paced in real time). Chunks of 32 KiB go into a bounded channel; a full
+  AGC off; always cu8), or IQ file replay (optionally paced in real time at `sample_rate` × bytes per sample).
+  Chunks of up to 32 KiB, always whole samples, go into a bounded channel tagged with their `IqFormat`; a full
   channel drops the chunk and counts it (`dropped_chunks` in the `stats` event). Each (re)connect sends a `Reset` with
   the wall-clock time of stream second 0.
+- **Sample formats** (`rfwatch_dsp::iq::IqFormat`): `cu8`, `cs8`, `cs16` (LE) and `cf32` (LE), interleaved I/Q.
+  Raw bytes stay raw until the `Receiver`, which counts clipped components on the raw values and converts to
+  `Complex32` once (full scale = 1.0 per component, so dBFS readings match across formats). Clipped component:
+  cu8 code 0 or 255; cs8 -128 or 127; cs16 \|x\| ≥ 32440 (99 % of full scale, just under the top code of a
+  left-justified 12/14/16-bit ADC); cf32 \|x\| ≥ 1.0 or NaN. `rfwatch_adc_clip_ratio` is clipped components /
+  (2 × samples) for every format. A file's format is `sdr.file_format`, or inferred from the extension. Sample-rate
+  limits are still the RTL2832U's, in `Config::validate`; per-source capabilities come with SoapySDR (#20, #21).
 - **Receiver**: the channel is shifted to 0 Hz and decimated in stages (factors 5/4/3/2) to 48 kHz; the last stage
   is the channel filter (`channel.bandwidth_hz`). Power is measured per 10 ms block. The noise floor follows drops
   quickly, rises about 3 dB per minute, and is frozen during carriers. A carrier opens at `squelch_db` above the
