@@ -49,6 +49,15 @@ pub struct SdrStatus {
     /// Wall time minus stream time since the stream started (grows when samples are dropped).
     pub stream_lag_s: f64,
     pub message: Option<String>,
+    /// Tuner named in the `rtl_tcp` greeting (`R820T`, `R828D`, `E4000`, ...); `None` before
+    /// the first connection and for file sources.
+    pub tuner: Option<String>,
+    /// `sdr.gain_db` as configured (`None` = AGC).
+    pub gain_requested_db: Option<f32>,
+    /// Gain sent to the tuner: the nearest step it supports (`None` = AGC or not connected).
+    pub gain_db: Option<f32>,
+    /// Bias tee switched on by RFWatch (only when `sdr.bias_tee` is set).
+    pub bias_tee: bool,
 }
 
 /// One metric sample (shared by `/metrics` and OTLP).
@@ -626,6 +635,13 @@ impl Monitor {
             ),
         ];
         m.last_mut().expect("just pushed").counter = true;
+        if let Some(db) = self.sdr.gain_db {
+            m.push(g(
+                "rfwatch_sdr_gain_db",
+                "Tuner gain in use (nearest step the tuner supports)",
+                f64::from(db),
+            ));
+        }
         if let Some(f) = self.sdr.floor_dbfs {
             m.push(g(
                 "rfwatch_noise_floor_dbfs",

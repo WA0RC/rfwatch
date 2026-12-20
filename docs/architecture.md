@@ -97,6 +97,11 @@ query endpoints are in [data-format.md](data-format.md#query-api).
 `rtl_tcp` (when `sdr.run_rtl_tcp`) and DSD-neo (when the decoder is enabled for a digital mode). Children are
 killed when RFWatch exits.
 
+On each `rtl_tcp` connection RFWatch reads the greeting (tuner type, gain count), snaps `sdr.gain_db` to the
+nearest step in librtlsdr's table for that tuner, logs requested and effective gain, and reports both in the status
+`sdr` block and `rfwatch_sdr_gain_db` (decision 22). Bias tee (`-T` on the child, command 0x0e on the connection) is
+sent only when `sdr.bias_tee = true`.
+
 ## Build and CI
 
 - Image stages: web (Node) → rust (cross-compiled with `tonistiigi/xx`, `cargo auditable`) → dsdneo (CMake/Ninja,

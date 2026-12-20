@@ -121,10 +121,20 @@ pub struct Sdr {
     /// Must be a multiple of 48 kHz inside the RTL2832U's usable ranges.
     pub sample_rate: u32,
     /// Fixed tuner gain in dB; `None` = tuner AGC (not recommended near transmitters).
+    /// Checked against [`GAIN_DB_RANGE`] here; once `rtl_tcp` reports the tuner, it is
+    /// snapped to the nearest step that tuner supports.
     pub gain_db: Option<f32>,
     /// Crystal correction in ppm.
     pub ppm: i32,
+    /// Power the antenna port (bias tee, e.g. RTL-SDR Blog V3/V4) for an LNA or
+    /// active antenna. Off unless set: `rtl_tcp -T` and command 0x0e are only
+    /// sent when this is true.
+    pub bias_tee: bool,
 }
+
+/// Accepted `sdr.gain_db` range: covers every librtlsdr tuner table (FC0012/FC0013
+/// reach -9.9 dB, E4000 -1 dB, R820T/R828D top out at 49.6 dB).
+pub const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -10.0..=50.0;
 
 impl Sdr {
     /// The file's sample format: `file_format`, else the one its extension names.
@@ -150,6 +160,7 @@ impl Default for Sdr {
             sample_rate: 960_000,
             gain_db: Some(10.0),
             ppm: 0,
+            bias_tee: false,
         }
     }
 }
@@ -449,9 +460,16 @@ impl Config {
             );
         }
         if let Some(g) = self.sdr.gain_db
-            && !(0.0..=50.0).contains(&g)
+            && !GAIN_DB_RANGE.contains(&g)
         {
-            bad("sdr.gain_db", format!("{g} is outside 0-50 dB"));
+            bad(
+                "sdr.gain_db",
+                format!(
+                    "{g} is outside {}..{} dB",
+                    GAIN_DB_RANGE.start(),
+                    GAIN_DB_RANGE.end()
+                ),
+            );
         }
         if !(-200..=200).contains(&self.sdr.ppm) {
             bad("sdr.ppm", "must be within -200..200".into());
@@ -595,6 +613,9 @@ impl Config {
         if self.sdr.ppm != 0 {
             a.push("-P".into());
             a.push(self.sdr.ppm.to_string());
+        }
+        if self.sdr.bias_tee {
+            a.push("-T".into());
         }
         a
     }
@@ -778,6 +799,24 @@ mode = "dmr"
     }
 
     #[test]
+    fn gain_range_allows_negative_tuner_steps() {
+        for (g, ok) in [
+            ("-9.9", true),
+            ("-10", true),
+            ("49.6", true),
+            ("50", true),
+            ("-10.5", false),
+            ("50.1", false),
+        ] {
+            let r = Config::from_parts(HOME_DMR, &env(&[("RFWATCH_SDR_GAIN_DB", g)]));
+            assert_eq!(r.is_ok(), ok, "{g}: {r:?}");
+            if let Err(Error::Invalid(p)) = r {
+                assert!(p.iter().any(|x| x.path == "sdr.gain_db"));
+            }
+        }
+    }
+
+    #[test]
     fn env_rejects_control_characters() {
         let e =
             Config::from_parts(HOME_DMR, &env(&[("RFWATCH_STATION_NAME", "a\nb")])).unwrap_err();
@@ -825,6 +864,9 @@ mode = "dmr"
             a,
             "-a 127.0.0.1 -p 1234 -d RFW-A -s 960000 -f 433550000 -g 10"
         );
+        assert!(!c.sdr.bias_tee, "bias tee must default off");
+        let t = Config::from_parts(HOME_DMR, &env(&[("RFWATCH_SDR_BIAS_TEE", "true")])).unwrap();
+        assert_eq!(t.rtl_tcp_args().last().map(String::as_str), Some("-T"));
         let d = c.dsd_neo_args().join(" ");
         assert_eq!(d, "-i udp:127.0.0.1:7355 -s 48000 -o null --api 9911 -fs");
     }

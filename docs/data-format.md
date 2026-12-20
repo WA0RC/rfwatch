@@ -40,6 +40,7 @@ Labels on every series: `station`, `site` (OTLP: resource attributes). Counters 
 | `rfwatch_cfo_hz` | gauge | | frequency offset of the current carrier |
 | `rfwatch_adc_clip_ratio` | gauge | | share of ADC samples at the rails (overload): clipped I/Q components / (2 × samples); per-format thresholds in [architecture](architecture.md#data-flow-details) |
 | `rfwatch_stream_lag_seconds` | gauge | | wall minus stream time (sample loss) |
+| `rfwatch_sdr_gain_db` | gauge | | tuner gain in use: `sdr.gain_db` snapped to the nearest step the tuner supports (absent with AGC, file sources, or before `rtl_tcp` first connects) |
 | `rfwatch_last_heard_timestamp_seconds` | gauge | | Unix time of the last carrier |
 | `rfwatch_airtime_seconds_total` | counter | | carrier seconds heard |
 | `rfwatch_transmissions_total` | counter | `kind` | transmissions by kind |
@@ -118,6 +119,18 @@ Rolling summary of finished transmissions (the last 500 are kept). Parameters: `
 | `n`, `count` | requested and used transmissions |
 | `first`, `last` | end time of the oldest and newest used |
 | `cfo_hz`, `rssi_dbfs`, `snr_db` | each `{count, last, median, p95}` (nearest-rank p95 of the signed value, 0.1 rounding). `cfo_hz.count` can be lower when no offset was measured |
+
+## Status `sdr` block
+
+`/api/v1/status` → `sdr` carries the receiver health fields (`up`, `since`, `last_data`, `samples`, `clipped`,
+`floor_dbfs`, `power_dbfs`, `carrier`, `cfo_hz`, `stream_lag_s`, `message`) and, from the `rtl_tcp` greeting:
+
+| Field | Meaning |
+|---|---|
+| `tuner` | `R820T`, `R828D`, `E4000`, `FC0012`, `FC0013`, `FC2580` or `unknown`; `null` before the first connection and for file sources |
+| `gain_requested_db` | `sdr.gain_db` as configured (`null` = AGC) |
+| `gain_db` | gain sent to the tuner, the nearest supported step (`null` = AGC or not connected) |
+| `bias_tee` | `true` only when `sdr.bias_tee` is set and RFWatch switched it on |
 
 ## Query examples
 
