@@ -171,11 +171,61 @@ jobs:
       - if: steps.changes.outputs.run == 'true'
         run: ENGINE=docker scripts/arm64-check.sh rfwatch:arm64
 
+  image-amd64:
+    name: Image amd64 portability (no-AVX CPU)
+    # Runs the amd64 image's binaries under qemu-x86_64 -cpu Denverton-v2
+    # (Goldmont, no AVX, like the Wyse 5070's J5005) so AVX/AVX2 or
+    # host-tuned code fails here with SIGILL, not on the Wyse (NFR-3).
+    # On PRs that touch the image build only; main is checked in the Image
+    # workflow before it publishes.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          fetch-depth: 2
+          persist-credentials: false
+      - id: changes
+        name: Did the image build change?
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          run=false
+          if [ "$EVENT" = pull_request ]; then
+            # HEAD is the PR merge commit; HEAD^1 is the base branch.
+            changed=$(git diff --name-only HEAD^1 HEAD)
+            echo "$changed"
+            if echo "$changed" | grep -Eq '^(Dockerfile|\.dockerignore|upstream/|scripts/amd64-check\.sh|\.github/workflows/ci\.yml)'; then
+              run=true
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "amd64 check: run=$run"
+      - if: steps.changes.outputs.run == 'true'
+        # Ubuntu 26.04 dropped qemu-user-static; qemu-user ships static qemu-x86_64.
+        name: Install qemu-user
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-user
+      - if: steps.changes.outputs.run == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - if: steps.changes.outputs.run == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: rfwatch:amd64
+          cache-from: type=gha
+      - if: steps.changes.outputs.run == 'true'
+        run: ENGINE=docker scripts/amd64-check.sh rfwatch:amd64
+
   ci-ok:
     name: CI OK
     # Single required status check for branch protection.
     if: always()
-    needs: [rust, cargo-deny, web, lint-misc, gitleaks, image-smoke, image-arm64]
+    needs: [rust, cargo-deny, web, lint-misc, gitleaks, image-smoke, image-arm64, image-amd64]
     runs-on: ubuntu-latest
     steps:
       - name: All jobs passed
