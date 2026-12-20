@@ -21,7 +21,7 @@ Status is against `main`: **done** (implemented and tested), **partial**, **plan
 | FR-10 | Events as JSON lines on stdout, field names compatible with the station's `dstar-rf` parser | 1 | done |
 | FR-11 | OTLP/HTTP logs and metrics to a collector | 1 | done (unit-tested; not yet against Alloy) |
 | FR-12 | Prometheus text on `/metrics` | 1 | done |
-| FR-13 | Web UI: status bar, on air, last heard (paginated), ID countdown, signal, totals; live via SSE; phone layout as swipeable pages | 1 | done |
+| FR-13 | Web UI: status bar, on air, last heard (paginated, decoded identity, kind, duration, level/SNR, offset), ID cards (countdown, configured and learned period, last CW decode), signal, receiver (tuner, gain, bias tee, RF summary), totals; live via SSE; phone layout as swipeable pages | 1 | done |
 | FR-14 | Read-only JSON API: `/api/v1/status`, `/api/v1/heard`, `/api/v1/events` (SSE); query endpoints for after-the-fact checks: `/api/v1/history`, `/api/v1/ids`, `/api/v1/rf` (decision 20) | 1 | done |
 | FR-15 | Replay IQ recordings in cu8, cs8, cs16 or cf32 (`.cu8`/`.cs8`/`.cs16`/`.cf32`, or `sdr.file_format`) for fixtures and demos, and synthesize test recordings in each format | 1 | done |
 | FR-16 | Correlate with ground truth ("station should be on air"): FerroSpot feed, Loki query (dstar-mon), BrandMeister | 3 | partial: FerroSpot SSE (`groundtruth.source = "ferrospot-sse"`, decision 23) done, unit-tested on recorded and synthetic stream payloads, not yet run against the rigs; Loki and BrandMeister planned (#12) |

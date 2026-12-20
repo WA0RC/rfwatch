@@ -12,6 +12,13 @@ export interface SdrStatus {
   cfo_hz: number | null;
   stream_lag_s: number;
   message: string | null;
+  /** From the `rtl_tcp` greeting; null before the first connection and for file sources. */
+  tuner?: string | null;
+  /** `sdr.gain_db` as configured; null = AGC. */
+  gain_requested_db?: number | null;
+  /** Gain the tuner actually uses (nearest supported step); null = AGC or not connected. */
+  gain_db?: number | null;
+  bias_tee?: boolean;
 }
 
 export interface IdEstimate {
@@ -79,9 +86,69 @@ export interface RfEvent {
   dst_id?: number;
   slot?: number;
   cc?: number;
+  protocol?: string;
+  crc_err?: boolean;
   cw_text?: string;
+  cw_match?: boolean;
   text?: string;
   [key: string]: unknown;
+}
+
+/** `/api/v1/ids`, one per kind (docs/data-format.md). */
+export interface IdSummary {
+  enabled: boolean;
+  count: number;
+  last: string | null;
+  last_ago_s: number | null;
+  period_s: number | null;
+  learned_period_s: number | null;
+  configured_period_s: number | null;
+  id_mode: IdEstimate["mode"];
+  confidence: number;
+  expected_next: string | null;
+  expected_in_s: number | null;
+  tolerance_s: number;
+  overdue: boolean;
+  late_s: number;
+  /** CW only: last plausible decode, matched or not. */
+  last_decode?: CwDecode | null;
+}
+
+export interface CwDecode {
+  ts: string;
+  text: string;
+  wpm: number;
+  pitch_hz: number;
+  match: boolean;
+}
+
+export interface IdsResponse {
+  station: string;
+  callsign: string;
+  now: string;
+  ids: Record<string, IdSummary>;
+}
+
+/** `{count, last, median, p95}` of one series. */
+export interface Stat {
+  count: number;
+  last: number | null;
+  median: number | null;
+  p95: number | null;
+}
+
+/** `/api/v1/rf`: rolling summary of the last transmissions. */
+export interface RfSummary {
+  freq_hz: number;
+  ppm: number;
+  n: number;
+  count: number;
+  first: string | null;
+  last: string | null;
+  cfo_hz: Stat;
+  rssi_dbfs: Stat;
+  snr_db: Stat;
+  now?: string;
 }
 
 export interface HeardPage {

@@ -40,17 +40,72 @@ export function who(e: RfEvent): string {
   const call = e.my ?? e.src;
   if (call) return call;
   if (e.src_id) return String(e.src_id);
-  if (e.cw_text) return `CW ${e.cw_text}`;
-  if (e.text) return `CW ${e.text}`;
+  if (e.cw_text) return e.cw_text;
+  if (e.text) return e.text;
   return "—"; // an undecoded carrier or beacon: the Kind column says what it was
 }
 
-/** Destination: talkgroup / UR call / YSF destination. */
+/** An ID period, exact to the second: 600 -> "10 min", 597 -> "9 min 57 s", 45 -> "45 s". */
+export function fmtPeriod(s: number | null | undefined): string {
+  if (s === null || s === undefined) return "–";
+  const r = Math.round(s);
+  if (r < 90) return `${r} s`;
+  const m = Math.floor(r / 60);
+  const sec = r % 60;
+  return sec === 0 ? `${m} min` : `${m} min ${sec} s`;
+}
+
+/** Destination: talkgroup / UR call / YSF destination ("**********" is YSF's all-call). */
 export function target(e: RfEvent): string {
   const t = e.ur ?? e.dst;
-  if (t) return t;
-  if (e.dst_id) return `TG ${e.dst_id}${e.slot ? ` · TS${e.slot + 1}` : ""}`;
+  if (t) return /^\*+$/.test(t.trim()) ? "ALL" : t.trim();
+  if (e.dst_id) return `TG ${e.dst_id}`;
   return "";
+}
+
+/** DMR air details: "TS2 · CC1", plus "CRC error" when the decoder flagged one. */
+export function airDetail(e: RfEvent): string {
+  const parts: string[] = [];
+  if (e.mode === "dmr" && e.slot !== undefined && (e.src_id !== undefined || e.dst_id !== undefined)) {
+    parts.push(`TS${e.slot + 1}`);
+  }
+  if (e.cc !== undefined) parts.push(`CC${e.cc}`);
+  if (e.crc_err) parts.push("CRC error");
+  return parts.join(" · ");
+}
+
+/** Row kind: `kind` of an rf_end, else the event name (`call`, `cw_id`). */
+export function kindOf(e: RfEvent): string {
+  return e.kind ?? e.event;
+}
+
+/** Signed with a real minus: -164.7 -> "−165 Hz", 131.6 -> "+132 Hz". */
+export function fmtCfo(hz: number | null | undefined): string {
+  if (hz === null || hz === undefined || Number.isNaN(hz)) return "–";
+  const r = Math.round(hz);
+  if (r === 0) return "0 Hz";
+  return `${r > 0 ? "+" : "−"}${Math.abs(r)} Hz`;
+}
+
+/** -29.46 -> "−29.5 dBFS" (one decimal, real minus). */
+export function fmtDbfs(v: number | null | undefined): string {
+  if (v === null || v === undefined || Number.isNaN(v)) return "–";
+  const s = Math.abs(v).toFixed(1);
+  return `${v < 0 && s !== "0.0" ? "−" : ""}${s} dBFS`;
+}
+
+/** "29.7 dB" (one decimal, trailing .0 dropped). */
+export function fmtDb(v: number): string {
+  const s = (Math.round(v * 10) / 10).toFixed(1).replace(/\.0$/, "");
+  return `${s.startsWith("-") ? `−${s.slice(1)}` : s} dB`;
+}
+
+/** Effective vs requested tuner gain. */
+export function fmtGain(requested: number | null | undefined, effective: number | null | undefined): string {
+  if (requested === null || requested === undefined) return "AGC";
+  if (effective === null || effective === undefined) return `${fmtDb(requested)} set, not applied yet`;
+  if (Math.abs(effective - requested) < 0.05) return fmtDb(effective);
+  return `${fmtDb(effective)} (set ${fmtDb(requested)})`;
 }
 
 export const KIND_LABEL: Record<string, string> = {
