@@ -354,6 +354,7 @@ mod tests {
             start_s,
             dur_s,
             cw: cw.map(str::to_string),
+            fsk4: None,
             cfo_hz: 180.0,
             amplitude,
         };

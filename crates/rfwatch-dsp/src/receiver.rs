@@ -420,7 +420,7 @@ mod tests {
                     ..cfg()
                 });
                 let mut events = Vec::new();
-                s.render(|b| events.extend(rx.process(b).events));
+                s.render(|b| events.extend(rx.process(IqFormat::Cu8, b).events));
                 let ends: Vec<f64> = events
                     .iter()
                     .filter_map(|e| match e {
