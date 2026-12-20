@@ -14,7 +14,7 @@ Status is against `main`: **done** (implemented and tested), **partial**, **plan
 | FR-3 | Detect carriers (noise-floor-relative squelch with hysteresis and hang time); report start, end, duration, level, SNR | 1 | done |
 | FR-4 | Measure the transmitter's frequency offset (CFO) per transmission | 1 | done |
 | FR-5 | Decode DMR (BS and MS), D-Star, YSF and M17 headers/IDs through DSD-neo and attach them to the transmission | 1 | partial: wired and unit-tested on synthetic API rows; not yet verified on real RF |
-| FR-6 | Decode CW IDs (auto pitch 400-1300 Hz, adaptive speed) and match the station callsign | 2 | done (synthetic) |
+| FR-6 | Decode CW IDs (auto pitch 400-1300 Hz, adaptive speed) and match the station callsign; only plausible CW (5-45 wpm, ≥ 3 characters, narrowband tone, stable pitch off the band edges, Morse timing) counts, so digital voice (DMR/YSF 4FSK) never becomes a CW ID | 2 | done (synthetic); false positives on real DMR/YSF RF fixed, real CW ID still to verify on RF |
 | FR-7 | Count MMDVM DMR roaming beacons (short undecoded DMR carriers) as IDs | 2 | partial: heuristic, needs real-RF check |
 | FR-8 | Learn the ID interval per ID kind (median of regular gaps, tolerance from spread); tell periodic from activity-triggered IDs; next expected ID; overdue flag | 2 | done |
 | FR-9 | Allow a configured ID interval that overrides the learned one (both shown) | 2 | done |

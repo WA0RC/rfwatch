@@ -216,6 +216,16 @@ impl Monitor {
                         .with("dur", dur_s),
                 );
             }
+            RxEvent::CwRejected {
+                t_s,
+                text,
+                wpm,
+                pitch_hz,
+                reason,
+            } => {
+                // Not a CW ID (e.g. DMR/YSF 4FSK tripping the tone detector): no event, no kind.
+                tracing::debug!(t = t0 + t_s, %text, wpm, pitch_hz, reason, "implausible CW decode ignored");
+            }
             RxEvent::CarrierEnd {
                 t_start_s,
                 t_end_s,
@@ -806,6 +816,45 @@ mod tests {
         assert_eq!(out[0].fields["match"], false);
         assert_eq!(m.estimates(3.0)["cw"].last_id, None);
         assert!(m.cw_matches("DE NZ0P") && m.cw_matches("NZ0P/R") && !m.cw_matches("NZ0PX"));
+        // Plausible but unmatched CW on a carrier keeps kind cw_id, flagged cw_match=false.
+        m.on_rx(start(10.0), 0.0, 10.0);
+        m.on_rx(
+            RxEvent::CwId {
+                t_s: 10.3,
+                dur_s: 2.0,
+                text: "W1AW".into(),
+                wpm: 20.0,
+                pitch_hz: 800.0,
+            },
+            0.0,
+            12.3,
+        );
+        let out = m.on_rx(end(10.0, 12.6), 0.0, 12.6);
+        assert_eq!(out[0].fields["kind"], "cw_id");
+        assert_eq!(out[0].fields["cw_match"], false);
+    }
+
+    #[test]
+    fn rejected_cw_is_neither_event_nor_kind() {
+        // The real-RF DMR case: 33 s of voice, decoded as "E E" at 120 wpm.
+        let mut m = Monitor::new(&cfg("dmr", false), 0.0);
+        m.on_rx(start(0.0), 0.0, 0.0);
+        let out = m.on_rx(
+            RxEvent::CwRejected {
+                t_s: 20.0,
+                text: "E E".into(),
+                wpm: 120.0,
+                pitch_hz: 400.0,
+                reason: "speed",
+            },
+            0.0,
+            21.0,
+        );
+        assert!(out.is_empty(), "{out:?}");
+        let out = m.on_rx(end(0.0, 33.2), 0.0, 33.2);
+        assert_eq!(out[0].fields["kind"], "carrier");
+        assert!(!out[0].fields.contains_key("cw_text"), "{:?}", out[0]);
+        assert_eq!(m.status(34.0)["cw_unmatched"], 0);
     }
 
     #[test]

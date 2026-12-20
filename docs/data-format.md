@@ -15,7 +15,7 @@ Common fields: `ts` (RFC 3339 UTC), `event`, `app` = `rfwatch`, `station`, `site
 | `rf_start` | A carrier opened | `freq_hz`, `rssi_dbfs` |
 | `rf_end` | A transmission ended (after the decoder had its chance) | `kind` (`call` / `cw_id` / `beacon` / `carrier`), `start`, `dur` (s), `freq_hz`, `rssi_dbfs` (mean), `peak_dbfs`, `floor_dbfs`, `snr_db` (peak − floor), `cfo_hz`; decoded: `src_id`, `dst_id`, `slot` (0 = TS1), `cc`, `protocol`, `crc_err`, and `src`/`dst` (YSF, M17) or `my`/`ur` (D-Star); CW: `cw_text`, `cw_match` |
 | `call` | DSD-neo decoded a call while no carrier was detected (weak signal) | the decoded fields above |
-| `cw_id` | A CW message was decoded | `text`, `match` (contains `station.callsign`), `wpm`, `pitch_hz`, `dur` |
+| `cw_id` | A plausible CW message was decoded (implausible decodes, e.g. from 4FSK, are dropped and logged at debug) | `text`, `match` (contains `station.callsign`), `wpm`, `pitch_hz`, `dur` |
 | `id_overdue` / `id_ok` | An ID kind became overdue / recovered | `id_kind` (`cw`, `beacon`), `expected`, `late_s`, `period_s`, `id_mode` |
 | `stats` | Every 10 min, and on SDR up/down (`change` = `sdr_up` / `sdr_down`) | `sdr_up`, `decoder_up`, `samples`, `clip_ppm`, `floor_dbfs`, `stream_lag_s`, `transmissions`, `dropped_chunks` |
 
