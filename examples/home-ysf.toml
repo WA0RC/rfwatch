@@ -7,8 +7,8 @@ site = "home"
 callsign = "NZ0P"
 
 [sdr]
-device = "RFW-B"
-center_hz = 438_650_000
+device = "00000978"         # dongle serial
+center_hz = 438_850_000     # 100 kHz above, away from the DMR rig on 438.650
 gain_db = 0.0
 
 [channel]

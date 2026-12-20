@@ -22,7 +22,7 @@ Common fields: `ts` (RFC 3339 UTC), `event`, `app` = `rfwatch`, `station`, `site
 Example:
 
 ```json
-{"ts":"2026-12-19T12:17:17.596Z","event":"rf_end","app":"rfwatch","station":"ferro-pi5","site":"home","mode":"dmr","source":"rf-monitor","cc":1,"cfo_hz":179.4,"dst_id":313136,"dur":3.5,"floor_dbfs":-50.1,"freq_hz":433650000,"kind":"call","peak_dbfs":-7.9,"rssi_dbfs":-8.0,"slot":1,"snr_db":42.2,"src_id":3192577,"start":"2026-12-19T12:17:14.086Z"}
+{"ts":"2026-12-19T12:17:17.596Z","event":"rf_end","app":"rfwatch","station":"ferro-pi5","site":"home","mode":"dmr","source":"rf-monitor","cc":1,"cfo_hz":179.4,"dst_id":313136,"dur":3.5,"floor_dbfs":-50.1,"freq_hz":438650000,"kind":"call","peak_dbfs":-7.9,"rssi_dbfs":-8.0,"slot":1,"snr_db":42.2,"src_id":3192577,"start":"2026-12-19T12:17:14.086Z"}
 ```
 
 ## Metrics
