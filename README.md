@@ -1,6 +1,6 @@
 # RFWatch
 
-[![䷼ AI-DECLARATION: copilot](https://img.shields.io/badge/䷼%20AI--DECLARATION-copilot-fee2e2?labelColor=fee2e2)](AI-DECLARATION.md)
+[![䷼ AI-DECLARATION: auto](https://img.shields.io/badge/䷼%20AI--DECLARATION-auto-ede9fe?labelColor=ede9fe)](AI-DECLARATION.md)
 
 > **Built with AI.** Most of RFWatch's code, tests and docs were written by an AI agent
 > ([Hermes Agent](https://hermes-agent.nousresearch.com) running Claude) for the WA0RC
