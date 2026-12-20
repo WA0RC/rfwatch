@@ -127,7 +127,8 @@ pub enum SourceKind {
 pub struct SourceLimits {
     /// Shown in validation messages.
     pub hardware: &'static str,
-    /// Accepted `sdr.sample_rate` ranges (it must also be a multiple of [`AUDIO_RATE`]).
+    /// Accepted `sdr.sample_rate` ranges. Any rate in them works: multiples of
+    /// [`AUDIO_RATE`] decimate by integers only, others add a fractional stage.
     pub sample_rates: &'static [std::ops::RangeInclusive<u32>],
     /// Accepted `channel.freq_hz`.
     pub freq_hz: std::ops::RangeInclusive<u64>,
@@ -219,7 +220,8 @@ pub struct Sdr {
     /// Tuner centre frequency. Keep it 50-200 kHz away from the channel so the
     /// dongle's DC spike and LO leakage stay off the channel.
     pub center_hz: u64,
-    /// Must be a multiple of 48 kHz inside the source's ranges ([`SourceKind::limits`]).
+    /// Inside the source's ranges ([`SourceKind::limits`]). A multiple of 48 kHz
+    /// keeps the DSP chain integer; any other rate adds a fractional resampler.
     pub sample_rate: u32,
     /// Fixed tuner gain in dB; `None` = tuner AGC (not recommended near transmitters).
     /// For `rtl_tcp`, checked against [`GAIN_DB_RANGE`] here; once `rtl_tcp` reports the
@@ -913,12 +915,6 @@ impl Config {
                 ),
             );
         }
-        if !rate.is_multiple_of(AUDIO_RATE) {
-            bad(
-                "sdr.sample_rate",
-                format!("{rate} must be a multiple of {AUDIO_RATE} (e.g. 960000 or 1152000)"),
-            );
-        }
         if let (Some(g), Some(range)) = (self.sdr.gain_db, &limits.gain_db)
             && !range.contains(&g)
         {
@@ -1540,7 +1536,7 @@ mode = "dmr"
     #[test]
     fn semantic_problems_are_path_addressed() {
         let e = Config::from_parts(
-            "[sdr]\nsample_rate = 1000000\ncenter_hz = 430000000\n[channel]\nfreq_hz = 438750000\n",
+            "[sdr]\nsample_rate = 500000\ncenter_hz = 430000000\n[channel]\nfreq_hz = 438750000\n",
             &env(&[]),
         )
         .unwrap_err();
@@ -1657,7 +1653,18 @@ mode = "dmr"
             ("soapy", "10080000", true),
             ("soapy", "480000", true),
             ("soapy", "62000000", false),
-            ("soapy", "2000000", false), // not a multiple of 48 kHz
+            // Not multiples of 48 kHz: the fractional resampler handles them (#20).
+            ("soapy", "2000000", true),
+            ("soapy", "2500000", true),  // Airspy R2
+            ("soapy", "3000000", true),  // Airspy Mini
+            ("soapy", "10000000", true), // Airspy R2
+            ("rtl_tcp", "2048000", true),
+            ("rtl_tcp", "1024000", true),
+            // The RTL2832U ranges still apply to rtl_tcp.
+            ("rtl_tcp", "2500000", true),
+            ("rtl_tcp", "3300000", false),
+            ("rtl_tcp", "250000", true),
+            ("rtl_tcp", "500000", false),
         ] {
             let r = Config::from_parts(
                 "[channel]\nfreq_hz = 433650000\n",

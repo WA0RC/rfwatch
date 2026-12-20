@@ -174,25 +174,198 @@ fn dot(x: &[C32], t: &[f32]) -> C32 {
     acc
 }
 
-/// A cascade of decimators from `in_rate` down to `out_rate` (an integer ratio),
-/// with the last stage doing the channel filtering.
+/// Largest 5-smooth `m` (only factors 2, 3 and 5, so the 5/4/3/2 stages cover
+/// it) with `in_rate / m >= out_rate`: the integer part of a fractional chain.
+#[must_use]
+pub fn fractional_factor(in_rate: u32, out_rate: u32) -> u32 {
+    let smooth = |m: u32| {
+        let mut x = m;
+        for f in [2, 3, 5] {
+            while x.is_multiple_of(f) {
+                x /= f;
+            }
+        }
+        x == 1
+    };
+    (1..=(in_rate / out_rate).max(1))
+        .rev()
+        .find(|&m| smooth(m))
+        .unwrap_or(1)
+}
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// Fractional resampler for a channel that is already band-limited: polyphase
+/// windowed-sinc (Blackman) with [`Resampler::PHASES`] phases and linear
+/// interpolation between neighbouring phases (a first-order Farrow structure).
+///
+/// The input/output ratio is an exact rational `step_num / den` input samples per
+/// output, so output time never drifts: output `n` sits exactly at input time
+/// `n * step_num / den`. The filter is zero-phase around that instant (the delay
+/// line starts with `taps / 2 - 1` zeros), so stream times stay aligned.
+///
+/// Design: -6 dB at the output Nyquist (24 kHz at 48 kHz out), flat to 12 kHz,
+/// stopband from 36 kHz, where the first images of the channel start (at
+/// `in_rate - 12 kHz` and up). Images, ripple and interpolation error together
+/// stay below -70 dB (`resampler_reproduces_band_limited_tones`). The channel
+/// filter ahead of it has already removed everything above about 11 kHz, so
+/// nothing aliases.
+#[derive(Debug, Clone)]
+pub struct Resampler {
+    taps: usize,
+    /// `PHASES + 1` rows of `taps` coefficients (row `p` = delay `p / PHASES`).
+    table: Vec<f32>,
+    /// `table[p + 1] - table[p]`, for the linear interpolation.
+    diff: Vec<f32>,
+    coef: Vec<f32>,
+    step_num: u64,
+    den: u64,
+    /// Fractional position of the next output, in `1 / den` input samples.
+    frac: u64,
+    /// Delay line; `idx` is the first sample of the next output's window.
+    buf: Vec<C32>,
+    idx: usize,
+    out_per_in: f64,
+}
+
+impl Resampler {
+    /// Phases in the table; between them the coefficients are interpolated.
+    pub const PHASES: usize = 128;
+    /// Passband edge that must stay flat (Hz).
+    const PASS_HZ: f64 = 12_000.0;
+
+    /// From `in_num / in_den` S/s (e.g. 2 048 000 / 40) to `out_rate` S/s.
+    ///
+    /// # Panics
+    /// If the input rate is below `out_rate` (this only decimates).
+    #[must_use]
+    pub fn new(in_num: u64, in_den: u64, out_rate: u64) -> Self {
+        let g = gcd(in_num, in_den * out_rate);
+        let (step_num, den) = (in_num / g, in_den * out_rate / g);
+        assert!(step_num >= den, "the resampler only decimates");
+        let in_rate = in_num as f64 / in_den as f64;
+        let out = out_rate as f64;
+        // Blackman: transition about 5.5 / taps of the input rate, centred on
+        // the output Nyquist: PASS_HZ to out - PASS_HZ (12 to 36 kHz at 48 kHz).
+        let width = (out - 2.0 * Self::PASS_HZ) / in_rate;
+        let mut taps = (5.5 / width).ceil() as usize;
+        taps = (taps + taps % 2).max(8);
+        let fc = 0.5 * out / in_rate;
+        let half = taps as f64 / 2.0;
+        let h = |x: f64| {
+            if x.abs() >= half {
+                return 0.0;
+            }
+            let sinc = if x == 0.0 {
+                2.0 * fc
+            } else {
+                (std::f64::consts::TAU * fc * x).sin() / (std::f64::consts::PI * x)
+            };
+            let w = 0.42
+                + 0.5 * (std::f64::consts::TAU * x / taps as f64).cos()
+                + 0.08 * (2.0 * std::f64::consts::TAU * x / taps as f64).cos();
+            sinc * w
+        };
+        let mut table = Vec::with_capacity((Self::PHASES + 1) * taps);
+        for p in 0..=Self::PHASES {
+            let mu = p as f64 / Self::PHASES as f64;
+            // Window sample k is input time floor(t) - (half - 1) + k.
+            let row: Vec<f64> = (0..taps).map(|k| h(mu + half - 1.0 - k as f64)).collect();
+            let sum: f64 = row.iter().sum();
+            table.extend(row.iter().map(|&c| (c / sum) as f32));
+        }
+        let diff = (0..Self::PHASES * taps)
+            .map(|i| table[i + taps] - table[i])
+            .collect();
+        Self {
+            taps,
+            table,
+            diff,
+            coef: vec![0.0; taps],
+            step_num,
+            den,
+            frac: 0,
+            buf: vec![C32::new(0.0, 0.0); taps / 2 - 1],
+            idx: 0,
+            out_per_in: out / in_rate,
+        }
+    }
+
+    /// Filter length in input samples.
+    #[must_use]
+    pub fn taps(&self) -> usize {
+        self.taps
+    }
+
+    /// Input samples per output sample, as an exact fraction.
+    #[must_use]
+    pub fn ratio(&self) -> (u64, u64) {
+        (self.step_num, self.den)
+    }
+
+    /// Multiply-accumulates per resampler input sample: per output, `taps` real MACs for
+    /// the coefficient interpolation and `2 * taps` for the complex dot product.
+    #[must_use]
+    pub fn macs_per_input_sample(&self) -> f64 {
+        3.0 * self.taps as f64 * self.out_per_in
+    }
+
+    pub fn process(&mut self, input: &[C32], out: &mut Vec<C32>) {
+        self.buf.extend_from_slice(input);
+        let k = self.taps;
+        let phases = Self::PHASES as u64;
+        while self.idx + k <= self.buf.len() {
+            let pos = self.frac * phases;
+            let p = (pos / self.den) as usize;
+            let a = ((pos % self.den) as f64 / self.den as f64) as f32;
+            let row = &self.table[p * k..(p + 1) * k];
+            let d = &self.diff[p * k..(p + 1) * k];
+            for ((c, &r), &dd) in self.coef.iter_mut().zip(row).zip(d) {
+                *c = r + a * dd;
+            }
+            out.push(dot(&self.buf[self.idx..self.idx + k], &self.coef));
+            self.frac += self.step_num;
+            self.idx += (self.frac / self.den) as usize;
+            self.frac %= self.den;
+        }
+        let used = self.idx.min(self.buf.len());
+        self.buf.drain(..used);
+        self.idx -= used;
+    }
+}
+
+/// A cascade of decimators from `in_rate` down to `out_rate`, with the last
+/// stage doing the channel filtering.
+///
+/// If `in_rate` is a multiple of `out_rate` the chain is integer only (factors
+/// 5/4/3/2, and any other prime left over), exactly as before the fractional
+/// stage existed. Otherwise the integer stages decimate by
+/// [`fractional_factor`] to the nearest rate at or above `out_rate`, and a
+/// [`Resampler`] takes that down to `out_rate`.
 #[derive(Debug, Clone)]
 pub struct DecimationChain {
     stages: Vec<FirDecimator>,
+    resampler: Option<Resampler>,
     scratch: Vec<C32>,
     cur: Vec<C32>,
 }
 
 impl DecimationChain {
-    /// # Panics
-    /// If `in_rate` is not an integer multiple of `out_rate`.
     #[must_use]
     pub fn new(in_rate: u32, out_rate: u32, channel_bw_hz: u32) -> Self {
-        assert!(
-            in_rate.is_multiple_of(out_rate),
-            "in_rate must be a multiple of out_rate"
-        );
-        let mut m = in_rate / out_rate;
+        let integer = in_rate.is_multiple_of(out_rate);
+        let mut m = if integer {
+            in_rate / out_rate
+        } else {
+            fractional_factor(in_rate, out_rate)
+        };
+        let resampler = (!integer)
+            .then(|| Resampler::new(u64::from(in_rate), u64::from(m), u64::from(out_rate)));
         let mut factors = Vec::new();
         for f in [5u32, 4, 3, 2] {
             while m.is_multiple_of(f) && m > 1 {
@@ -203,11 +376,13 @@ impl DecimationChain {
         if m > 1 {
             factors.push(m);
         }
-        let mut rate = in_rate;
+        // Rates in f64: the integer path's rates are exact integers, so the
+        // `as f32` below rounds them exactly as the old u32 code did.
+        let mut rate = f64::from(in_rate);
         let last = factors.len().saturating_sub(1);
         let mut stages = Vec::new();
         for (i, f) in factors.iter().enumerate() {
-            let out = rate / f;
+            let out = rate / f64::from(*f);
             let (taps, cutoff) = if i == last {
                 // Channel filter: half the channel bandwidth at the output rate.
                 (63, (channel_bw_hz as f32 / 2.0) / rate as f32)
@@ -226,9 +401,22 @@ impl DecimationChain {
         }
         Self {
             stages,
+            resampler,
             scratch: Vec::new(),
             cur: Vec::new(),
         }
+    }
+
+    /// Integer decimation factors, first stage first.
+    #[must_use]
+    pub fn factors(&self) -> Vec<usize> {
+        self.stages.iter().map(|s| s.factor).collect()
+    }
+
+    /// The fractional stage, if `in_rate` is not a multiple of `out_rate`.
+    #[must_use]
+    pub fn resampler(&self) -> Option<&Resampler> {
+        self.resampler.as_ref()
     }
 
     /// Multiply-accumulates per input sample (complex sample x real tap = 2 MACs
@@ -241,7 +429,12 @@ impl DecimationChain {
             rate /= st.factor as f64;
             macs += 2.0 * st.taps.len() as f64 * rate;
         }
-        macs
+        // The resampler runs at the rate the integer stages leave (`rate` per input sample).
+        macs + rate
+            * self
+                .resampler
+                .as_ref()
+                .map_or(0.0, Resampler::macs_per_input_sample)
     }
 
     pub fn process(&mut self, input: &[C32], out: &mut Vec<C32>) {
@@ -256,7 +449,10 @@ impl DecimationChain {
             st.process(&self.cur, &mut self.scratch);
             std::mem::swap(&mut self.cur, &mut self.scratch);
         }
-        out.extend_from_slice(&self.cur);
+        match &mut self.resampler {
+            Some(r) => r.process(&self.cur, out),
+            None => out.extend_from_slice(&self.cur),
+        }
     }
 }
 
@@ -344,6 +540,173 @@ mod tests {
             let mut out = Vec::new();
             c.process(&vec![C32::new(1.0, 0.0); rate as usize / 10], &mut out);
             assert_eq!(out.len(), 4_800, "rate {rate}");
+        }
+    }
+
+    #[test]
+    fn fractional_factor_picks_the_nearest_smooth_rate() {
+        for (rate, m) in [
+            (2_048_000, 40), // 51.2 kHz
+            (2_500_000, 50), // 50 kHz
+            (3_000_000, 60),
+            (6_000_000, 125), // a multiple of 48 kHz anyway
+            (10_000_000, 200),
+            (20_000_000, 405),
+            (95_000, 1),
+        ] {
+            assert_eq!(fractional_factor(rate, 48_000), m, "{rate}");
+        }
+    }
+
+    /// Multiples of 48 kHz keep the integer chain: same factors as before, no
+    /// fractional stage (bit-exactness: `receiver::tests::integer_path_golden`).
+    #[test]
+    fn integer_rates_have_no_resampler() {
+        for (rate, f) in [
+            (240_000, vec![5]),
+            (2_400_000, vec![5, 5, 2]),
+            (2_304_000, vec![4, 4, 3]),
+            (336_000, vec![7]),
+            (48_000, vec![1]),
+        ] {
+            let c = DecimationChain::new(rate, 48_000, 12_500);
+            assert!(c.resampler().is_none(), "{rate}");
+            assert_eq!(c.factors(), f, "{rate}");
+        }
+        let c = DecimationChain::new(2_048_000, 48_000, 12_500);
+        assert_eq!(c.factors(), vec![5, 4, 2]);
+        assert_eq!(c.resampler().map(Resampler::ratio), Some((16, 15)));
+    }
+
+    /// Complex tones across the channel (DC to 10 kHz, both sides), resampled
+    /// from each intermediate rate, against the exact tone values at the output
+    /// instants: the error (interpolation, images, ripple) stays below -70 dB (measured
+    /// -75 to -84 dB).
+    #[test]
+    fn resampler_reproduces_band_limited_tones() {
+        let tones = [
+            (0.0, 0.1),
+            (1_000.0, 0.2),
+            (-3_700.0, 0.2),
+            (6_100.0, 0.2),
+            (-9_500.0, 0.15),
+            (10_000.0, 0.15),
+        ];
+        let x = |t: f64| {
+            tones.iter().fold(C32::new(0.0, 0.0), |acc, &(f, a)| {
+                let p = std::f64::consts::TAU * f * t;
+                acc + C32::new((a * p.cos()) as f32, (a * p.sin()) as f32)
+            })
+        };
+        // (input rate as num / den): 2.048 MS/s / 40, 2.5 MS/s / 50, 3 MS/s / 60 = 50 k, 95 kS/s / 1.
+        for (num, den) in [
+            (2_048_000u64, 40u64),
+            (2_500_000, 50),
+            (3_000_000, 60),
+            (95_000, 1),
+        ] {
+            let fs = num as f64 / den as f64;
+            let n_in = (fs * 0.5) as usize;
+            let input: Vec<C32> = (0..n_in).map(|i| x(i as f64 / fs)).collect();
+            let mut r = Resampler::new(num, den, 48_000);
+            let mut out = Vec::new();
+            for c in input.chunks(1_237) {
+                r.process(c, &mut out);
+            }
+            let expect = (n_in as f64 * 48_000.0 / fs) as usize;
+            assert!(
+                out.len().abs_diff(expect) <= r.taps(),
+                "{fs}: {} outputs",
+                out.len()
+            );
+            let skip = r.taps();
+            let (mut err, mut sig) = (0.0f64, 0.0f64);
+            for (n, y) in out.iter().enumerate().skip(skip) {
+                let want = x(n as f64 / 48_000.0);
+                err += f64::from((y - want).norm_sqr());
+                sig += f64::from(want.norm_sqr());
+            }
+            let db = 10.0 * (err / sig).log10();
+            assert!(db < -70.0, "{fs} S/s: error {db:.1} dB ({} taps)", r.taps());
+        }
+    }
+
+    /// Output instants are exact rationals: chunking doesn't change a single
+    /// bit, and the count after a minute is exactly what the ratio says.
+    #[test]
+    fn resampler_is_chunk_independent_and_never_drifts() {
+        let fs = 51_200;
+        let input: Vec<C32> = (0..fs * 60)
+            .map(|i| C32::new((i as f32 * 0.01).sin(), (i as f32 * 0.013).cos()))
+            .collect();
+        let run = |chunk: usize| {
+            let mut r = Resampler::new(2_048_000, 40, 48_000);
+            let mut out = Vec::new();
+            for c in input.chunks(chunk) {
+                r.process(c, &mut out);
+            }
+            (out, r.taps())
+        };
+        let (a, taps) = run(4_096);
+        let (b, _) = run(997);
+        assert_eq!(a, b);
+        // Output n needs input up to floor(n * 16 / 15) + taps / 2.
+        let last = (fs * 60 - taps / 2) * 15 / 16;
+        assert!(a.len().abs_diff(last) <= 1, "{} vs {last}", a.len());
+    }
+
+    #[test]
+    fn fractional_chains_give_48k() {
+        for rate in [2_048_000u32, 2_500_000, 3_000_000, 10_000_000, 250_000] {
+            let mut c = DecimationChain::new(rate, 48_000, 12_500);
+            assert!(c.resampler().is_some());
+            let mut out = Vec::new();
+            for ch in vec![C32::new(1.0, 0.0); rate as usize / 5].chunks(65_536) {
+                c.process(ch, &mut out);
+            }
+            assert!(
+                out.len().abs_diff(9_600) <= 16,
+                "rate {rate}: {}",
+                out.len()
+            );
+            // Unity DC gain through every stage.
+            let dc = out[out.len() - 1];
+            assert!(
+                (dc.re - 1.0).abs() < 1e-3 && dc.im.abs() < 1e-3,
+                "rate {rate}: {dc}"
+            );
+        }
+    }
+
+    #[test]
+    fn fractional_chain_passes_channel_and_rejects_neighbour() {
+        let rate = 2_048_000;
+        let n = 204_800;
+        let mut chain = DecimationChain::new(rate, 48_000, 12_500);
+        let mut out = Vec::new();
+        chain.process(&tone(2_000.0, f64::from(rate), n), &mut out);
+        assert!(out.len().abs_diff(4_800) <= 8, "{}", out.len());
+        let inband = crate::power_dbfs(&out[500..]);
+        assert!(inband.abs() < 1.0, "in-band {inband} dB");
+
+        let mut chain = DecimationChain::new(rate, 48_000, 12_500);
+        let mut out = Vec::new();
+        chain.process(&tone(25_000.0, f64::from(rate), n), &mut out);
+        let adjacent = crate::power_dbfs(&out[500..]);
+        assert!(adjacent < -40.0, "adjacent channel only {adjacent} dB down");
+    }
+
+    /// The fractional stage costs a few % of the chain (docs/multichannel.md section 3).
+    #[test]
+    fn fractional_chain_cost() {
+        for (rate, lo, hi) in [(2_048_000u32, 45.0, 52.0), (2_500_000, 52.0, 62.0)] {
+            let c = DecimationChain::new(rate, 48_000, 12_500);
+            let macs = c.macs_per_input_sample() * f64::from(rate) / 1e6;
+            let r = c.resampler().expect("fractional");
+            let m = f64::from(fractional_factor(rate, 48_000));
+            let frac = r.macs_per_input_sample() * f64::from(rate) / m / 1e6;
+            assert!((lo..hi).contains(&macs), "{rate}: {macs:.1} M MAC/s");
+            assert!(frac < 2.0, "{rate}: resampler {frac:.2} M MAC/s");
         }
     }
 

@@ -43,7 +43,9 @@ RFWATCH_SDR_SOURCE=file RFWATCH_SDR_FILE=/tmp/demo.cu8 RFWATCH_DECODER_ENABLED=f
 Replay also reads `.cs8`, `.cs16` (little-endian) and `.cf32` (little-endian) captures, e.g. from a HackRF,
 SDRplay or Airspy; the format comes from the extension, or set it with `sdr.file_format` /
 `RFWATCH_SDR_FILE_FORMAT` (`cu8`, `cs8`, `cs16`, `cf32`). `synth --format cs16` (or `--out demo.cs16`) writes the
-synthetic recording in another format. Sample rates are still limited to the RTL2832U ranges for now.
+synthetic recording in another format. Any sample rate inside the source's range works (RTL2832U ranges for
+`rtl_tcp`, 48 kS/s-61.44 MS/s for files and SoapySDR); rates that aren't multiples of 48 kHz, like 2.048 or
+2.5 MS/s, go through a fractional resampler.
 
 ## Configuration
 

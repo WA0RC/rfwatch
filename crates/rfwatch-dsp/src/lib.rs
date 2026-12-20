@@ -3,12 +3,15 @@
 //! Pipeline (all on the CPU, no unsafe):
 //!
 //! ```text
-//! IQ bytes (cu8/cs8/cs16/cf32, see `iq`) ─▶ clip count + to C32 ─▶ mixer (channel to 0 Hz) ─▶ FIR decimators ─▶ 48 kHz complex channel
+//! IQ bytes (cu8/cs8/cs16/cf32, see `iq`) ─▶ clip count + to C32 ─▶ mixer (channel to 0 Hz) ─▶ FIR decimators [─▶ fractional resampler] ─▶ 48 kHz complex channel
 //!   ├─▶ power per 10 ms block ─▶ noise floor + carrier detector ─▶ carrier start/end events
 //!   └─▶ FM discriminator ─▶ audio (s16, for the digital decoder)
 //!                         ├─▶ CFO (mean deviation while a carrier is up)
 //!                         └─▶ CW tone detector ─▶ Morse decoder ─▶ CW ID text
 //! ```
+//!
+//! The resampler only runs when the input rate isn't a multiple of 48 kHz
+//! ([`filter::DecimationChain`]).
 //!
 //! With several channels ([`MultiReceiver`]) the conversion and clip count run
 //! once per chunk and everything from the mixer on runs once per channel.
