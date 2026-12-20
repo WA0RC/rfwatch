@@ -80,10 +80,16 @@ One channel per instance today; several channels per dongle are designed in [mul
 | `GET /api/v1/status` | Snapshot (see `Monitor::status`) |
 | `GET /api/v1/heard?offset=&limit=` | Last-heard rows (rf_end/call events), newest first, limit ≤ 500 |
 | `GET /api/v1/signal` | Channel power and noise floor, 1 s samples, last 5 minutes (sparkline) |
+| `GET /api/v1/history?since=&until=&kind=&min_dur_s=&after=&limit=` | Kept events (`rf_end`, `cw_id`, `call`, `id_overdue`, `id_ok`), oldest first, cursor pages; `oldest` and `truncated` report retention. Ring of `web.query_history` events (default 20 000, ≥ 24 h of a busy hotspot), memory only. Limit 1-5000, default 500 |
+| `GET /api/v1/ids` | Per ID kind (`cw`, `beacon`): last, count, period (in force / learned / configured), next expected, overdue; for CW the last decode (text, wpm, pitch, match) |
+| `GET /api/v1/rf?n=&kind=` | Last, median and p95 of `cfo_hz`, `rssi_dbfs` and `snr_db` over the last `n` transmissions (1-500, default 20), plus the configured `ppm` |
 | `GET /api/v1/events` | SSE: `status` immediately and every second; `event` for each event; max 16 subscribers |
 | `GET /metrics` | Prometheus text (`export.prometheus`) |
 | `GET /healthz` | `ok` |
 | anything else | Embedded web UI (SPA fallback to `index.html`) |
+
+Query parameters are validated: a bad or unknown parameter is HTTP 400 with `{"error": "..."}`. Field docs for the
+query endpoints are in [data-format.md](data-format.md#query-api).
 
 ## Processes and supervision
 

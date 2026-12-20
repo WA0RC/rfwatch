@@ -305,6 +305,8 @@ pub struct Web {
     pub listen: String,
     /// Last-heard rows kept in memory.
     pub history: usize,
+    /// Events kept in memory for `/api/v1/history` (ring buffer, by count).
+    pub query_history: usize,
 }
 
 impl Default for Web {
@@ -312,6 +314,7 @@ impl Default for Web {
         Self {
             listen: "127.0.0.1:8090".into(),
             history: 200,
+            query_history: 20_000,
         }
     }
 }
@@ -559,6 +562,9 @@ impl Config {
         if !(10..=10_000).contains(&self.web.history) {
             bad("web.history", "must be 10-10000".into());
         }
+        if !(100..=200_000).contains(&self.web.query_history) {
+            bad("web.query_history", "must be 100-200000".into());
+        }
         p
     }
 
@@ -766,6 +772,7 @@ mode = "dmr"
         .unwrap();
         assert_eq!(c.sdr.gain_db, Some(20.7));
         assert_eq!(c.web.listen, "0.0.0.0:9000");
+        assert_eq!(c.web.query_history, 20_000);
         assert!(!c.id.cw);
         assert_eq!(c.channel.freq_hz, 433_700_000);
     }

@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use crate::decoder::Decoded;
 use crate::event::{Event, Labels};
+use crate::query::{EventLog, HistoryQuery, RF_KEEP, RfQuery, RfSample};
 use crate::timefmt::rfc3339;
 
 /// How long a finished carrier waits for the decoder's row before it is reported without one.
@@ -86,7 +87,17 @@ pub struct Monitor {
     started: f64,
     /// Channel power and noise floor, one sample per second, last 5 minutes.
     signal: VecDeque<(f64, f32, f32)>,
+    /// Bounded event history behind `/api/v1/history`.
+    log: EventLog,
+    /// RF measurements of the last transmissions, for `/api/v1/rf`.
+    rf: VecDeque<RfSample>,
+    ppm: i32,
+    /// Last plausible CW decode: (time, text, wpm, pitch, matched).
+    last_cw: Option<(f64, String, f32, f32, bool)>,
 }
+
+/// The ID kinds `/api/v1/ids` reports.
+const ID_KINDS: [&str; 2] = ["cw", "beacon"];
 
 /// Seconds of signal history kept for the UI sparkline.
 const SIGNAL_HISTORY_S: usize = 300;
@@ -131,7 +142,19 @@ impl Monitor {
             decoder_message: None,
             started: now,
             signal: VecDeque::new(),
+            log: EventLog::new(cfg.web.query_history),
+            rf: VecDeque::new(),
+            ppm: cfg.sdr.ppm,
+            last_cw: None,
         }
+    }
+
+    /// Record returned events in the query history.
+    fn logged(&mut self, out: Vec<Event>) -> Vec<Event> {
+        for e in &out {
+            self.log.record(e);
+        }
+        out
     }
 
     /// Record channel power and floor for the sparkline (at most once per second).
@@ -199,6 +222,7 @@ impl Monitor {
             } => {
                 let t = t0 + t_s;
                 let matched = self.cw_matches(&text);
+                self.last_cw = Some((t, text.clone(), wpm, pitch_hz, matched));
                 if let Some(tx) = &mut self.open {
                     tx.cw = Some((text.clone(), matched));
                 }
@@ -251,11 +275,16 @@ impl Monitor {
                 }
             }
         }
-        out
+        self.logged(out)
     }
 
     /// A decoded call from DSD-neo.
     pub fn on_decoded(&mut self, d: Decoded, now: f64) -> Vec<Event> {
+        let out = self.decoded_events(d, now);
+        self.logged(out)
+    }
+
+    fn decoded_events(&mut self, d: Decoded, now: f64) -> Vec<Event> {
         if let Some(tx) = &mut self.open {
             merge(&mut tx.decoded, d);
             return Vec::new();
@@ -304,7 +333,7 @@ impl Monitor {
                 );
             }
         }
-        out
+        self.logged(out)
     }
 
     /// Heartbeat with health counters (logged every 10 minutes, like dstar-rf's `stats`).
@@ -366,6 +395,16 @@ impl Monitor {
         }
         *self.transmissions.entry(kind).or_default() += 1;
         self.airtime_s += dur;
+        self.rf.push_back(RfSample {
+            ts: end,
+            kind,
+            cfo_hz: tx.cfo.filter(|c| c.is_finite()).map(f64::from),
+            rssi_dbfs: f64::from(tx.rssi),
+            snr_db: f64::from(tx.peak - tx.floor),
+        });
+        while self.rf.len() > RF_KEEP {
+            self.rf.pop_front();
+        }
         let mut e = self
             .ev("rf_end", end)
             .with("kind", kind)
@@ -408,6 +447,83 @@ impl Monitor {
             .iter()
             .map(|(k, l)| (*k, l.estimate(now)))
             .collect()
+    }
+
+    /// `/api/v1/history`: logged events matching `q`, oldest first.
+    #[must_use]
+    pub fn history_query(&self, q: &HistoryQuery, now: f64) -> Value {
+        let mut v = self.log.query(q);
+        v["now"] = json!(rfc3339(now));
+        v
+    }
+
+    /// `/api/v1/rf`: CFO, level and SNR over the last transmissions.
+    #[must_use]
+    pub fn rf_summary(&self, q: &RfQuery, now: f64) -> Value {
+        let mut v = crate::query::rf_summary(&self.rf, q, self.freq_hz, self.ppm);
+        v["now"] = json!(rfc3339(now));
+        v
+    }
+
+    /// Seconds the current carrier has been on, 0 when idle.
+    #[must_use]
+    pub fn carrier_duration(&self, now: f64) -> f64 {
+        self.open.as_ref().map_or(0.0, |t| (now - t.start).max(0.0))
+    }
+
+    /// `/api/v1/ids`: one small, stable object per ID kind (`cw`, `beacon`).
+    #[must_use]
+    pub fn ids(&self, now: f64) -> Value {
+        let mut out = serde_json::Map::new();
+        for kind in ID_KINDS {
+            let enabled = match kind {
+                "cw" => self.learners.contains_key("cw"), // created up front iff id.cw
+                _ => self.beacon,
+            };
+            let est = self.learners.get(kind).map_or_else(
+                || IdLearner::new(self.learner_cfg.clone()).estimate(now),
+                |l| l.estimate(now),
+            );
+            let configured = (self.learner_cfg.expected_interval_s > 0.0)
+                .then_some(self.learner_cfg.expected_interval_s);
+            let mut v = json!({
+                "enabled": enabled,
+                "count": self.ids.get(kind).copied().unwrap_or(0),
+                "last": est.last_id.map(rfc3339),
+                "last_ago_s": est.last_id.map(|t| now - t),
+                "period_s": est.period_s,
+                "learned_period_s": est.learned_period_s,
+                "configured_period_s": configured,
+                "id_mode": est.mode,
+                "confidence": est.confidence,
+                "expected_next": est.expected_next.map(rfc3339),
+                "expected_in_s": est.expected_next.map(|x| x - now),
+                "tolerance_s": est.tolerance_s,
+                "overdue": est.overdue,
+                "late_s": est.late_s,
+            });
+            if kind == "cw" {
+                v["last_decode"] =
+                    self.last_cw
+                        .as_ref()
+                        .map_or(Value::Null, |(t, text, wpm, pitch, m)| {
+                            json!({
+                                "ts": rfc3339(*t),
+                                "text": text,
+                                "wpm": (f64::from(*wpm) * 10.0).round() / 10.0,
+                                "pitch_hz": (f64::from(*pitch) * 10.0).round() / 10.0,
+                                "match": m,
+                            })
+                        });
+            }
+            out.insert(kind.to_string(), v);
+        }
+        json!({
+            "station": self.labels.station,
+            "callsign": self.callsign,
+            "now": rfc3339(now),
+            "ids": out,
+        })
     }
 
     /// Snapshot for `/api/v1/status` and the SSE `status` message.
@@ -492,6 +608,11 @@ impl Monitor {
                 "rfwatch_carrier_active",
                 "1 while a carrier is on the channel",
                 b(self.sdr.carrier),
+            ),
+            g(
+                "rfwatch_carrier_duration_seconds",
+                "Seconds the current carrier has been on, 0 when idle",
+                self.carrier_duration(now),
             ),
             g(
                 "rfwatch_stream_lag_seconds",
@@ -870,6 +991,100 @@ mod tests {
         let a = h.as_array().unwrap();
         assert_eq!(a.len(), SIGNAL_HISTORY_S);
         assert_eq!(a[0][1], -60.0);
+    }
+
+    fn gauge(m: &Monitor, now: f64) -> f64 {
+        m.metrics(now)
+            .iter()
+            .find(|x| x.name == "rfwatch_carrier_duration_seconds")
+            .map(|x| x.value)
+            .unwrap()
+    }
+
+    #[test]
+    fn carrier_duration_gauge_rises_and_resets() {
+        let mut m = Monitor::new(&cfg("fm", false), 0.0);
+        assert_eq!(gauge(&m, 5.0), 0.0);
+        m.on_rx(start(10.0), 0.0, 10.0);
+        assert_eq!(gauge(&m, 70.0), 60.0);
+        assert_eq!(gauge(&m, 200.0), 190.0);
+        assert!(
+            m.prometheus(200.0)
+                .contains("rfwatch_carrier_duration_seconds{station=\"t\",site=\"default\"} 190")
+        );
+        m.on_rx(end(10.0, 200.0), 0.0, 200.0);
+        assert_eq!(gauge(&m, 201.0), 0.0);
+        // Stuck carrier shows up in history as a long undecoded carrier.
+        let q = HistoryQuery::parse(
+            &[("kind", "carrier"), ("min_dur_s", "180")]
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        )
+        .unwrap();
+        let h = m.history_query(&q, 201.0);
+        assert_eq!(h["count"], 1);
+        assert_eq!(h["rows"][0]["dur"], 190.0);
+    }
+
+    #[test]
+    fn ids_and_rf_shapes() {
+        let mut m = Monitor::new(&cfg("dmr", false), 0.0);
+        let empty = m.ids(1.0);
+        assert_eq!(empty["ids"]["beacon"]["count"], 0);
+        assert_eq!(empty["ids"]["beacon"]["enabled"], true);
+        assert_eq!(empty["ids"]["cw"]["last_decode"], Value::Null);
+        assert!(empty["ids"]["beacon"].get("last_decode").is_none());
+        for i in 0..3 {
+            let t = 600.0 * f64::from(i);
+            m.on_rx(start(t), 0.0, t);
+            m.on_rx(end(t, t + 3.0), 0.0, t + 3.0);
+        }
+        m.on_rx(start(1300.0), 0.0, 1300.0);
+        m.on_rx(
+            RxEvent::CwId {
+                t_s: 1300.5,
+                dur_s: 2.0,
+                text: "DE NZ0P".into(),
+                wpm: 18.04,
+                pitch_hz: 812.0,
+            },
+            0.0,
+            1302.5,
+        );
+        m.on_rx(end(1300.0, 1303.0), 0.0, 1303.0);
+        let v = m.ids(1310.0);
+        let b = &v["ids"]["beacon"];
+        assert_eq!(b["count"], 3);
+        assert_eq!(b["last"], rfc3339(1200.0));
+        assert_eq!(b["last_ago_s"], 110.0);
+        assert_eq!(b["overdue"], false);
+        let cw = &v["ids"]["cw"];
+        assert_eq!(cw["count"], 1);
+        assert_eq!(cw["last_decode"]["text"], "DE NZ0P");
+        assert_eq!(cw["last_decode"]["wpm"], 18.0);
+        assert_eq!(cw["last_decode"]["match"], true);
+        // History: 3 beacons, the cw_id event and its rf_end; rf_start is not kept.
+        let all = m.history_query(
+            &HistoryQuery {
+                limit: 100,
+                ..HistoryQuery::default()
+            },
+            1310.0,
+        );
+        assert_eq!(all["count"], 5);
+        assert_eq!(all["rows"][3]["event"], "cw_id");
+        let rf = m.rf_summary(
+            &RfQuery {
+                n: 10,
+                kinds: vec!["beacon".into()],
+            },
+            1310.0,
+        );
+        assert_eq!(rf["count"], 3);
+        assert_eq!(rf["cfo_hz"]["median"], 120.0);
+        assert_eq!(rf["snr_db"]["last"], 35.0);
+        assert_eq!(rf["freq_hz"], 433_650_000);
     }
 
     #[test]
