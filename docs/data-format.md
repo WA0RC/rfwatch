@@ -25,7 +25,7 @@ none. Stream events (`stats`) have no `channel`, and their `mode` is the channel
 | `rf_end` | A transmission ended (after the decoder had its chance) | `kind` (`call` / `cw_id` / `beacon` / `carrier`), `start`, `dur` (s), `freq_hz`, `rssi_dbfs` (mean), `peak_dbfs`, `floor_dbfs`, `snr_db` (peak − floor), `cfo_hz`; decoded: `src_id`, `dst_id`, `slot` (0 = TS1), `cc`, `protocol`, `crc_err`, and `src`/`dst` (YSF, M17) or `my`/`ur` (D-Star); CW: `cw_text`, `cw_match` |
 | `call` | DSD-neo decoded a call while no carrier was detected (weak signal) | the decoded fields above |
 | `cw_id` | A plausible CW message was decoded (implausible decodes, e.g. from 4FSK, are dropped and logged at debug) | `text`, `match` (contains `station.callsign`), `wpm`, `pitch_hz`, `dur` |
-| `id_overdue` / `id_ok` | An ID kind became overdue / recovered | `id_kind` (`cw`, `beacon`), `expected`, `late_s`, `period_s`, `id_mode` |
+| `id_overdue` / `id_ok` | An ID kind became overdue / recovered | `id_kind` (`cw`, `beacon`), `expected`, `late_s`, `period_s`, `id_mode`, `pattern` (once learned), `after_traffic_s` (when steady; decision 38) |
 | `id_gap` | A transmission ended more than `id.max_tx_without_id_s` (default 600 s, Part 97.119(a)) after the clock start of the current communication; once per communication (decision 37). `ts` is that transmission's end. The clock starts at the last ID when the communication began within `id.id_gap_idle_s` of it, else at the communication's first transmission (`clock_from`) | `since_id_s` (end minus clock start), `limit_s`, `last_id`, `last_id_kind` (`cw`, `cw_unmatched`, `beacon`; both absent before the first ID since start-up), `clock_start`, `clock_from` (`id` / `run_start`), `run_start` (first transmission after the ID), `tx_start`, `transmissions` and `airtime_s` (since the ID, this one included) |
 | `id_gap_end` | The communication of an `id_gap` ended: an ID came (`ts` = the ID) or the channel was idle for `id.id_gap_idle_s` (`ts` = last end + idle) | `reason` (`id` / `idle`), `id_kind` (with `reason = id`), `since_id_s` (ID minus clock start; for `idle`, the worst reading), `max_since_id_s` (worst transmission end), `limit_s`, `clock_start`, `clock_from`, `run_start`, `last_tx_end`, `transmissions`, `over_limit_transmissions`, `airtime_s` |
 | `gt_missing` | The station reported a transmission (FerroSpot: a network call, or an RF call it repeats while duplex) and no carrier overlapped it within ± `groundtruth.tolerance_ms`. Judged tolerance + 1 s after its end, only if the SDR was up from its start (decision 23) | `gt_source` (`ferrospot-sse`), `gt_kind` (`network_call` / `rf_repeat`), `expected` (start, station clock), `dur` (s), `fs_mode` (FerroSpot's mode: `DMR`, `YSF`, …), `slot`, `from`, `to`, `tolerance_s`. `ts` is the expected end |
@@ -186,12 +186,18 @@ Unidentified carriers since T: `?since=T&kind=carrier&min_dur_s=180`. Ground-tru
 | `period_s` | period in force (configured, else learned) |
 | `learned_period_s` | learned period, also when a configured one is in force |
 | `configured_period_s` | `id.expected_interval_s`, `null` when 0 (learn) |
-| `id_mode` | `learning` / `periodic` / `activity_triggered` / `configured` (as `mode` in `/status`) |
+| `id_mode` | `learning` / `periodic` / `activity_triggered` / `configured` (as `mode` in `/status`); a `deferred` station shows `periodic` |
+| `pattern` | learned ID pattern (decision 38), also when a configured period is in force: `periodic` (steady period, traffic or not), `activity` (only after traffic), `deferred` (a period while idle, held while busy and sent a steady delay after traffic: MMDVMHost's CW ID); `null` while learning |
+| `after_traffic_s` | learned delay from the end of the last transmission to the ID, when steady (always for `deferred`); else `null` |
 | `confidence` | 0-1 |
-| `expected_next`, `expected_in_s` | next ID due (`null` when none is due) |
-| `tolerance_s` | allowed lateness from the spread of gaps |
+| `expected_next`, `expected_in_s` | next ID due (`null` when none is due). With a steady `after_traffic_s`: the later of `last + period_s` and the end of traffic since the last ID + `after_traffic_s` (`now` while a carrier is on) |
+| `tolerance_s` | allowed lateness in force: from the spread of gaps (configured: `id.grace_s`); when the ID is due after traffic, at least the longest after-traffic delay seen minus the usual one (up to that delay again) |
 | `overdue`, `late_s` | as `rfwatch_id_overdue`; seconds past `expected_next + tolerance` |
 | `last_decode` (`cw` only) | last plausible CW decode, matched or not: `ts`, `text`, `wpm`, `pitch_hz`, `match`; `null` if none |
+
+`/api/v1/status` `ids.<kind>` carries `pattern` and `after_traffic_s` too. `overdue` (and `rfwatch_id_overdue`) asks
+"was the channel idle long enough that an ID was due, and none came?"; transmitting too long without an ID is
+`tx_since_id` / `id_gap`, a separate detector.
 
 `tx_since_id` (decision 37) is `{"enabled": false}` when the detector is off (`id.max_tx_without_id_s = 0`, or no
 ID kind that could reset it), else:

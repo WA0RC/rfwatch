@@ -16,8 +16,8 @@ Status is against `main`: **done** (implemented and tested), **partial**, **plan
 | FR-5 | Decode DMR (BS and MS), D-Star, YSF and M17 headers/IDs through DSD-neo and attach them to the transmission | 1 | partial: wired and unit-tested on synthetic API rows; not yet verified on real RF |
 | FR-6 | Decode CW IDs (auto pitch 400-1300 Hz, adaptive speed) and match the station callsign; only plausible CW (5-45 wpm, ≥ 3 characters, narrowband tone, stable pitch off the band edges, Morse timing) counts, so digital voice (DMR/YSF 4FSK) never becomes a CW ID | 2 | done (synthetic); false positives on real DMR/YSF RF fixed, real CW ID still to verify on RF |
 | FR-7 | Count MMDVM DMR roaming beacons (short undecoded DMR carriers) as IDs | 2 | partial: heuristic, needs real-RF check |
-| FR-8 | Learn the ID interval per ID kind (median of regular gaps, tolerance from spread); tell periodic from activity-triggered IDs; next expected ID; overdue flag | 2 | done |
-| FR-9 | Allow a configured ID interval that overrides the learned one (both shown) | 2 | done |
+| FR-8 | Learn the ID interval per ID kind (median of regular gaps, tolerance from spread); tell the ID pattern apart: periodic, activity-triggered, or periodic with a ceiling but deferred while busy (`pattern` in `/api/v1/ids`, decision 38); next expected ID; overdue flag, which means "idle long enough that an ID was due and none came", busy time discounted (transmitting without an ID is FR-18) | 2 | done (overnight replay of both test-bed hotspots: CW `id_overdue` 5 → 2-3 per rig in 5 h, all at start-up or on the longest gaps, decision 38) |
+| FR-9 | Allow a configured ID interval that overrides the learned one (both shown); it is the ceiling while idle, and a learned after-traffic delay still defers it while busy | 2 | done |
 | FR-10 | Events as JSON lines on stdout, field names compatible with the station's `dstar-rf` parser | 1 | done |
 | FR-11 | OTLP/HTTP logs and metrics to a collector | 1 | done (unit-tested; not yet against Alloy) |
 | FR-12 | Prometheus text on `/metrics` | 1 | done |

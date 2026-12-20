@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 
 use rfwatch_config::{Config, Mode};
 use rfwatch_dsp::{RxEvent, RxStats};
-use rfwatch_learn::{Estimate, IdLearner, LearnerConfig};
+use rfwatch_learn::{Estimate, IdLearner, IdPattern, LearnerConfig};
 use serde_json::{Value, json};
 
 use crate::decoder::Decoded;
@@ -291,6 +291,9 @@ impl Channel {
                     rssi: rssi_dbfs,
                     ..Tx::default()
                 });
+                for l in self.learners.values_mut() {
+                    l.set_on_air(Some(start));
+                }
                 self.last_heard = Some(start);
                 out.push(
                     self.ev("rf_start", start)
@@ -358,6 +361,9 @@ impl Channel {
                     ..Tx::default()
                 });
                 tx.end = Some(t0 + t_end_s);
+                for l in self.learners.values_mut() {
+                    l.set_on_air(None);
+                }
                 tx.rssi = mean_dbfs;
                 tx.peak = peak_dbfs;
                 tx.floor = floor_dbfs;
@@ -390,6 +396,9 @@ impl Channel {
         e = decoded_fields(e, self.mode, &d);
         self.last_heard = Some(now);
         *self.transmissions.entry("call").or_default() += 1;
+        for l in self.learners.values_mut() {
+            l.record_activity(now, now);
+        }
         let mut out = vec![e];
         let r = self
             .idgap
@@ -424,7 +433,9 @@ impl Channel {
                         .with("expected", est.expected_next.map(rfc3339))
                         .with("late_s", est.late_s)
                         .with("period_s", est.period_s)
-                        .with("id_mode", format!("{:?}", est.mode).to_ascii_lowercase()),
+                        .with("id_mode", format!("{:?}", est.mode).to_ascii_lowercase())
+                        .with("pattern", est.pattern.map(IdPattern::as_str))
+                        .with("after_traffic_s", est.after_traffic_s),
                 );
             }
         }
@@ -467,7 +478,7 @@ impl Channel {
             "beacon" => self.record_id("beacon", tx.start),
             "call" | "carrier" => {
                 for l in self.learners.values_mut() {
-                    l.record_activity(tx.start);
+                    l.record_activity(tx.start, end);
                 }
             }
             _ => {}
@@ -923,6 +934,8 @@ impl Monitor {
                 "learned_period_s": est.learned_period_s,
                 "configured_period_s": configured,
                 "id_mode": est.mode,
+                "pattern": est.pattern,
+                "after_traffic_s": est.after_traffic_s,
                 "confidence": est.confidence,
                 "expected_next": est.expected_next.map(rfc3339),
                 "expected_in_s": est.expected_next.map(|x| x - now),
@@ -1003,6 +1016,8 @@ impl Monitor {
                     k,
                     json!({
                         "mode": e.mode,
+                        "pattern": e.pattern,
+                        "after_traffic_s": e.after_traffic_s,
                         "period_s": e.period_s,
                         "learned_period_s": e.learned_period_s,
                         "tolerance_s": e.tolerance_s,
@@ -1916,6 +1931,69 @@ mod tests {
         );
         assert_eq!(hist["rows"][0]["event"], "id_gap");
         assert_eq!(hist["rows"][1]["event"], "id_gap_end");
+    }
+
+    /// `id_overdue` times of one ID kind.
+    fn overdue_ts(out: &[Event], kind: &str) -> Vec<String> {
+        out.iter()
+            .filter(|e| e.event == "id_overdue" && e.fields["id_kind"] == kind)
+            .map(|e| e.ts.clone())
+            .collect()
+    }
+
+    #[test]
+    fn overnight_replay_cw_overdue_only_on_genuine_long_gaps() {
+        // Decision 38. Both hotspots ID every 600 s while idle, else ~150 s after
+        // traffic. Before, with the rigs' `expected_interval_s = 600`, every gap
+        // over 660 s went overdue: 5 per rig in the window. Now the ID is due
+        // after traffic, and what is left is start-up (nothing learned yet), one
+        // first-of-its-kind late ID on pi5, and the replay's last 1 500 s, where
+        // the IDs really stop while the channel is idle.
+        let cases = [
+            (
+                "2w",
+                "ysf",
+                "expected_interval_s = 600",
+                vec!["06:33:46", "06:56:49", "11:10:36"],
+            ),
+            ("2w", "ysf", "", vec!["11:10:36"]),
+            (
+                "pi5",
+                "dmr",
+                "expected_interval_s = 600",
+                vec!["06:25:54", "06:56:53", "07:55:38", "11:11:10"],
+            ),
+            ("pi5", "dmr", "", vec!["11:11:10"]),
+        ];
+        for (ch, mode, id, want) in cases {
+            let mut m = Monitor::new(&cfg_with(mode, id), NIGHT_T0);
+            let out = replay_night(&mut m, ch);
+            let want: Vec<String> = want
+                .iter()
+                .map(|t| format!("2026-12-20T{t}.000Z"))
+                .collect();
+            assert_eq!(overdue_ts(&out, "cw"), want, "{ch} [{id}]");
+            let ok = out
+                .iter()
+                .filter(|e| e.event == "id_ok" && e.fields["id_kind"] == "cw")
+                .count();
+            assert!(ok + 1 >= want.len() && ok <= want.len(), "{ch}: {ok} id_ok");
+            let last = out
+                .iter()
+                .rfind(|e| e.event == "id_overdue" && e.fields["id_kind"] == "cw")
+                .unwrap();
+            assert_eq!(last.fields["pattern"], "deferred");
+            // The API: pattern, after-traffic delay, learned ceiling ~600 s.
+            let ids = m.ids(0, NIGHT_T0 + 18_000.0);
+            let cw = &ids["ids"]["cw"];
+            assert_eq!(cw["pattern"], "deferred", "{ch}");
+            let after = cw["after_traffic_s"].as_f64().unwrap();
+            assert!((after - 151.5).abs() < 2.0, "{ch}: {after}");
+            let learned = cw["learned_period_s"].as_f64().unwrap();
+            assert!((learned - 600.0).abs() < 1.0, "{ch}: {learned}");
+            let status = m.status(NIGHT_T0 + 18_000.0);
+            assert_eq!(status["ids"]["cw"]["pattern"], "deferred");
+        }
     }
 
     #[test]
