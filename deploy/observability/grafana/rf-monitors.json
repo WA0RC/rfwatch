@@ -246,22 +246,14 @@
             }
           ],
           "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "value": null,
-                "color": "transparent"
-              }
-            ]
+            "mode": "fixed",
+            "fixedColor": "transparent"
           }
         },
         "overrides": []
       },
       "options": {
-        "showValue": "never",
+        "showValue": "auto",
         "mergeValues": true,
         "alignValue": "left",
         "rowHeight": 0.85,
@@ -328,16 +320,8 @@
             }
           ],
           "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "value": null,
-                "color": "transparent"
-              }
-            ]
+            "mode": "fixed",
+            "fixedColor": "transparent"
           }
         },
         "overrides": []
@@ -389,7 +373,20 @@
         "defaults": {
           "custom": {}
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^(dur|RSSI|SNR|CFO).*"
+            },
+            "properties": [
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "showHeader": true,
@@ -1102,16 +1099,8 @@
             }
           ],
           "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "value": null,
-                "color": "transparent"
-              }
-            ]
+            "mode": "fixed",
+            "fixedColor": "transparent"
           }
         },
         "overrides": []
@@ -1359,7 +1348,9 @@
             "pointSize": 4,
             "thresholdsStyle": {
               "mode": "line"
-            }
+            },
+            "axisSoftMin": -500,
+            "axisSoftMax": 500
           },
           "unit": "hertz",
           "color": {
@@ -1443,7 +1434,8 @@
             "spanNulls": false,
             "thresholdsStyle": {
               "mode": "line"
-            }
+            },
+            "axisSoftMax": 0.002
           },
           "unit": "percentunit",
           "min": 0,
@@ -1941,16 +1933,8 @@
             }
           ],
           "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "value": null,
-                "color": "transparent"
-              }
-            ]
+            "mode": "fixed",
+            "fixedColor": "transparent"
           }
         },
         "overrides": []
@@ -2177,9 +2161,12 @@
             "lineWidth": 1,
             "fillOpacity": 10,
             "showPoints": "never",
-            "spanNulls": false
+            "spanNulls": false,
+            "axisSoftMin": 0,
+            "axisSoftMax": 2
           },
-          "unit": "s"
+          "unit": "s",
+          "decimals": 2
         },
         "overrides": []
       },
