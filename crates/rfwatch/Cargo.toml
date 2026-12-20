@@ -21,6 +21,8 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = "1.1.2"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "sync", "time", "io-util", "process"] }
+# Ground-truth SSE over HTTPS (decision 23): rustls with the ring provider only (no aws-lc, no OpenSSL).
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 

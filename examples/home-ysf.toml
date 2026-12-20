@@ -20,3 +20,10 @@ otlp_endpoint = ""
 
 [web]
 listen = "0.0.0.0:8091"
+
+# FR-16: compare with what FerroSpot says the hotspot transmitted (decision 23).
+# Simplex: users' RF calls on this channel explain carriers but are not expected TX.
+[groundtruth]
+source = "ferrospot-sse"
+url = "https://zero2w.ferro.op.rowkar.net"
+tolerance_ms = 3000

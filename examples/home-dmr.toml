@@ -26,3 +26,10 @@ otlp_endpoint = ""          # e.g. "http://10.10.10.90:4318"
 
 [web]
 listen = "0.0.0.0:8090"
+
+# FR-16: compare with what FerroSpot says the hotspot transmitted (decision 23).
+# Anonymous read-only SSE over HTTPS; off unless set (the code default is "none").
+[groundtruth]
+source = "ferrospot-sse"
+url = "https://pi5.ferro.op.rowkar.net"
+tolerance_ms = 3000         # a TX report and its carrier may be this far apart, each way

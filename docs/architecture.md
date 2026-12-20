@@ -25,7 +25,7 @@
 | `crates/rfwatch-config` | Config model, TOML + env overrides, validation, `rtl_tcp` / DSD-neo argument builders |
 | `crates/rfwatch-dsp` | Pure DSP, no I/O: `Receiver` (IQ bytes + `IqFormat` in → audio + carrier/CW events), sample formats (`iq`), filters, discriminator, carrier detector, CW decoder, synthesizer (one channel, or several in one stream with `MultiSynth`; any sample format) |
 | `crates/rfwatch-learn` | `IdLearner`: ID period, mode, next expected, overdue |
-| `crates/rfwatch` | The service: sources, DSP thread, decoder supervisor, `Monitor`, exporters, web server, CLI |
+| `crates/rfwatch` | The service: sources, DSP thread, decoder supervisor, `Monitor`, ground-truth client and correlator, exporters, web server, CLI |
 | `web/` | Preact UI, embedded into the binary at build time (`rust-embed`) |
 | `upstream/` | DSD-neo and mbelib-neo submodules, built into the image |
 
@@ -72,15 +72,28 @@ One channel per instance today; several channels per dongle are designed in [mul
   0.3-5 s, if `id.beacon`), `carrier` (anything else).
 - **ID learners**: one per ID kind (`cw`, `beacon`). `call` and `carrier` transmissions count as activity, which
   separates periodic IDs from activity-triggered ones. `tick` (every 0.5 s) emits `id_overdue` / `id_ok` on changes.
+- **Ground truth** (FR-16, decision 23; off unless `groundtruth.source` is set): a client task reads FerroSpot's
+  typed SSE stream (`/api/v1/stream?topics=calls,modem,health`, anonymous, HTTPS through rustls/ring with the
+  system CA bundle, or plain HTTP) and hands its events to the `Monitor`'s correlator (`groundtruth/`). It reconnects
+  with backoff (1 s → 60 s), sends `Last-Event-ID` so FerroSpot replays a gap, and drops a stream that is silent
+  for 20 s. Each FerroSpot call is a window `[started, started + duration_s]` on the hotspot's clock; each carrier
+  (from `rf_start`, closed by `rf_end`) or carrier-less decoded `call` is a heard interval. A window matches a heard
+  interval when they overlap after widening the window by `tolerance_ms` each way, so one long DMR carrier can cover
+  several network calls. Expected on air: network calls, and RF calls while FerroSpot reports `radio.duplex`
+  (`rejected` calls never). Judged on `tick` at end + tolerance + 1 s: an expected window without a match is
+  `gt_missing` (only if the SDR was up since the window began); a `call`/`carrier` transmission that no call of
+  either source overlaps is `gt_unexpected` (only if the stream was up since before it; `cw_id` and `beacon` are
+  exempt, since FerroSpot reports neither). Snapshots open windows for active calls and close known ones, but
+  ended calls in them are not judged (they may predate RFWatch). Windows without an end are dropped after 15 min.
 
 ## HTTP API (read-only)
 
 | Route | Content |
 |---|---|
-| `GET /api/v1/status` | Snapshot (see `Monitor::status`) |
+| `GET /api/v1/status` | Snapshot (see `Monitor::status`); `groundtruth` is `null` when off |
 | `GET /api/v1/heard?offset=&limit=` | Last-heard rows (rf_end/call events), newest first, limit ≤ 500 |
 | `GET /api/v1/signal` | Channel power and noise floor, 1 s samples, last 5 minutes (sparkline) |
-| `GET /api/v1/history?since=&until=&kind=&min_dur_s=&after=&limit=` | Kept events (`rf_end`, `cw_id`, `call`, `id_overdue`, `id_ok`), oldest first, cursor pages; `oldest` and `truncated` report retention. Ring of `web.query_history` events (default 20 000, ≥ 24 h of a busy hotspot), memory only. Limit 1-5000, default 500 |
+| `GET /api/v1/history?since=&until=&kind=&min_dur_s=&after=&limit=` | Kept events (`rf_end`, `cw_id`, `call`, `id_overdue`, `id_ok`, `gt_missing`, `gt_unexpected`), oldest first, cursor pages; `oldest` and `truncated` report retention. Ring of `web.query_history` events (default 20 000, ≥ 24 h of a busy hotspot), memory only. Limit 1-5000, default 500 |
 | `GET /api/v1/ids` | Per ID kind (`cw`, `beacon`): last, count, period (in force / learned / configured), next expected, overdue; for CW the last decode (text, wpm, pitch, match) |
 | `GET /api/v1/rf?n=&kind=` | Last, median and p95 of `cfo_hz`, `rssi_dbfs` and `snr_db` over the last `n` transmissions (1-500, default 20), plus the configured `ppm` |
 | `GET /api/v1/events` | SSE: `status` immediately and every second; `event` for each event; max 16 subscribers |

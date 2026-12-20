@@ -24,14 +24,14 @@ Status is against `main`: **done** (implemented and tested), **partial**, **plan
 | FR-13 | Web UI: status bar, on air, last heard (paginated), ID countdown, signal, totals; live via SSE; phone layout as swipeable pages | 1 | done |
 | FR-14 | Read-only JSON API: `/api/v1/status`, `/api/v1/heard`, `/api/v1/events` (SSE); query endpoints for after-the-fact checks: `/api/v1/history`, `/api/v1/ids`, `/api/v1/rf` (decision 20) | 1 | done |
 | FR-15 | Replay IQ recordings in cu8, cs8, cs16 or cf32 (`.cu8`/`.cs8`/`.cs16`/`.cf32`, or `sdr.file_format`) for fixtures and demos, and synthesize test recordings in each format | 1 | done |
-| FR-16 | Correlate with ground truth ("station should be on air"): FerroSpot feed, Loki query (dstar-mon), BrandMeister | 3 | planned |
+| FR-16 | Correlate with ground truth ("station should be on air"): FerroSpot feed, Loki query (dstar-mon), BrandMeister | 3 | partial: FerroSpot SSE (`groundtruth.source = "ferrospot-sse"`, decision 23) done, unit-tested on recorded and synthetic stream payloads, not yet run against the rigs; Loki and BrandMeister planned (#12) |
 | FR-17 | Grafana board for several monitors side by side; alert rules | 3 | planned (lives in the observability repos) |
 
 ## Non-functional
 
 | ID | Requirement | Status |
 |---|---|---|
-| NFR-1 | Receive only: never transmits, never connects to an amateur network | done (no TX code; DSD-neo built without SDR backends, fed audio only) |
+| NFR-1 | Receive only: never transmits, never connects to an amateur network | done (no TX code; DSD-neo built without SDR backends, fed audio only; the ground-truth client only reads the station's own read-only web API) |
 | NFR-2 | Non-root container, read-only root filesystem, no capabilities, no `--privileged` | done |
 | NFR-3 | Runs on a Wyse 5070 (J5005, no AVX) and on arm64 SBCs; two instances on one host | partial: amd64 and arm64 images built in CI; both run on emulated baseline CPUs (amd64: no-AVX Goldmont `Denverton-v2`; arm64: Cortex-A53), not yet two instances on real Wyse hardware |
 | NFR-4 | Survives dongle unplug, `rtl_tcp` or decoder crash: reconnect/restart with backoff, state shown in UI and metrics | done (code); unplug test on hardware pending |

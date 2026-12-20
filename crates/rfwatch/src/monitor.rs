@@ -7,13 +7,14 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 
-use rfwatch_config::{Config, Mode};
+use rfwatch_config::{Config, GroundTruthSource, Mode};
 use rfwatch_dsp::RxEvent;
 use rfwatch_learn::{Estimate, IdLearner, LearnerConfig};
 use serde_json::{Value, json};
 
 use crate::decoder::Decoded;
 use crate::event::{Event, Labels};
+use crate::groundtruth::{Correlator, GtMsg};
 use crate::query::{EventLog, HistoryQuery, RF_KEEP, RfQuery, RfSample};
 use crate::timefmt::rfc3339;
 
@@ -103,6 +104,8 @@ pub struct Monitor {
     ppm: i32,
     /// Last plausible CW decode: (time, text, wpm, pitch, matched).
     last_cw: Option<(f64, String, f32, f32, bool)>,
+    /// Ground-truth correlator (FR-16), when `groundtruth.source` is not `none`.
+    gt: Option<Correlator>,
 }
 
 /// The ID kinds `/api/v1/ids` reports.
@@ -123,12 +126,15 @@ impl Monitor {
         if cfg.id.cw {
             learners.insert("cw", IdLearner::new(learner_cfg.clone()));
         }
+        let labels = Labels {
+            station: cfg.station.name.clone(),
+            site: cfg.station.site.clone(),
+            mode: cfg.channel.mode.as_str().to_string(),
+        };
+        let gt = (cfg.groundtruth.source != GroundTruthSource::None)
+            .then(|| Correlator::new(labels.clone(), &cfg.groundtruth));
         Self {
-            labels: Labels {
-                station: cfg.station.name.clone(),
-                site: cfg.station.site.clone(),
-                mode: cfg.channel.mode.as_str().to_string(),
-            },
+            labels,
             mode: cfg.channel.mode,
             freq_hz: cfg.channel.freq_hz,
             callsign: cfg.station.callsign.to_ascii_uppercase(),
@@ -155,15 +161,26 @@ impl Monitor {
             rf: VecDeque::new(),
             ppm: cfg.sdr.ppm,
             last_cw: None,
+            gt,
         }
     }
 
-    /// Record returned events in the query history.
+    /// Record returned events in the query history and show them to the correlator.
     fn logged(&mut self, out: Vec<Event>) -> Vec<Event> {
         for e in &out {
             self.log.record(e);
+            if let Some(gt) = &mut self.gt {
+                gt.observe(e);
+            }
         }
         out
+    }
+
+    /// A message from the ground-truth stream client.
+    pub fn on_groundtruth(&mut self, msg: GtMsg, now: f64) {
+        if let Some(gt) = &mut self.gt {
+            gt.on_msg(msg, now);
+        }
     }
 
     /// Record channel power and floor for the sparkline (at most once per second).
@@ -341,6 +358,13 @@ impl Monitor {
                         .with("id_mode", format!("{:?}", est.mode).to_ascii_lowercase()),
                 );
             }
+        }
+        if let Some(gt) = &mut self.gt {
+            let sdr_since = self
+                .sdr
+                .up
+                .then_some(self.sdr.since.unwrap_or(self.started));
+            out.extend(gt.tick(now, sdr_since));
         }
         self.logged(out)
     }
@@ -587,6 +611,7 @@ impl Monitor {
             "transmissions": self.transmissions,
             "airtime_s": self.airtime_s,
             "cw_unmatched": self.cw_unmatched,
+            "groundtruth": self.gt.as_ref().map(|g| g.status(now)),
         })
     }
 
@@ -685,6 +710,34 @@ impl Monitor {
                 labels: vec![("kind", kind.to_string())],
                 value: self.transmissions.get(kind).copied().unwrap_or(0) as f64,
             });
+        }
+        if let Some(gt) = &self.gt {
+            m.push(g(
+                "rfwatch_groundtruth_up",
+                "1 while the ground-truth stream is connected",
+                b(gt.up()),
+            ));
+            let (matched, missing, unexpected) = gt.counts();
+            for (result, n) in [
+                ("matched", matched),
+                ("missing", missing),
+                ("unexpected", unexpected),
+            ] {
+                m.push(Metric {
+                    name: "rfwatch_groundtruth_events",
+                    help: "Station TX reports matched or missing on RF, and carriers no report explains",
+                    counter: true,
+                    labels: vec![("result", result.to_string())],
+                    value: n as f64,
+                });
+            }
+            if let Some(o) = gt.clock_offset_s() {
+                m.push(g(
+                    "rfwatch_groundtruth_clock_offset_seconds",
+                    "Ground-truth server clock minus local clock, at the last heartbeat",
+                    o,
+                ));
+            }
         }
         for (kind, e) in self.estimates(now) {
             let l = || vec![("id_kind", kind.to_string())];
@@ -840,6 +893,48 @@ mod tests {
     }
     fn names(v: &[Event]) -> Vec<&str> {
         v.iter().map(|e| e.event.as_str()).collect()
+    }
+
+    #[test]
+    fn groundtruth_mismatches_become_events_metrics_and_history() {
+        let off = Monitor::new(&cfg("dmr", false), 0.0);
+        assert!(off.status(0.0)["groundtruth"].is_null());
+        assert!(!off.prometheus(0.0).contains("groundtruth"));
+
+        let text = "[station]\nname = \"t\"\nsite = \"home\"\n[channel]\nfreq_hz = 438650000\nmode = \"dmr\"\n\
+                    [decoder]\nenabled = false\n[groundtruth]\nsource = \"ferrospot-sse\"\nurl = \"https://pi5.example\"\n";
+        let mut m = Monitor::new(&Config::from_parts(text, &Map::new()).unwrap(), 0.0);
+        assert!(
+            m.prometheus(0.0)
+                .contains("rfwatch_groundtruth_up{station=\"t\",site=\"home\"} 0")
+        );
+        m.on_groundtruth(GtMsg::Up, 1000.0);
+        m.on_rx(start(10.0), 1000.0, 1010.0);
+        // 7 s: a carrier, not a beacon.
+        assert_eq!(names(&m.on_rx(end(10.0, 17.0), 1000.0, 1017.0)), ["rf_end"]);
+        assert_eq!(m.tick(1020.9), Vec::<Event>::new());
+        let out = m.tick(1021.0);
+        assert_eq!(names(&out), ["gt_unexpected"]);
+        let h = m.history_query(
+            &HistoryQuery {
+                kinds: vec!["gt_unexpected".into()],
+                limit: 10,
+                ..HistoryQuery::default()
+            },
+            1022.0,
+        );
+        assert_eq!(h["count"], 1);
+        assert_eq!(h["rows"][0]["rf_kind"], "carrier");
+        let p = m.prometheus(1022.0);
+        assert!(
+            p.contains("rfwatch_groundtruth_up{station=\"t\",site=\"home\"} 1"),
+            "{p}"
+        );
+        assert!(p.contains(
+            "rfwatch_groundtruth_events_total{station=\"t\",site=\"home\",result=\"unexpected\"} 1"
+        ));
+        assert!(p.contains("result=\"missing\"} 0"));
+        assert_eq!(m.status(1020.0)["groundtruth"]["unexpected"], 1);
     }
 
     #[test]

@@ -13,9 +13,27 @@ use crate::event::Event;
 use crate::timefmt::rfc3339;
 
 /// Events that go into the query history.
-pub const LOGGED: &[&str] = &["rf_end", "cw_id", "call", "id_overdue", "id_ok"];
+pub const LOGGED: &[&str] = &[
+    "rf_end",
+    "cw_id",
+    "call",
+    "id_overdue",
+    "id_ok",
+    "gt_missing",
+    "gt_unexpected",
+];
 /// Values accepted by `kind=`.
-pub const KINDS: &[&str] = &["call", "cw_id", "beacon", "carrier", "id"];
+pub const KINDS: &[&str] = &[
+    "call",
+    "cw_id",
+    "beacon",
+    "carrier",
+    "id",
+    "gt_missing",
+    "gt_unexpected",
+];
+/// Ground-truth mismatch events (FR-16): their own `kind=`, no RF measurements.
+pub const GROUNDTRUTH_KINDS: &[&str] = &["gt_missing", "gt_unexpected"];
 /// Default and maximum rows per `/api/v1/history` page.
 pub const HISTORY_LIMIT_DEFAULT: usize = 500;
 pub const HISTORY_LIMIT_MAX: usize = 5_000;
@@ -341,8 +359,11 @@ impl RfQuery {
     pub fn parse(params: &BTreeMap<String, String>) -> Result<Self, BadParam> {
         reject_unknown(params, &["n", "kind"])?;
         let kinds = kinds_param(params)?;
-        if kinds.iter().any(|k| k == "id") {
-            return Err(bad("kind=id has no RF measurements"));
+        if let Some(k) = kinds
+            .iter()
+            .find(|k| *k == "id" || GROUNDTRUTH_KINDS.contains(&k.as_str()))
+        {
+            return Err(bad(format!("kind={k} has no RF measurements")));
         }
         Ok(Self {
             n: int_param(params, "n", 1..=RF_KEEP, RF_N_DEFAULT)?,
@@ -476,6 +497,20 @@ mod tests {
         assert_eq!(v["rows"][0]["station"], "t");
         assert_eq!(v["oldest"], "1970-01-01T00:01:40.000Z");
         assert_eq!(v["truncated"], false);
+    }
+
+    #[test]
+    fn groundtruth_events_are_kept_and_filtered_by_their_name() {
+        let mut l = sample_log();
+        l.record(&Event::new(&labels(), "gt_missing", 160.0).with("gt_kind", "network_call")); // 8
+        l.record(&Event::new(&labels(), "gt_unexpected", 170.0).with("rf_kind", "carrier")); // 9
+        assert_eq!(seqs(&l.query(&q(&[("kind", "gt_missing")]))), [8]);
+        assert_eq!(
+            seqs(&l.query(&q(&[("kind", "gt_missing,gt_unexpected")]))),
+            [8, 9]
+        );
+        assert_eq!(seqs(&l.query(&q(&[("kind", "carrier")]))), [1, 7]);
+        assert!(RfQuery::parse(&params(&[("kind", "gt_missing")])).is_err());
     }
 
     #[test]

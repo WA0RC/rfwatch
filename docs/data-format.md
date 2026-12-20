@@ -17,6 +17,8 @@ Common fields: `ts` (RFC 3339 UTC), `event`, `app` = `rfwatch`, `station`, `site
 | `call` | DSD-neo decoded a call while no carrier was detected (weak signal) | the decoded fields above |
 | `cw_id` | A plausible CW message was decoded (implausible decodes, e.g. from 4FSK, are dropped and logged at debug) | `text`, `match` (contains `station.callsign`), `wpm`, `pitch_hz`, `dur` |
 | `id_overdue` / `id_ok` | An ID kind became overdue / recovered | `id_kind` (`cw`, `beacon`), `expected`, `late_s`, `period_s`, `id_mode` |
+| `gt_missing` | The station reported a transmission (FerroSpot: a network call, or an RF call it repeats while duplex) and no carrier overlapped it within ± `groundtruth.tolerance_ms`. Judged tolerance + 1 s after its end, only if the SDR was up from its start (decision 23) | `gt_source` (`ferrospot-sse`), `gt_kind` (`network_call` / `rf_repeat`), `expected` (start, station clock), `dur` (s), `fs_mode` (FerroSpot's mode: `DMR`, `YSF`, …), `slot`, `from`, `to`, `tolerance_s`. `ts` is the expected end |
+| `gt_unexpected` | A `call` or `carrier` transmission that no station report overlaps (any FerroSpot call, also an RF call it did not repeat). Same delay; only if the ground-truth stream was up from before it. `cw_id` and `beacon` transmissions are never unexpected (FerroSpot does not report them) | `gt_source`, `rf_kind` (`call` / `carrier`), `start`, `dur`, `tolerance_s`. `ts` is the end |
 | `stats` | Every 10 min, and on SDR up/down (`change` = `sdr_up` / `sdr_down`) | `sdr_up`, `decoder_up`, `samples`, `clip_ppm`, `floor_dbfs`, `stream_lag_s`, `transmissions`, `dropped_chunks` |
 
 Example:
@@ -49,6 +51,14 @@ Labels on every series: `station`, `site` (OTLP: resource attributes). Counters 
 | `rfwatch_id_period_seconds` | gauge | `id_kind` | period in force |
 | `rfwatch_id_last_timestamp_seconds` | gauge | `id_kind` | last ID |
 | `rfwatch_id_expected_next_timestamp_seconds` | gauge | `id_kind` | next ID due |
+| `rfwatch_groundtruth_up` | gauge | | 1 while the ground-truth stream is connected. This and the next two only exist when `groundtruth.source` is set |
+| `rfwatch_groundtruth_events_total` | counter | `result` (`matched` / `missing` / `unexpected`) | station TX reports heard on RF, station TX reports not heard (`gt_missing`), carriers no report explains (`gt_unexpected`) |
+| `rfwatch_groundtruth_clock_offset_seconds` | gauge | | station clock minus RFWatch's, from the last FerroSpot heartbeat (includes the network delay); absent until one arrived. Keep it well inside the tolerance |
+
+`/api/v1/status` has a `groundtruth` object (`null` when off): `source`, `url`, `up`, `up_since`, `message` (why
+the stream is down), `broker_connected` (FerroSpot's MQTT feed), `duplex`, `tolerance_s`, `clock_offset_s`,
+`active` (expected calls in progress), `pending` (expected, not yet matched), `matched`, `missing`, `unexpected`,
+`bad_events` (unreadable stream events).
 
 ## Query API
 
@@ -59,7 +69,8 @@ parameter returns HTTP 400 with `{"error": "..."}`.
 
 ### `GET /api/v1/history`
 
-The events above, kept in memory: `rf_end`, `cw_id`, `call`, `id_overdue`, `id_ok` (not `rf_start` or `stats`). The
+The events above, kept in memory: `rf_end`, `cw_id`, `call`, `id_overdue`, `id_ok`, `gt_missing`, `gt_unexpected`
+(not `rf_start` or `stats`). The
 ring holds `web.query_history` events (default 20 000, 100-200 000; about 1 KB each), so retention depends on traffic.
 Nothing survives a restart.
 
@@ -67,8 +78,8 @@ Nothing survives a restart.
 |---|---|
 | `since` | events with `ts >= since` |
 | `until` | events with `ts < until` (must not be before `since`) |
-| `kind` | comma list of `call`, `cw_id`, `beacon`, `carrier`, `id`. `rf_end` matches its `kind`; the `cw_id` and `call` events match their own name; `id_overdue` / `id_ok` match `id` |
-| `min_dur_s` | only events with `dur >= min_dur_s` (`rf_end`, `cw_id`) |
+| `kind` | comma list of `call`, `cw_id`, `beacon`, `carrier`, `id`, `gt_missing`, `gt_unexpected`. `rf_end` matches its `kind`; the `cw_id`, `call`, `gt_missing` and `gt_unexpected` events match their own name; `id_overdue` / `id_ok` match `id`. `/api/v1/rf` rejects `id` and the `gt_` kinds |
+| `min_dur_s` | only events with `dur >= min_dur_s` (`rf_end`, `cw_id`, `gt_missing`, `gt_unexpected`) |
 | `after` | cursor: events with `seq > after`; pass the previous page's `next` |
 | `limit` | rows per page, 1-5000, default 500 |
 
@@ -87,7 +98,8 @@ order except that an `rf_end` can follow the `cw_id` decoded on it.
 | `truncated` | `true` when events were evicted and the window reaches before `oldest` (no `since`, or `since < oldest`), or the cursor's next event was evicted. The answer is then incomplete |
 | `now` | server time |
 
-Unidentified carriers since T: `?since=T&kind=carrier&min_dur_s=180`.
+Unidentified carriers since T: `?since=T&kind=carrier&min_dur_s=180`. Ground-truth mismatches since T:
+`?since=T&kind=gt_missing,gt_unexpected`.
 
 ### `GET /api/v1/ids`
 
@@ -151,4 +163,7 @@ max by (station, id_kind) (rfwatch_id_overdue) == 1 and on (station) rfwatch_sdr
 rfwatch_id_expected_next_timestamp_seconds - time()
 # Carrier stuck on (fires during the TX)
 rfwatch_carrier_duration_seconds > 180
+# Hotspot says it transmitted, the monitor heard nothing (FR-16), with both sides healthy
+increase(rfwatch_groundtruth_events_total{result="missing"}[15m]) > 0
+  and on (station) rfwatch_sdr_up == 1 and on (station) rfwatch_groundtruth_up == 1
 ```
