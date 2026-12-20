@@ -70,12 +70,42 @@ jobs:
         with:
           sarif_file: grype.sarif
 
+  arm64-check:
+    name: arm64 portability (conservative CPU)
+    # Gate publishing on the arm64 binaries running on an ARMv8.0 core
+    # (QEMU_CPU=cortex-a53): the build runs under QEMU's "max" CPU, so
+    # host-tuned code would otherwise ship and SIGILL on a Pi (issue #18).
+    # PRs run the same check in CI ("Image arm64 portability").
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/arm64
+          load: true
+          tags: rfwatch:arm64
+          cache-from: |
+            type=gha
+            type=gha,scope=arm64
+          cache-to: type=gha,scope=arm64,mode=max
+      - run: ENGINE=docker scripts/arm64-check.sh rfwatch:arm64
+
   publish:
     name: Build, push and attest (amd64 + arm64)
     if: >-
       (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
       ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main')
-    needs: [scan]
+    needs: [scan, arm64-check]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -114,7 +144,9 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           provenance: mode=max
           sbom: true
-          cache-from: type=gha
+          cache-from: |
+            type=gha
+            type=gha,scope=arm64
           cache-to: type=gha,mode=max
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
