@@ -1,6 +1,12 @@
 //! Monitor state: turns receiver and decoder output into events, keeps the
 //! last-heard history, the ID learners and the counters behind the metrics.
 //!
+//! One [`Monitor`] per IQ stream, holding one channel state per configured
+//! channel (`docs/multichannel.md`): carriers, decodes, ID learners, history
+//! and RF samples are per channel; SDR health, clipping and the query log are
+//! per stream. The API still shows the first channel (per-channel routes come
+//! with `?channel=`); events and metrics already carry `channel`.
+//!
 //! Everything here is synchronous and takes `now` as an argument, so the
 //! behaviour is unit-tested without a clock or a radio.
 
@@ -8,7 +14,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 
 use rfwatch_config::{Config, GroundTruthSource, Mode};
-use rfwatch_dsp::RxEvent;
+use rfwatch_dsp::{RxEvent, RxStats};
 use rfwatch_learn::{Estimate, IdLearner, LearnerConfig};
 use serde_json::{Value, json};
 
@@ -35,7 +41,8 @@ struct Tx {
     cw: Option<(String, bool)>,
 }
 
-/// SDR and receiver health, updated by the pipeline.
+/// SDR and receiver health, updated by the pipeline. `floor_dbfs`, `power_dbfs`,
+/// `carrier` and `cfo_hz` are the first channel's (the API's single-channel shape).
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct SdrStatus {
     pub up: bool,
@@ -78,19 +85,30 @@ pub struct Metric {
     pub value: f64,
 }
 
+/// One channel's receiver readings (the latest `RxStats`).
+#[derive(Debug, Clone, Default, serde::Serialize)]
+struct ChannelRx {
+    floor_dbfs: Option<f32>,
+    power_dbfs: Option<f32>,
+    carrier: bool,
+    cfo_hz: Option<f32>,
+}
+
+/// Everything that belongs to one configured channel.
 #[derive(Debug)]
-pub struct Monitor {
+struct Channel {
+    /// Event labels: the stream's plus this channel's name and mode.
     labels: Labels,
+    name: String,
     mode: Mode,
     freq_hz: u64,
+    offset_hz: i64,
     callsign: String,
     decoder_enabled: bool,
     beacon: bool,
-    history_cap: usize,
     learner_cfg: LearnerConfig,
     open: Option<Tx>,
     closing: Option<(Tx, f64)>,
-    history: VecDeque<Event>,
     learners: BTreeMap<&'static str, IdLearner>,
     overdue: BTreeMap<&'static str, bool>,
     transmissions: BTreeMap<&'static str, u64>,
@@ -98,20 +116,32 @@ pub struct Monitor {
     cw_unmatched: u64,
     airtime_s: f64,
     last_heard: Option<f64>,
-    pub sdr: SdrStatus,
-    pub decoder_up: bool,
-    pub decoder_message: Option<String>,
-    started: f64,
+    rx: ChannelRx,
+    decoder_up: bool,
+    decoder_message: Option<String>,
     /// Channel power and noise floor, one sample per second, last 5 minutes.
     signal: VecDeque<(f64, f32, f32)>,
-    /// Bounded event history behind `/api/v1/history`.
-    log: EventLog,
     /// RF measurements of the last transmissions, for `/api/v1/rf`.
     rf: VecDeque<RfSample>,
-    ppm: i32,
     /// Last plausible CW decode: (time, text, wpm, pitch, matched).
     last_cw: Option<(f64, String, f32, f32, bool)>,
+}
+
+#[derive(Debug)]
+pub struct Monitor {
+    /// Stream labels (no `channel`), on `stats`, `sdr_up`/`sdr_down` and OTLP resources.
+    labels: Labels,
+    channels: Vec<Channel>,
+    history_cap: usize,
+    /// Last-heard rows (`rf_end`, `call`) of every channel, newest first.
+    history: VecDeque<Event>,
+    pub sdr: SdrStatus,
+    started: f64,
+    /// Bounded event history behind `/api/v1/history`.
+    log: EventLog,
+    ppm: i32,
     /// Ground-truth correlator (FR-16), when `groundtruth.source` is not `none`.
+    /// It compares one station's reports with the first channel.
     gt: Option<Correlator>,
 }
 
@@ -121,37 +151,45 @@ const ID_KINDS: [&str; 2] = ["cw", "beacon"];
 /// Seconds of signal history kept for the UI sparkline.
 const SIGNAL_HISTORY_S: usize = 300;
 
-impl Monitor {
-    #[must_use]
-    pub fn new(cfg: &Config, now: f64) -> Self {
+/// The stream's `mode` label: the channels' mode when they share one, else `mixed`.
+fn stream_mode(cfg: &Config) -> String {
+    let first = cfg.channel().mode;
+    if cfg.channels.iter().all(|c| c.mode == first) {
+        first.as_str().to_string()
+    } else {
+        "mixed".to_string()
+    }
+}
+
+impl Channel {
+    fn new(cfg: &Config, i: usize, stream: &Labels) -> Self {
+        let c = &cfg.channels[i];
+        let id = cfg.channel_id(i);
         let learner_cfg = LearnerConfig {
-            min_samples: cfg.id.min_samples as usize,
-            grace_s: f64::from(cfg.id.grace_s),
-            expected_interval_s: f64::from(cfg.id.expected_interval_s),
+            min_samples: id.min_samples as usize,
+            grace_s: f64::from(id.grace_s),
+            expected_interval_s: f64::from(id.expected_interval_s),
         };
         let mut learners = BTreeMap::new();
-        if cfg.id.cw {
+        if id.cw {
             learners.insert("cw", IdLearner::new(learner_cfg.clone()));
         }
-        let labels = Labels {
-            station: cfg.station.name.clone(),
-            site: cfg.station.site.clone(),
-            mode: cfg.channel.mode.as_str().to_string(),
-        };
-        let gt = (cfg.groundtruth.source != GroundTruthSource::None)
-            .then(|| Correlator::new(labels.clone(), &cfg.groundtruth));
         Self {
-            labels,
-            mode: cfg.channel.mode,
-            freq_hz: cfg.channel.freq_hz,
-            callsign: cfg.station.callsign.to_ascii_uppercase(),
-            decoder_enabled: cfg.decoder.enabled && cfg.channel.mode != Mode::Fm,
-            beacon: cfg.id.beacon && cfg.channel.mode == Mode::Dmr,
-            history_cap: cfg.web.history,
+            labels: Labels {
+                channel: Some(c.name.clone()),
+                mode: c.mode.as_str().to_string(),
+                ..stream.clone()
+            },
+            name: c.name.clone(),
+            mode: c.mode,
+            freq_hz: c.freq_hz,
+            offset_hz: c.freq_hz as i64 - cfg.sdr.center_hz as i64,
+            callsign: cfg.channel_callsign(i),
+            decoder_enabled: cfg.decoder_on(i),
+            beacon: id.beacon && c.mode == Mode::Dmr,
             learner_cfg,
             open: None,
             closing: None,
-            history: VecDeque::new(),
             learners,
             overdue: BTreeMap::new(),
             transmissions: BTreeMap::new(),
@@ -159,73 +197,20 @@ impl Monitor {
             cw_unmatched: 0,
             airtime_s: 0.0,
             last_heard: None,
-            sdr: SdrStatus::default(),
+            rx: ChannelRx::default(),
             decoder_up: false,
             decoder_message: None,
-            started: now,
             signal: VecDeque::new(),
-            log: EventLog::new(cfg.web.query_history),
             rf: VecDeque::new(),
-            ppm: cfg.sdr.ppm,
             last_cw: None,
-            gt,
         }
-    }
-
-    /// Record returned events in the query history and show them to the correlator.
-    fn logged(&mut self, out: Vec<Event>) -> Vec<Event> {
-        for e in &out {
-            self.log.record(e);
-            if let Some(gt) = &mut self.gt {
-                gt.observe(e);
-            }
-        }
-        out
-    }
-
-    /// A message from the ground-truth stream client.
-    pub fn on_groundtruth(&mut self, msg: GtMsg, now: f64) {
-        if let Some(gt) = &mut self.gt {
-            gt.on_msg(msg, now);
-        }
-    }
-
-    /// Record channel power and floor for the sparkline (at most once per second).
-    pub fn sample_signal(&mut self, now: f64) {
-        let (Some(p), Some(f)) = (self.sdr.power_dbfs, self.sdr.floor_dbfs) else {
-            return;
-        };
-        if self.signal.back().is_some_and(|(t, _, _)| now - t < 1.0) {
-            return;
-        }
-        self.signal.push_back((now, p, f));
-        while self.signal.len() > SIGNAL_HISTORY_S {
-            self.signal.pop_front();
-        }
-    }
-
-    /// Sparkline history as `[[unix_s, power_dbfs, floor_dbfs], ...]`, oldest first.
-    #[must_use]
-    pub fn signal_history(&self) -> Value {
-        Value::Array(
-            self.signal
-                .iter()
-                .map(|(t, p, f)| json!([t, p, f]))
-                .collect(),
-        )
-    }
-
-    #[must_use]
-    pub fn labels(&self) -> &Labels {
-        &self.labels
     }
 
     fn ev(&self, name: &str, t: f64) -> Event {
         Event::new(&self.labels, name, t)
     }
 
-    /// A receiver event; `t0` maps stream seconds to Unix time.
-    pub fn on_rx(&mut self, e: RxEvent, t0: f64, now: f64) -> Vec<Event> {
+    fn on_rx(&mut self, e: RxEvent, t0: f64, now: f64) -> Vec<Event> {
         let mut out = Vec::new();
         match e {
             RxEvent::CarrierStart { t_s, rssi_dbfs } => {
@@ -281,7 +266,7 @@ impl Monitor {
                 reason,
             } => {
                 // Not a CW ID (e.g. DMR/YSF 4FSK tripping the tone detector): no event, no kind.
-                tracing::debug!(t = t0 + t_s, %text, wpm, pitch_hz, reason, "implausible CW decode ignored");
+                tracing::debug!(channel = %self.name, t = t0 + t_s, %text, wpm, pitch_hz, reason, "implausible CW decode ignored");
             }
             RxEvent::CarrierEnd {
                 t_start_s,
@@ -308,13 +293,7 @@ impl Monitor {
                 }
             }
         }
-        self.logged(out)
-    }
-
-    /// A decoded call from DSD-neo.
-    pub fn on_decoded(&mut self, d: Decoded, now: f64) -> Vec<Event> {
-        let out = self.decoded_events(d, now);
-        self.logged(out)
+        out
     }
 
     fn decoded_events(&mut self, d: Decoded, now: f64) -> Vec<Event> {
@@ -334,12 +313,10 @@ impl Monitor {
         e = decoded_fields(e, self.mode, &d);
         self.last_heard = Some(now);
         *self.transmissions.entry("call").or_default() += 1;
-        self.push_history(e.clone());
         vec![e]
     }
 
-    /// Periodic work: decode timeouts and ID overdue transitions.
-    pub fn tick(&mut self, now: f64) -> Vec<Event> {
+    fn tick(&mut self, now: f64) -> Vec<Event> {
         let mut out = Vec::new();
         if self
             .closing
@@ -366,32 +343,7 @@ impl Monitor {
                 );
             }
         }
-        if let Some(gt) = &mut self.gt {
-            let sdr_since = self
-                .sdr
-                .up
-                .then_some(self.sdr.since.unwrap_or(self.started));
-            out.extend(gt.tick(now, sdr_since));
-        }
-        self.logged(out)
-    }
-
-    /// Heartbeat with health counters (logged every 10 minutes, like dstar-rf's `stats`).
-    #[must_use]
-    pub fn stats_event(&self, now: f64) -> Event {
-        let clip = if self.sdr.samples > 0 {
-            self.sdr.clipped as f64 / (2 * self.sdr.samples) as f64
-        } else {
-            0.0
-        };
-        self.ev("stats", now)
-            .with("sdr_up", self.sdr.up)
-            .with("decoder_up", self.decoder_up)
-            .with("samples", self.sdr.samples)
-            .with("clip_ppm", clip * 1e6)
-            .with("floor_dbfs", self.sdr.floor_dbfs)
-            .with("stream_lag_s", self.sdr.stream_lag_s)
-            .with("transmissions", self.transmissions.values().sum::<u64>())
+        out
     }
 
     fn cw_matches(&self, text: &str) -> bool {
@@ -462,13 +414,238 @@ impl Monitor {
         if let Some((text, matched)) = &tx.cw {
             e = e.with("cw_text", text.clone()).with("cw_match", *matched);
         }
-        self.push_history(e.clone());
         e
     }
 
-    fn push_history(&mut self, e: Event) {
-        self.history.push_front(e);
-        self.history.truncate(self.history_cap);
+    fn estimates(&self, now: f64) -> BTreeMap<&'static str, Estimate> {
+        self.learners
+            .iter()
+            .map(|(k, l)| (*k, l.estimate(now)))
+            .collect()
+    }
+
+    fn carrier_duration(&self, now: f64) -> f64 {
+        self.open.as_ref().map_or(0.0, |t| (now - t.start).max(0.0))
+    }
+
+    fn sample_signal(&mut self, now: f64) {
+        let (Some(p), Some(f)) = (self.rx.power_dbfs, self.rx.floor_dbfs) else {
+            return;
+        };
+        if self.signal.back().is_some_and(|(t, _, _)| now - t < 1.0) {
+            return;
+        }
+        self.signal.push_back((now, p, f));
+        while self.signal.len() > SIGNAL_HISTORY_S {
+            self.signal.pop_front();
+        }
+    }
+
+    /// Compact per-channel snapshot for `status.channels`.
+    fn summary(&self, now: f64) -> Value {
+        json!({
+            "name": self.name,
+            "freq_hz": self.freq_hz,
+            "offset_hz": self.offset_hz,
+            "mode": self.mode.as_str(),
+            "carrier": self.rx.carrier,
+            "floor_dbfs": self.rx.floor_dbfs,
+            "power_dbfs": self.rx.power_dbfs,
+            "cfo_hz": self.rx.cfo_hz,
+            "decoder": { "enabled": self.decoder_enabled, "up": self.decoder_up },
+            "last_heard": self.last_heard.map(rfc3339),
+            "last_heard_ago_s": self.last_heard.map(|t| now - t),
+            "transmissions": self.transmissions,
+            "airtime_s": self.airtime_s,
+        })
+    }
+}
+
+impl Monitor {
+    #[must_use]
+    pub fn new(cfg: &Config, now: f64) -> Self {
+        let labels = Labels {
+            station: cfg.station.name.clone(),
+            channel: None,
+            site: cfg.station.site.clone(),
+            mode: stream_mode(cfg),
+        };
+        let channels: Vec<Channel> = (0..cfg.channels.len())
+            .map(|i| Channel::new(cfg, i, &labels))
+            .collect();
+        let gt = (cfg.groundtruth.source != GroundTruthSource::None)
+            .then(|| Correlator::new(channels[0].labels.clone(), &cfg.groundtruth));
+        Self {
+            labels,
+            channels,
+            history_cap: cfg.web.history,
+            history: VecDeque::new(),
+            sdr: SdrStatus::default(),
+            started: now,
+            log: EventLog::new(cfg.web.query_history),
+            ppm: cfg.sdr.ppm,
+            gt,
+        }
+    }
+
+    /// Record returned events in the query history and last-heard list, and show
+    /// the first channel's (and stream) events to the correlator.
+    fn logged(&mut self, ch: Option<usize>, out: Vec<Event>) -> Vec<Event> {
+        for e in &out {
+            self.log.record(e);
+            if matches!(e.event.as_str(), "rf_end" | "call") {
+                self.history.push_front(e.clone());
+                self.history.truncate(self.history_cap);
+            }
+            if ch.is_none_or(|c| c == 0)
+                && let Some(gt) = &mut self.gt
+            {
+                gt.observe(e);
+            }
+        }
+        out
+    }
+
+    /// A message from the ground-truth stream client.
+    pub fn on_groundtruth(&mut self, msg: GtMsg, now: f64) {
+        if let Some(gt) = &mut self.gt {
+            gt.on_msg(msg, now);
+        }
+    }
+
+    /// Channel `ch`'s receiver stats (power, floor, carrier, CFO). The first
+    /// channel's also fill the single-channel fields of [`SdrStatus`].
+    pub fn apply_rx_stats(&mut self, ch: usize, s: &RxStats) {
+        let Some(c) = self.channels.get_mut(ch) else {
+            return;
+        };
+        c.rx = ChannelRx {
+            floor_dbfs: s.floor_dbfs,
+            power_dbfs: Some(s.power_dbfs),
+            carrier: s.carrier,
+            cfo_hz: s.cfo_hz,
+        };
+        if ch == 0 {
+            self.sdr.floor_dbfs = s.floor_dbfs;
+            self.sdr.power_dbfs = Some(s.power_dbfs);
+            self.sdr.carrier = s.carrier;
+            self.sdr.cfo_hz = s.cfo_hz;
+        }
+    }
+
+    /// Record channel power and floor for the sparkline (at most once per second).
+    pub fn sample_signal(&mut self, now: f64) {
+        for c in &mut self.channels {
+            c.sample_signal(now);
+        }
+    }
+
+    /// Sparkline history of the first channel as `[[unix_s, power_dbfs, floor_dbfs], ...]`, oldest first.
+    #[must_use]
+    pub fn signal_history(&self) -> Value {
+        Value::Array(
+            self.channels[0]
+                .signal
+                .iter()
+                .map(|(t, p, f)| json!([t, p, f]))
+                .collect(),
+        )
+    }
+
+    /// Stream labels (no `channel`).
+    #[must_use]
+    pub fn labels(&self) -> &Labels {
+        &self.labels
+    }
+
+    fn ev(&self, name: &str, t: f64) -> Event {
+        Event::new(&self.labels, name, t)
+    }
+
+    /// A receiver event of channel `ch`; `t0` maps stream seconds to Unix time.
+    pub fn on_rx(&mut self, ch: usize, e: RxEvent, t0: f64, now: f64) -> Vec<Event> {
+        let Some(c) = self.channels.get_mut(ch) else {
+            return Vec::new();
+        };
+        let out = c.on_rx(e, t0, now);
+        self.logged(Some(ch), out)
+    }
+
+    /// A decoded call from channel `ch`'s DSD-neo.
+    pub fn on_decoded(&mut self, ch: usize, d: Decoded, now: f64) -> Vec<Event> {
+        let Some(c) = self.channels.get_mut(ch) else {
+            return Vec::new();
+        };
+        let out = c.decoded_events(d, now);
+        self.logged(Some(ch), out)
+    }
+
+    /// Channel `ch`'s decoder came up (`None`) or went down (`Some(reason)`).
+    pub fn set_decoder(&mut self, ch: usize, down: Option<String>) {
+        if let Some(c) = self.channels.get_mut(ch) {
+            c.decoder_up = down.is_none();
+            c.decoder_message = down;
+        }
+    }
+
+    /// Periodic work: decode timeouts and ID overdue transitions.
+    pub fn tick(&mut self, now: f64) -> Vec<Event> {
+        let mut out = Vec::new();
+        for ch in 0..self.channels.len() {
+            let evs = self.channels[ch].tick(now);
+            out.extend(self.logged(Some(ch), evs));
+        }
+        if let Some(gt) = &mut self.gt {
+            let sdr_since = self
+                .sdr
+                .up
+                .then_some(self.sdr.since.unwrap_or(self.started));
+            let evs = gt.tick(now, sdr_since);
+            out.extend(self.logged(Some(0), evs));
+        }
+        out
+    }
+
+    /// Heartbeat with health counters (logged every 10 minutes, like dstar-rf's `stats`).
+    /// Stream fields at the top level; per-channel ones under `channels` (keyed by
+    /// name). A single-channel monitor also keeps `decoder_up`, `floor_dbfs` and
+    /// `transmissions` at the top level, as before.
+    #[must_use]
+    pub fn stats_event(&self, now: f64) -> Event {
+        let clip = if self.sdr.samples > 0 {
+            self.sdr.clipped as f64 / (2 * self.sdr.samples) as f64
+        } else {
+            0.0
+        };
+        let mut e = self
+            .ev("stats", now)
+            .with("sdr_up", self.sdr.up)
+            .with("samples", self.sdr.samples)
+            .with("clip_ppm", clip * 1e6)
+            .with("stream_lag_s", self.sdr.stream_lag_s);
+        if let [c] = self.channels.as_slice() {
+            e = e
+                .with("decoder_up", c.decoder_up)
+                .with("floor_dbfs", c.rx.floor_dbfs)
+                .with("transmissions", c.transmissions.values().sum::<u64>());
+        }
+        let round1 = |v: Option<f32>| v.map(|x| (f64::from(x) * 10.0).round() / 10.0);
+        let per: serde_json::Map<String, Value> = self
+            .channels
+            .iter()
+            .map(|c| {
+                (
+                    c.name.clone(),
+                    json!({
+                        "decoder_up": c.decoder_up,
+                        "floor_dbfs": round1(c.rx.floor_dbfs),
+                        "transmissions": c.transmissions.values().sum::<u64>(),
+                    }),
+                )
+            })
+            .collect();
+        e.fields.insert("channels".into(), Value::Object(per));
+        e
     }
 
     /// Newest first.
@@ -481,12 +658,11 @@ impl Monitor {
         self.history.len()
     }
 
+    /// The first channel's ID estimates.
+    #[cfg(test)]
     #[must_use]
     pub fn estimates(&self, now: f64) -> BTreeMap<&'static str, Estimate> {
-        self.learners
-            .iter()
-            .map(|(k, l)| (*k, l.estimate(now)))
-            .collect()
+        self.channels[0].estimates(now)
     }
 
     /// `/api/v1/history`: logged events matching `q`, oldest first.
@@ -497,38 +673,35 @@ impl Monitor {
         v
     }
 
-    /// `/api/v1/rf`: CFO, level and SNR over the last transmissions.
+    /// `/api/v1/rf`: CFO, level and SNR over the first channel's last transmissions.
     #[must_use]
     pub fn rf_summary(&self, q: &RfQuery, now: f64) -> Value {
-        let mut v = crate::query::rf_summary(&self.rf, q, self.freq_hz, self.ppm);
+        let c = &self.channels[0];
+        let mut v = crate::query::rf_summary(&c.rf, q, c.freq_hz, self.ppm);
+        v["channel"] = json!(c.name);
         v["now"] = json!(rfc3339(now));
         v
     }
 
-    /// Seconds the current carrier has been on, 0 when idle.
-    #[must_use]
-    pub fn carrier_duration(&self, now: f64) -> f64 {
-        self.open.as_ref().map_or(0.0, |t| (now - t.start).max(0.0))
-    }
-
-    /// `/api/v1/ids`: one small, stable object per ID kind (`cw`, `beacon`).
+    /// `/api/v1/ids`: one small, stable object per ID kind (`cw`, `beacon`), first channel.
     #[must_use]
     pub fn ids(&self, now: f64) -> Value {
+        let c = &self.channels[0];
         let mut out = serde_json::Map::new();
         for kind in ID_KINDS {
             let enabled = match kind {
-                "cw" => self.learners.contains_key("cw"), // created up front iff id.cw
-                _ => self.beacon,
+                "cw" => c.learners.contains_key("cw"), // created up front iff id.cw
+                _ => c.beacon,
             };
-            let est = self.learners.get(kind).map_or_else(
-                || IdLearner::new(self.learner_cfg.clone()).estimate(now),
+            let est = c.learners.get(kind).map_or_else(
+                || IdLearner::new(c.learner_cfg.clone()).estimate(now),
                 |l| l.estimate(now),
             );
-            let configured = (self.learner_cfg.expected_interval_s > 0.0)
-                .then_some(self.learner_cfg.expected_interval_s);
+            let configured = (c.learner_cfg.expected_interval_s > 0.0)
+                .then_some(c.learner_cfg.expected_interval_s);
             let mut v = json!({
                 "enabled": enabled,
-                "count": self.ids.get(kind).copied().unwrap_or(0),
+                "count": c.ids.get(kind).copied().unwrap_or(0),
                 "last": est.last_id.map(rfc3339),
                 "last_ago_s": est.last_id.map(|t| now - t),
                 "period_s": est.period_s,
@@ -544,7 +717,7 @@ impl Monitor {
             });
             if kind == "cw" {
                 v["last_decode"] =
-                    self.last_cw
+                    c.last_cw
                         .as_ref()
                         .map_or(Value::Null, |(t, text, wpm, pitch, m)| {
                             json!({
@@ -560,25 +733,29 @@ impl Monitor {
         }
         json!({
             "station": self.labels.station,
-            "callsign": self.callsign,
+            "channel": c.name,
+            "callsign": c.callsign,
             "now": rfc3339(now),
             "ids": out,
         })
     }
 
-    /// Snapshot for `/api/v1/status` and the SSE `status` message.
+    /// Snapshot for `/api/v1/status` and the SSE `status` message: today's
+    /// single-channel shape for the first channel, plus `channel` and a
+    /// `channels` array with every channel's summary.
     #[must_use]
     pub fn status(&self, now: f64) -> Value {
-        let on_air = self.open.as_ref().map(|t| {
+        let c = &self.channels[0];
+        let on_air = c.open.as_ref().map(|t| {
             json!({
                 "start": rfc3339(t.start),
                 "dur": now - t.start,
                 "rssi_dbfs": t.rssi,
-                "decoded": t.decoded.as_ref().map(|d| decoded_json(self.mode, d)),
+                "decoded": t.decoded.as_ref().map(|d| decoded_json(c.mode, d)),
                 "cw": t.cw.as_ref().map(|c| &c.0),
             })
         });
-        let ids: BTreeMap<_, _> = self
+        let ids: BTreeMap<_, _> = c
             .estimates(now)
             .into_iter()
             .map(|(k, e)| {
@@ -596,33 +773,37 @@ impl Monitor {
                         "expected_in_s": e.expected_next.map(|x| x - now),
                         "overdue": e.overdue,
                         "late_s": e.late_s,
-                        "count": self.ids.get(k).copied().unwrap_or(0),
+                        "count": c.ids.get(k).copied().unwrap_or(0),
                     }),
                 )
             })
             .collect();
         json!({
             "station": self.labels.station,
+            "channel": c.name,
             "site": self.labels.site,
-            "mode": self.labels.mode,
-            "freq_hz": self.freq_hz,
-            "callsign": self.callsign,
+            "mode": c.labels.mode,
+            "freq_hz": c.freq_hz,
+            "callsign": c.callsign,
             "now": rfc3339(now),
             "uptime_s": now - self.started,
             "sdr": self.sdr,
-            "decoder": { "enabled": self.decoder_enabled, "up": self.decoder_up, "message": self.decoder_message },
+            "decoder": { "enabled": c.decoder_enabled, "up": c.decoder_up, "message": c.decoder_message },
             "on_air": on_air,
-            "last_heard": self.last_heard.map(rfc3339),
-            "last_heard_ago_s": self.last_heard.map(|t| now - t),
+            "last_heard": c.last_heard.map(rfc3339),
+            "last_heard_ago_s": c.last_heard.map(|t| now - t),
             "ids": ids,
-            "transmissions": self.transmissions,
-            "airtime_s": self.airtime_s,
-            "cw_unmatched": self.cw_unmatched,
+            "transmissions": c.transmissions,
+            "airtime_s": c.airtime_s,
+            "cw_unmatched": c.cw_unmatched,
             "groundtruth": self.gt.as_ref().map(|g| g.status(now)),
+            "channels": self.channels.iter().map(|c| c.summary(now)).collect::<Vec<_>>(),
         })
     }
 
-    /// Current metric values.
+    /// Current metric values. Per-channel series carry a `channel` label
+    /// (docs/data-format.md); per-stream ones (`sdr_up`, clipping, lag, gain,
+    /// ground truth) don't.
     #[must_use]
     #[allow(clippy::too_many_lines)] // one flat list of metrics
     pub fn metrics(&self, now: f64) -> Vec<Metric> {
@@ -641,58 +822,16 @@ impl Monitor {
                 b(self.sdr.up),
             ),
             g(
-                "rfwatch_decoder_up",
-                "1 while the digital decoder runs",
-                b(self.decoder_up),
-            ),
-            g(
-                "rfwatch_carrier_active",
-                "1 while a carrier is on the channel",
-                b(self.sdr.carrier),
-            ),
-            g(
-                "rfwatch_carrier_duration_seconds",
-                "Seconds the current carrier has been on, 0 when idle",
-                self.carrier_duration(now),
-            ),
-            g(
                 "rfwatch_stream_lag_seconds",
                 "Wall time minus stream time; rises when samples are dropped",
                 self.sdr.stream_lag_s,
             ),
-            g(
-                "rfwatch_airtime_seconds",
-                "Seconds of carrier heard",
-                self.airtime_s,
-            ),
         ];
-        m.last_mut().expect("just pushed").counter = true;
         if let Some(db) = self.sdr.gain_db {
             m.push(g(
                 "rfwatch_sdr_gain_db",
                 "Tuner gain in use (nearest step the tuner supports; Soapy: driver-reported overall gain)",
                 f64::from(db),
-            ));
-        }
-        if let Some(f) = self.sdr.floor_dbfs {
-            m.push(g(
-                "rfwatch_noise_floor_dbfs",
-                "Channel noise floor",
-                f64::from(f),
-            ));
-        }
-        if let Some(p) = self.sdr.power_dbfs {
-            m.push(g(
-                "rfwatch_channel_power_dbfs",
-                "Channel power, last 10 ms",
-                f64::from(p),
-            ));
-        }
-        if let Some(c) = self.sdr.cfo_hz {
-            m.push(g(
-                "rfwatch_cfo_hz",
-                "Frequency offset of the current carrier",
-                f64::from(c),
             ));
         }
         if self.sdr.samples > 0 {
@@ -702,21 +841,134 @@ impl Monitor {
                 self.sdr.clipped as f64 / (2 * self.sdr.samples) as f64,
             ));
         }
-        if let Some(t) = self.last_heard {
-            m.push(g(
-                "rfwatch_last_heard_timestamp_seconds",
-                "Unix time of the last carrier",
-                t,
-            ));
-        }
-        for kind in ["call", "carrier", "cw_id", "beacon"] {
+        for c in &self.channels {
+            let lc = || vec![("channel", c.name.clone())];
+            let cg = |name, help, value: f64| Metric {
+                name,
+                help,
+                counter: false,
+                labels: lc(),
+                value,
+            };
             m.push(Metric {
-                name: "rfwatch_transmissions",
-                help: "Transmissions heard, by kind",
-                counter: true,
-                labels: vec![("kind", kind.to_string())],
-                value: self.transmissions.get(kind).copied().unwrap_or(0) as f64,
+                labels: vec![
+                    ("channel", c.name.clone()),
+                    ("freq_hz", c.freq_hz.to_string()),
+                    ("mode", c.mode.as_str().to_string()),
+                ],
+                ..g(
+                    "rfwatch_channel_info",
+                    "One series per configured channel (value 1)",
+                    1.0,
+                )
             });
+            // Only channels that run a decoder (docs/multichannel.md section 5), so an FM
+            // channel next to a digital one never looks like a decoder that is down.
+            if c.decoder_enabled {
+                m.push(cg(
+                    "rfwatch_decoder_up",
+                    "1 while the digital decoder runs",
+                    b(c.decoder_up),
+                ));
+            }
+            m.push(cg(
+                "rfwatch_carrier_active",
+                "1 while a carrier is on the channel",
+                b(c.rx.carrier),
+            ));
+            m.push(cg(
+                "rfwatch_carrier_duration_seconds",
+                "Seconds the current carrier has been on, 0 when idle",
+                c.carrier_duration(now),
+            ));
+            m.push(Metric {
+                counter: true,
+                ..cg(
+                    "rfwatch_airtime_seconds",
+                    "Seconds of carrier heard",
+                    c.airtime_s,
+                )
+            });
+            if let Some(f) = c.rx.floor_dbfs {
+                m.push(cg(
+                    "rfwatch_noise_floor_dbfs",
+                    "Channel noise floor",
+                    f64::from(f),
+                ));
+            }
+            if let Some(p) = c.rx.power_dbfs {
+                m.push(cg(
+                    "rfwatch_channel_power_dbfs",
+                    "Channel power, last 10 ms",
+                    f64::from(p),
+                ));
+            }
+            if let Some(v) = c.rx.cfo_hz {
+                m.push(cg(
+                    "rfwatch_cfo_hz",
+                    "Frequency offset of the current carrier",
+                    f64::from(v),
+                ));
+            }
+            if let Some(t) = c.last_heard {
+                m.push(cg(
+                    "rfwatch_last_heard_timestamp_seconds",
+                    "Unix time of the last carrier",
+                    t,
+                ));
+            }
+            for kind in ["call", "carrier", "cw_id", "beacon"] {
+                m.push(Metric {
+                    name: "rfwatch_transmissions",
+                    help: "Transmissions heard, by kind",
+                    counter: true,
+                    labels: vec![("channel", c.name.clone()), ("kind", kind.to_string())],
+                    value: c.transmissions.get(kind).copied().unwrap_or(0) as f64,
+                });
+            }
+            for (kind, e) in c.estimates(now) {
+                let l = || vec![("channel", c.name.clone()), ("id_kind", kind.to_string())];
+                let mut push = |name, help, value: f64| {
+                    m.push(Metric {
+                        name,
+                        help,
+                        counter: false,
+                        labels: l(),
+                        value,
+                    });
+                };
+                push(
+                    "rfwatch_id_overdue",
+                    "1 when the station ID is overdue",
+                    b(e.overdue),
+                );
+                push(
+                    "rfwatch_id_confidence",
+                    "Confidence in the learned ID period (0-1)",
+                    e.confidence,
+                );
+                if let Some(t) = e.last_id {
+                    push(
+                        "rfwatch_id_last_timestamp_seconds",
+                        "Unix time of the last ID",
+                        t,
+                    );
+                }
+                if let Some(t) = e.expected_next {
+                    push(
+                        "rfwatch_id_expected_next_timestamp_seconds",
+                        "Unix time the next ID is due",
+                        t,
+                    );
+                }
+                if let Some(p) = e.period_s {
+                    push(
+                        "rfwatch_id_period_seconds",
+                        "ID period in force (configured or learned)",
+                        p,
+                    );
+                }
+            }
         }
         if let Some(gt) = &self.gt {
             m.push(g(
@@ -746,53 +998,11 @@ impl Monitor {
                 ));
             }
         }
-        for (kind, e) in self.estimates(now) {
-            let l = || vec![("id_kind", kind.to_string())];
-            let mut push = |name, help, value: f64| {
-                m.push(Metric {
-                    name,
-                    help,
-                    counter: false,
-                    labels: l(),
-                    value,
-                });
-            };
-            push(
-                "rfwatch_id_overdue",
-                "1 when the station ID is overdue",
-                b(e.overdue),
-            );
-            push(
-                "rfwatch_id_confidence",
-                "Confidence in the learned ID period (0-1)",
-                e.confidence,
-            );
-            if let Some(t) = e.last_id {
-                push(
-                    "rfwatch_id_last_timestamp_seconds",
-                    "Unix time of the last ID",
-                    t,
-                );
-            }
-            if let Some(t) = e.expected_next {
-                push(
-                    "rfwatch_id_expected_next_timestamp_seconds",
-                    "Unix time the next ID is due",
-                    t,
-                );
-            }
-            if let Some(p) = e.period_s {
-                push(
-                    "rfwatch_id_period_seconds",
-                    "ID period in force (configured or learned)",
-                    p,
-                );
-            }
-        }
         m
     }
 
-    /// Prometheus text exposition.
+    /// Prometheus text exposition. Series of one metric are grouped under one
+    /// `# HELP`/`# TYPE` header (several channels interleave them otherwise).
     #[must_use]
     pub fn prometheus(&self, now: f64) -> String {
         let mut out = String::new();
@@ -801,7 +1011,16 @@ impl Monitor {
             ("station", self.labels.station.clone()),
             ("site", self.labels.site.clone()),
         ];
-        for m in self.metrics(now) {
+        let mut metrics = self.metrics(now);
+        // Stable: keeps first-seen order of names and series order within a name.
+        let mut order: Vec<&'static str> = Vec::new();
+        for x in &metrics {
+            if !order.contains(&x.name) {
+                order.push(x.name);
+            }
+        }
+        metrics.sort_by_key(|x| order.iter().position(|n| *n == x.name));
+        for m in metrics {
             let name = if m.counter {
                 format!("{}_total", m.name)
             } else {
@@ -916,9 +1135,12 @@ mod tests {
                 .contains("rfwatch_groundtruth_up{station=\"t\",site=\"home\"} 0")
         );
         m.on_groundtruth(GtMsg::Up, 1000.0);
-        m.on_rx(start(10.0), 1000.0, 1010.0);
+        m.on_rx(0, start(10.0), 1000.0, 1010.0);
         // 7 s: a carrier, not a beacon.
-        assert_eq!(names(&m.on_rx(end(10.0, 17.0), 1000.0, 1017.0)), ["rf_end"]);
+        assert_eq!(
+            names(&m.on_rx(0, end(10.0, 17.0), 1000.0, 1017.0)),
+            ["rf_end"]
+        );
         assert_eq!(m.tick(1020.9), Vec::<Event>::new());
         let out = m.tick(1021.0);
         assert_eq!(names(&out), ["gt_unexpected"]);
@@ -947,7 +1169,10 @@ mod tests {
     #[test]
     fn carrier_with_decode_during_it() {
         let mut m = Monitor::new(&cfg("dmr", true), 0.0);
-        assert_eq!(names(&m.on_rx(start(10.0), 1000.0, 1010.0)), ["rf_start"]);
+        assert_eq!(
+            names(&m.on_rx(0, start(10.0), 1000.0, 1010.0)),
+            ["rf_start"]
+        );
         let d = Decoded {
             src_id: Some(3_192_577),
             dst_id: Some(9990),
@@ -955,8 +1180,8 @@ mod tests {
             cc: Some(1),
             ..Decoded::default()
         };
-        assert_eq!(m.on_decoded(d, 1011.0), Vec::<Event>::new());
-        let out = m.on_rx(end(10.0, 14.0), 1000.0, 1014.0);
+        assert_eq!(m.on_decoded(0, d, 1011.0), Vec::<Event>::new());
+        let out = m.on_rx(0, end(10.0, 14.0), 1000.0, 1014.0);
         assert_eq!(names(&out), ["rf_end"]);
         let f = &out[0].fields;
         assert_eq!(f["kind"], "call");
@@ -969,9 +1194,9 @@ mod tests {
     #[test]
     fn late_decode_is_merged_or_times_out() {
         let mut m = Monitor::new(&cfg("dstar", true), 0.0);
-        m.on_rx(start(0.0), 0.0, 0.0);
+        m.on_rx(0, start(0.0), 0.0, 0.0);
         assert_eq!(
-            m.on_rx(end(0.0, 3.0), 0.0, 3.0),
+            m.on_rx(0, end(0.0, 3.0), 0.0, 3.0),
             Vec::<Event>::new(),
             "waits for the decoder"
         );
@@ -980,12 +1205,12 @@ mod tests {
             dst: Some("CQCQCQ".into()),
             ..Decoded::default()
         };
-        let out = m.on_decoded(d, 3.5);
+        let out = m.on_decoded(0, d, 3.5);
         assert_eq!(out[0].fields["my"], "K1ORY /ID52");
         assert_eq!(out[0].fields["ur"], "CQCQCQ");
 
-        m.on_rx(start(10.0), 0.0, 10.0);
-        assert_eq!(m.on_rx(end(10.0, 11.0), 0.0, 11.0), Vec::<Event>::new());
+        m.on_rx(0, start(10.0), 0.0, 10.0);
+        assert_eq!(m.on_rx(0, end(10.0, 11.0), 0.0, 11.0), Vec::<Event>::new());
         assert_eq!(m.tick(12.0), Vec::<Event>::new());
         let out = m.tick(11.0 + DECODE_WAIT_S);
         assert_eq!(out[0].fields["kind"], "carrier");
@@ -996,11 +1221,12 @@ mod tests {
         let mut m = Monitor::new(&cfg("dmr", false), 0.0);
         for i in 0..8 {
             let t = 600.0 * f64::from(i);
-            m.on_rx(start(t), 0.0, t);
-            let out = m.on_rx(end(t, t + 3.0), 0.0, t + 3.0);
+            m.on_rx(0, start(t), 0.0, t);
+            let out = m.on_rx(0, end(t, t + 3.0), 0.0, t + 3.0);
             assert_eq!(out[0].fields["kind"], "beacon");
-            m.on_rx(start(t + 100.0), 0.0, t + 100.0);
+            m.on_rx(0, start(t + 100.0), 0.0, t + 100.0);
             let cw = m.on_rx(
+                0,
                 RxEvent::CwId {
                     t_s: t + 100.3,
                     dur_s: 2.0,
@@ -1012,7 +1238,7 @@ mod tests {
                 t + 103.0,
             );
             assert_eq!(cw[0].fields["match"], true);
-            let out = m.on_rx(end(t + 100.0, t + 103.0), 0.0, t + 103.0);
+            let out = m.on_rx(0, end(t + 100.0, t + 103.0), 0.0, t + 103.0);
             assert_eq!(out[0].fields["kind"], "cw_id");
         }
         let est = m.estimates(4_300.0);
@@ -1025,11 +1251,13 @@ mod tests {
         assert_eq!(status["ids"]["cw"]["overdue"], true);
         let prom = m.prometheus(5_000.0);
         assert!(
-            prom.contains("rfwatch_id_overdue{station=\"t\",site=\"default\",id_kind=\"cw\"} 1"),
+            prom.contains(
+                "rfwatch_id_overdue{station=\"t\",site=\"default\",channel=\"t\",id_kind=\"cw\"} 1"
+            ),
             "{prom}"
         );
         assert!(prom.contains(
-            "rfwatch_transmissions_total{station=\"t\",site=\"default\",kind=\"beacon\"} 8"
+            "rfwatch_transmissions_total{station=\"t\",site=\"default\",channel=\"t\",kind=\"beacon\"} 8"
         ));
         assert_eq!(
             prom.matches("# TYPE rfwatch_transmissions_total counter")
@@ -1042,6 +1270,7 @@ mod tests {
     fn unmatched_cw_does_not_count_as_id() {
         let mut m = Monitor::new(&cfg("fm", false), 0.0);
         let out = m.on_rx(
+            0,
             RxEvent::CwId {
                 t_s: 1.0,
                 dur_s: 2.0,
@@ -1054,10 +1283,12 @@ mod tests {
         );
         assert_eq!(out[0].fields["match"], false);
         assert_eq!(m.estimates(3.0)["cw"].last_id, None);
-        assert!(m.cw_matches("DE NZ0P") && m.cw_matches("NZ0P/R") && !m.cw_matches("NZ0PX"));
+        let c = &m.channels[0];
+        assert!(c.cw_matches("DE NZ0P") && c.cw_matches("NZ0P/R") && !c.cw_matches("NZ0PX"));
         // Plausible but unmatched CW on a carrier keeps kind cw_id, flagged cw_match=false.
-        m.on_rx(start(10.0), 0.0, 10.0);
+        m.on_rx(0, start(10.0), 0.0, 10.0);
         m.on_rx(
+            0,
             RxEvent::CwId {
                 t_s: 10.3,
                 dur_s: 2.0,
@@ -1068,7 +1299,7 @@ mod tests {
             0.0,
             12.3,
         );
-        let out = m.on_rx(end(10.0, 12.6), 0.0, 12.6);
+        let out = m.on_rx(0, end(10.0, 12.6), 0.0, 12.6);
         assert_eq!(out[0].fields["kind"], "cw_id");
         assert_eq!(out[0].fields["cw_match"], false);
     }
@@ -1077,8 +1308,9 @@ mod tests {
     fn rejected_cw_is_neither_event_nor_kind() {
         // The real-RF DMR case: 33 s of voice, decoded as "E E" at 120 wpm.
         let mut m = Monitor::new(&cfg("dmr", false), 0.0);
-        m.on_rx(start(0.0), 0.0, 0.0);
+        m.on_rx(0, start(0.0), 0.0, 0.0);
         let out = m.on_rx(
+            0,
             RxEvent::CwRejected {
                 t_s: 20.0,
                 text: "E E".into(),
@@ -1090,7 +1322,7 @@ mod tests {
             21.0,
         );
         assert!(out.is_empty(), "{out:?}");
-        let out = m.on_rx(end(0.0, 33.2), 0.0, 33.2);
+        let out = m.on_rx(0, end(0.0, 33.2), 0.0, 33.2);
         assert_eq!(out[0].fields["kind"], "carrier");
         assert!(!out[0].fields.contains_key("cw_text"), "{:?}", out[0]);
         assert_eq!(m.status(34.0)["cw_unmatched"], 0);
@@ -1100,8 +1332,14 @@ mod tests {
     fn signal_history_is_sampled_once_per_second() {
         let mut m = Monitor::new(&cfg("dmr", false), 0.0);
         m.sample_signal(0.0); // no data yet
-        m.sdr.power_dbfs = Some(-60.0);
-        m.sdr.floor_dbfs = Some(-62.0);
+        m.apply_rx_stats(
+            0,
+            &RxStats {
+                power_dbfs: -60.0,
+                floor_dbfs: Some(-62.0),
+                ..RxStats::default()
+            },
+        );
         for i in 0..1000 {
             m.sample_signal(f64::from(i) * 0.5);
         }
@@ -1123,14 +1361,13 @@ mod tests {
     fn carrier_duration_gauge_rises_and_resets() {
         let mut m = Monitor::new(&cfg("fm", false), 0.0);
         assert_eq!(gauge(&m, 5.0), 0.0);
-        m.on_rx(start(10.0), 0.0, 10.0);
+        m.on_rx(0, start(10.0), 0.0, 10.0);
         assert_eq!(gauge(&m, 70.0), 60.0);
         assert_eq!(gauge(&m, 200.0), 190.0);
-        assert!(
-            m.prometheus(200.0)
-                .contains("rfwatch_carrier_duration_seconds{station=\"t\",site=\"default\"} 190")
-        );
-        m.on_rx(end(10.0, 200.0), 0.0, 200.0);
+        assert!(m.prometheus(200.0).contains(
+            "rfwatch_carrier_duration_seconds{station=\"t\",site=\"default\",channel=\"t\"} 190"
+        ));
+        m.on_rx(0, end(10.0, 200.0), 0.0, 200.0);
         assert_eq!(gauge(&m, 201.0), 0.0);
         // Stuck carrier shows up in history as a long undecoded carrier.
         let q = HistoryQuery::parse(
@@ -1155,11 +1392,12 @@ mod tests {
         assert!(empty["ids"]["beacon"].get("last_decode").is_none());
         for i in 0..3 {
             let t = 600.0 * f64::from(i);
-            m.on_rx(start(t), 0.0, t);
-            m.on_rx(end(t, t + 3.0), 0.0, t + 3.0);
+            m.on_rx(0, start(t), 0.0, t);
+            m.on_rx(0, end(t, t + 3.0), 0.0, t + 3.0);
         }
-        m.on_rx(start(1300.0), 0.0, 1300.0);
+        m.on_rx(0, start(1300.0), 0.0, 1300.0);
         m.on_rx(
+            0,
             RxEvent::CwId {
                 t_s: 1300.5,
                 dur_s: 2.0,
@@ -1170,7 +1408,7 @@ mod tests {
             0.0,
             1302.5,
         );
-        m.on_rx(end(1300.0, 1303.0), 0.0, 1303.0);
+        m.on_rx(0, end(1300.0, 1303.0), 0.0, 1303.0);
         let v = m.ids(1310.0);
         let b = &v["ids"]["beacon"];
         assert_eq!(b["count"], 3);
@@ -1209,6 +1447,7 @@ mod tests {
     fn decode_without_carrier_is_a_call() {
         let mut m = Monitor::new(&cfg("ysf", true), 0.0);
         let out = m.on_decoded(
+            0,
             Decoded {
                 src: Some("NZ0P".into()),
                 ..Decoded::default()
@@ -1218,6 +1457,7 @@ mod tests {
         assert_eq!(names(&out), ["call"]);
         assert_eq!(out[0].fields["src"], "NZ0P");
         let upd = m.on_decoded(
+            0,
             Decoded {
                 src: Some("NZ0P".into()),
                 update: true,
@@ -1226,5 +1466,163 @@ mod tests {
             6.0,
         );
         assert_eq!(upd, Vec::<Event>::new());
+    }
+
+    fn bed() -> Config {
+        let text = "[station]\nname = \"ferro-bed\"\ncallsign = \"NZ0P\"\n[sdr]\ncenter_hz = 438_550_000\nsample_rate = 2_400_000\n\
+                    [[channel]]\nname = \"ferro-pi5\"\nfreq_hz = 438_650_000\nmode = \"dmr\"\n\
+                    [[channel]]\nname = \"ferro-2w\"\nfreq_hz = 438_750_000\nmode = \"ysf\"\ncallsign = \"N0CALL\"\n[channel.id]\nexpected_interval_s = 900\n";
+        Config::from_parts(text, &Map::new()).unwrap()
+    }
+
+    fn cw(t: f64, text: &str) -> RxEvent {
+        RxEvent::CwId {
+            t_s: t,
+            dur_s: 2.0,
+            text: text.into(),
+            wpm: 20.0,
+            pitch_hz: 800.0,
+        }
+    }
+
+    #[test]
+    fn single_channel_events_carry_the_station_name() {
+        let mut m = Monitor::new(&cfg("dmr", false), 0.0);
+        let out = m.on_rx(0, start(1.0), 0.0, 1.0);
+        assert_eq!(out[0].channel.as_deref(), Some("t"));
+        let v: Value = serde_json::from_str(&out[0].json_line()).unwrap();
+        assert_eq!(v["channel"], "t");
+        assert_eq!(v["mode"], "dmr");
+        let st: Value = serde_json::from_str(&m.stats_event(2.0).json_line()).unwrap();
+        assert!(st.get("channel").is_none(), "stats is per stream");
+        assert_eq!(
+            st["transmissions"], 0,
+            "single channel keeps the top-level fields"
+        );
+        assert_eq!(st["channels"]["t"]["transmissions"], 0);
+        assert_eq!(m.status(2.0)["channel"], "t");
+        assert_eq!(m.status(2.0)["channels"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn channels_keep_their_own_carriers_decodes_and_ids() {
+        let mut m = Monitor::new(&bed(), 0.0);
+        // Both on air at once; a decode on ferro-2w must not land on ferro-pi5's carrier.
+        assert_eq!(names(&m.on_rx(0, start(10.0), 0.0, 10.0)), ["rf_start"]);
+        assert_eq!(names(&m.on_rx(1, start(10.5), 0.0, 10.5)), ["rf_start"]);
+        let d = Decoded {
+            src: Some("NZ0P".into()),
+            ..Decoded::default()
+        };
+        assert_eq!(m.on_decoded(1, d, 11.0), Vec::<Event>::new());
+        // ferro-pi5's 7 s carrier waits for its own decoder, ferro-2w's is a call at once.
+        assert_eq!(m.on_rx(0, end(10.0, 17.0), 0.0, 14.0), Vec::<Event>::new());
+        let out = m.on_rx(1, end(10.5, 14.0), 0.0, 14.0);
+        assert_eq!(out[0].channel.as_deref(), Some("ferro-2w"));
+        assert_eq!(out[0].mode, "ysf");
+        assert_eq!(out[0].fields["kind"], "call");
+        assert_eq!(out[0].fields["freq_hz"], 438_750_000);
+        let out = m.tick(14.0 + DECODE_WAIT_S);
+        assert_eq!(names(&out), ["rf_end"], "{out:?}");
+        assert_eq!(out[0].channel.as_deref(), Some("ferro-pi5"));
+        assert_eq!(out[0].fields["kind"], "carrier");
+        assert_eq!(m.history_len(), 2);
+        // Per-channel callsigns: NZ0P matches ferro-pi5 only, N0CALL ferro-2w only.
+        assert_eq!(
+            m.on_rx(0, cw(20.0, "NZ0P"), 0.0, 22.0)[0].fields["match"],
+            true
+        );
+        assert_eq!(
+            m.on_rx(1, cw(20.0, "NZ0P"), 0.0, 22.0)[0].fields["match"],
+            false
+        );
+        let out = m.on_rx(1, cw(30.0, "N0CALL"), 0.0, 32.0);
+        assert_eq!(
+            (out[0].event.as_str(), out[0].channel.as_deref()),
+            ("cw_id", Some("ferro-2w"))
+        );
+        assert_eq!(out[0].fields["match"], true);
+        // Learners are per channel; ferro-2w has its own configured interval.
+        let e0 = m.channels[0].estimates(40.0);
+        let e1 = m.channels[1].estimates(40.0);
+        assert_eq!(e0["cw"].last_id, Some(20.0));
+        assert_eq!(e1["cw"].last_id, Some(30.0));
+        assert_eq!(e1["cw"].period_s, Some(900.0));
+        let late = m.tick(30.0 + 900.0 + 10_000.0);
+        assert!(names(&late).contains(&"id_overdue"));
+        assert!(
+            late.iter()
+                .filter(|e| e.event == "id_overdue")
+                .any(|e| e.channel.as_deref() == Some("ferro-2w"))
+        );
+        // Stats: per-stream at the top, per-channel under `channels`.
+        let st: Value = serde_json::from_str(&m.stats_event(50.0).json_line()).unwrap();
+        assert!(st.get("transmissions").is_none() && st.get("channel").is_none());
+        assert_eq!(st["mode"], "mixed");
+        assert_eq!(st["channels"]["ferro-pi5"]["transmissions"], 1);
+        assert_eq!(st["channels"]["ferro-2w"]["transmissions"], 1);
+        let status = m.status(50.0);
+        assert_eq!(status["channel"], "ferro-pi5");
+        assert_eq!(status["channels"][1]["name"], "ferro-2w");
+        assert_eq!(status["channels"][1]["offset_hz"], 200_000);
+    }
+
+    #[test]
+    fn per_channel_metrics_carry_a_channel_label() {
+        let mut m = Monitor::new(&bed(), 0.0);
+        m.sdr.samples = 1000;
+        for ch in 0..2 {
+            m.apply_rx_stats(
+                ch,
+                &RxStats {
+                    power_dbfs: -60.0 - ch as f32,
+                    floor_dbfs: Some(-70.0),
+                    ..RxStats::default()
+                },
+            );
+        }
+        m.on_rx(1, cw(5.0, "N0CALL"), 0.0, 7.0);
+        let p = m.prometheus(10.0);
+        for line in [
+            "rfwatch_sdr_up{station=\"ferro-bed\",site=\"default\"} 0",
+            "rfwatch_adc_clip_ratio{station=\"ferro-bed\",site=\"default\"} 0",
+            "rfwatch_channel_info{station=\"ferro-bed\",site=\"default\",channel=\"ferro-2w\",freq_hz=\"438750000\",mode=\"ysf\"} 1",
+            "rfwatch_channel_power_dbfs{station=\"ferro-bed\",site=\"default\",channel=\"ferro-pi5\"} -60",
+            "rfwatch_channel_power_dbfs{station=\"ferro-bed\",site=\"default\",channel=\"ferro-2w\"} -61",
+            "rfwatch_decoder_up{station=\"ferro-bed\",site=\"default\",channel=\"ferro-pi5\"} 0",
+            "rfwatch_decoder_up{station=\"ferro-bed\",site=\"default\",channel=\"ferro-2w\"} 0",
+            "rfwatch_transmissions_total{station=\"ferro-bed\",site=\"default\",channel=\"ferro-2w\",kind=\"cw_id\"} 0",
+            "rfwatch_id_last_timestamp_seconds{station=\"ferro-bed\",site=\"default\",channel=\"ferro-2w\",id_kind=\"cw\"} 5",
+            "rfwatch_airtime_seconds_total{station=\"ferro-bed\",site=\"default\",channel=\"ferro-pi5\"} 0",
+        ] {
+            assert!(p.contains(line), "missing {line}\n{p}");
+        }
+        // Each metric's series sit together under one HELP/TYPE header.
+        let mut names_in_order: Vec<&str> = Vec::new();
+        for l in p.lines().filter(|l| !l.starts_with('#')) {
+            let n = l.split('{').next().unwrap();
+            if names_in_order.last() != Some(&n) {
+                assert!(!names_in_order.contains(&n), "{n} is split\n{p}");
+                names_in_order.push(n);
+            }
+        }
+        assert_eq!(
+            p.matches("# TYPE rfwatch_channel_power_dbfs gauge").count(),
+            1
+        );
+        // A channel without a decoder has no decoder_up series.
+        let fm = Monitor::new(&cfg("fm", true), 0.0);
+        assert!(!fm.prometheus(0.0).contains("rfwatch_decoder_up"));
+        let dmr = Monitor::new(&cfg("dmr", true), 0.0);
+        assert!(
+            dmr.prometheus(0.0)
+                .contains("rfwatch_decoder_up{station=\"t\",site=\"default\",channel=\"t\"} 0")
+        );
+        // Stream metrics have no channel label.
+        assert!(
+            p.lines()
+                .filter(|l| l.starts_with("rfwatch_sdr_up") || l.starts_with("rfwatch_stream_lag"))
+                .all(|l| !l.contains("channel="))
+        );
     }
 }

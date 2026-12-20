@@ -1,4 +1,5 @@
-//! RFWatch: receive-only over-the-air monitor for one repeater or hotspot channel.
+//! RFWatch: receive-only over-the-air monitor for repeater and hotspot channels
+//! (one or several per SDR).
 
 mod decoder;
 mod event;
@@ -48,13 +49,14 @@ enum Cmd {
         #[arg(long)]
         exit_at_eof: bool,
     },
-    /// Validate the configuration and print it as TOML.
+    /// Validate the configuration and print it as TOML (channels as a `[[channel]]`
+    /// list), followed by the channel plan and any warnings as `#` comments.
     CheckConfig,
     /// Print the `rtl_tcp` arguments for this config, one per line (used by the container).
     RtlTcpArgs,
     /// Print the `rfwatch-soapy-rx` arguments for this config, one per line.
     SoapyArgs,
-    /// Write a synthetic hotspot recording (cu8) for this config's channel: a CW ID
+    /// Write a synthetic hotspot recording (cu8) for this config's channel(s): a CW ID
     /// every `--id-every` seconds and a carrier between every other pair. For demos and tests.
     Synth {
         #[arg(long)]
@@ -68,7 +70,7 @@ enum Cmd {
         id_every: f64,
         /// Multi-channel recording (repeatable): `FREQ_HZ[,CALLSIGN[,CFO_HZ[,ID_EVERY_S[,FIRST_S]]]]`,
         /// tuned to `sdr.center_hz`. Defaults: station callsign, 180 Hz, `--id-every`,
-        /// first ID staggered by 1.5 s per channel. Without it, the config's single channel.
+        /// first ID staggered by 1.5 s per channel. Without it, the config's channel(s).
         #[arg(long = "channel", value_name = "SPEC")]
         channels: Vec<rfwatch_dsp::synth::ChannelSpec>,
     },
@@ -91,6 +93,7 @@ fn main() -> anyhow::Result<()> {
                 "{}",
                 toml::to_string_pretty(&cfg).unwrap_or_else(|_| format!("{cfg:#?}"))
             );
+            print!("{}", plan_text(&cfg));
             Ok(())
         }
         Cmd::RtlTcpArgs => {
@@ -149,10 +152,30 @@ fn write_synth(
         &cfg.station.callsign
     };
     let centre = cfg.sdr.center_hz as f64;
+    // A [[channel]] list without --channel: one hotspot per configured channel.
+    let from_cfg: Vec<rfwatch_dsp::synth::ChannelSpec> =
+        if channels.is_empty() && cfg.channels.len() > 1 {
+            (0..cfg.channels.len())
+                .map(|i| rfwatch_dsp::synth::ChannelSpec {
+                    freq_hz: cfg.channels[i].freq_hz,
+                    callsign: Some(cfg.channel_callsign(i)).filter(|c| !c.is_empty()),
+                    cfo_hz: None,
+                    id_every_s: None,
+                    first_s: None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let channels = if from_cfg.is_empty() {
+        channels
+    } else {
+        &from_cfg
+    };
     let synth = if channels.is_empty() {
         let s = Synth::hotspot(
             cfg.sdr.sample_rate,
-            cfg.channel.freq_hz as f64 - centre,
+            cfg.channel().freq_hz as f64 - centre,
             seconds,
             id_every,
             call,
@@ -219,16 +242,53 @@ fn write_synth(
     Ok(())
 }
 
-fn receiver_config(cfg: &Config) -> ReceiverConfig {
-    ReceiverConfig {
-        sample_rate: cfg.sdr.sample_rate,
-        offset_hz: cfg.channel.freq_hz as f64 - cfg.sdr.center_hz as f64,
-        bandwidth_hz: cfg.channel.bandwidth_hz,
-        squelch_db: cfg.channel.squelch_db,
-        hang_ms: cfg.channel.hang_ms,
-        cw: cfg.id.cw,
-        cw_pitch_hz: (cfg.id.cw_pitch_hz > 0).then_some(cfg.id.cw_pitch_hz as f32),
+/// One receiver per configured channel, in config order.
+fn receiver_configs(cfg: &Config) -> Vec<ReceiverConfig> {
+    (0..cfg.channels.len())
+        .map(|i| {
+            let c = &cfg.channels[i];
+            let id = cfg.channel_id(i);
+            ReceiverConfig {
+                sample_rate: cfg.sdr.sample_rate,
+                offset_hz: c.freq_hz as f64 - cfg.sdr.center_hz as f64,
+                bandwidth_hz: c.bandwidth_hz,
+                squelch_db: c.squelch_db,
+                hang_ms: c.hang_ms,
+                cw: id.cw,
+                cw_pitch_hz: (id.cw_pitch_hz > 0).then_some(id.cw_pitch_hz as f32),
+            }
+        })
+        .collect()
+}
+
+/// The channel plan and warnings as TOML comments (for `check-config`).
+fn plan_text(cfg: &Config) -> String {
+    use std::fmt::Write as _;
+    let mut s = format!(
+        "# Channel plan: centre {} Hz, {} S/s, usable +-{:.0} Hz\n",
+        cfg.sdr.center_hz,
+        cfg.sdr.sample_rate,
+        rfwatch_config::USABLE_SPAN * f64::from(cfg.sdr.sample_rate)
+    );
+    for r in cfg.plan() {
+        let _ = writeln!(
+            s,
+            "#   {:<12} {:>11} Hz {:<5} offset {:>+8} Hz, edge margin {:>7} Hz, nearest {}, decoder {}",
+            r.name,
+            r.freq_hz,
+            r.mode.as_str(),
+            r.offset_hz,
+            r.edge_margin_hz,
+            r.neighbour_hz
+                .map_or_else(|| "-".to_string(), |d| format!("{d} Hz")),
+            r.ports
+                .map_or_else(|| "none".to_string(), |(p, a)| format!("pcm {p} api {a}")),
+        );
     }
+    for w in cfg.warnings() {
+        let _ = writeln!(s, "# warning: {w}");
+    }
+    s
 }
 
 /// Start the SDR source task.
@@ -272,13 +332,13 @@ fn spawn_source(
     }
 }
 
-fn apply_stats(m: &mut Monitor, cfg: &Config, s: &rfwatch_dsp::RxStats, t0: f64, now: f64) {
+fn apply_stats(m: &mut Monitor, cfg: &Config, stats: &[rfwatch_dsp::RxStats], t0: f64, now: f64) {
+    let Some(s) = stats.first() else { return };
     m.sdr.samples = s.samples;
     m.sdr.clipped = s.clipped;
-    m.sdr.floor_dbfs = s.floor_dbfs;
-    m.sdr.power_dbfs = Some(s.power_dbfs);
-    m.sdr.carrier = s.carrier;
-    m.sdr.cfo_hz = s.cfo_hz;
+    for (i, c) in stats.iter().enumerate() {
+        m.apply_rx_stats(i, c);
+    }
     m.sdr.last_data = Some(now);
     m.sample_signal(now);
     let paced = cfg.sdr.source == SourceKind::RtlTcp || cfg.sdr.realtime;
@@ -327,19 +387,17 @@ fn source_state(m: &mut Monitor, s: &SourceState, now: f64) -> Vec<Event> {
     vec![m.stats_event(now).with("change", name)]
 }
 
-fn decoder_msg(m: &mut Monitor, msg: DecoderMsg, now: f64) -> Vec<Event> {
+fn decoder_msg(m: &mut Monitor, ch: usize, msg: DecoderMsg, now: f64) -> Vec<Event> {
     match msg {
         DecoderMsg::Up => {
-            m.decoder_up = true;
-            m.decoder_message = None;
+            m.set_decoder(ch, None);
             Vec::new()
         }
         DecoderMsg::Down(s) => {
-            m.decoder_up = false;
-            m.decoder_message = Some(s);
+            m.set_decoder(ch, Some(s));
             Vec::new()
         }
-        DecoderMsg::Call(d) => m.on_decoded(d, now),
+        DecoderMsg::Call(d) => m.on_decoded(ch, d, now),
     }
 }
 
@@ -356,25 +414,48 @@ async fn run(cfg: Config, exit_at_eof: bool) -> anyhow::Result<()> {
     let counters = Arc::new(source::SourceCounters::default());
     spawn_source(&cfg, chunk_tx, state_tx, &counters);
 
-    let decoder_on = cfg.decoder.enabled && cfg.channel.mode.dsd_neo_flag().is_some();
-    let rx_cfg = receiver_config(&cfg);
+    for w in cfg.warnings() {
+        tracing::warn!(%w, "channel plan");
+    }
+    let rx_cfgs = receiver_configs(&cfg);
+    let decoders: Vec<usize> = (0..cfg.channels.len())
+        .filter(|&i| cfg.decoder_on(i))
+        .collect();
+    let pcm_ports: Vec<Option<u16>> = (0..cfg.channels.len())
+        .map(|i| {
+            cfg.decoder_on(i)
+                .then(|| cfg.decoder_ports(i).map(|(pcm, _)| pcm))
+                .flatten()
+        })
+        .collect();
     let (pipe_tx, mut pipe_rx) = mpsc::unbounded_channel::<PipeMsg>();
-    let pcm_port = decoder_on.then_some(cfg.decoder.pcm_port);
     std::thread::Builder::new()
         .name("dsp".into())
-        .spawn(move || pipeline::run(&rx_cfg, pcm_port, chunk_rx, &pipe_tx))?;
+        .spawn(move || pipeline::run(&rx_cfgs, &pcm_ports, chunk_rx, &pipe_tx))?;
 
-    let (dec_tx, mut dec_rx) = mpsc::channel::<DecoderMsg>(256);
-    if decoder_on {
+    // One supervised DSD-neo per digital channel; messages tagged with the channel index.
+    let (dec_tx, mut dec_rx) = mpsc::channel::<(usize, DecoderMsg)>(256);
+    for &i in &decoders {
+        let (tx, mut rx) = mpsc::channel::<DecoderMsg>(256);
+        let api_port = cfg
+            .decoder_ports(i)
+            .map_or(cfg.decoder.api_port, |(_, api)| api);
         tokio::spawn(decoder::run(
             cfg.decoder.path.clone(),
-            cfg.dsd_neo_args(),
-            cfg.decoder.api_port,
-            dec_tx,
+            cfg.dsd_neo_args(i),
+            api_port,
+            tx,
         ));
-    } else {
-        drop(dec_tx);
+        let fwd = dec_tx.clone();
+        tokio::spawn(async move {
+            while let Some(m) = rx.recv().await {
+                if fwd.send((i, m)).await.is_err() {
+                    break;
+                }
+            }
+        });
     }
+    drop(dec_tx);
 
     if !cfg.export.otlp_endpoint.is_empty() {
         tokio::spawn(export::run_otlp(
@@ -400,7 +481,7 @@ async fn run(cfg: Config, exit_at_eof: bool) -> anyhow::Result<()> {
         cfg.export.prometheus,
     );
     let listener = tokio::net::TcpListener::bind(&cfg.web.listen).await?;
-    tracing::info!(listen = %cfg.web.listen, station = %cfg.station.name, "web UI and API up");
+    tracing::info!(listen = %cfg.web.listen, station = %cfg.station.name, channels = cfg.channels.len(), "web UI and API up");
     let server = axum::serve(listener, web::router(app)).with_graceful_shutdown(shutdown_signal());
     let server = tokio::spawn(async move { server.await });
 
@@ -422,7 +503,7 @@ async fn run(cfg: Config, exit_at_eof: bool) -> anyhow::Result<()> {
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     let mut stats_tick = tokio::time::interval(Duration::from_secs(600));
     let mut eof_at: Option<f64> = None;
-    let mut dec_open = decoder_on;
+    let mut dec_open = !decoders.is_empty();
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
     loop {
@@ -437,7 +518,7 @@ async fn run(cfg: Config, exit_at_eof: bool) -> anyhow::Result<()> {
                 let evs = {
                     let mut m = lock()?;
                     match p {
-                        PipeMsg::Rx(rx, t0) => rx.into_iter().flat_map(|e| m.on_rx(e, t0, now)).collect(),
+                        PipeMsg::Rx(ch, rx, t0) => rx.into_iter().flat_map(|e| m.on_rx(ch, e, t0, now)).collect(),
                         PipeMsg::Stats(s, t0) => { apply_stats(&mut m, &cfg, &s, t0, now); Vec::new() }
                         PipeMsg::Eof => { eof_at = Some(now); Vec::new() }
                     }
@@ -446,8 +527,8 @@ async fn run(cfg: Config, exit_at_eof: bool) -> anyhow::Result<()> {
             }
             msg = dec_rx.recv(), if dec_open => {
                 match msg {
-                    Some(msg) => {
-                        let evs = decoder_msg(&mut *lock()?, msg, now_unix());
+                    Some((ch, msg)) => {
+                        let evs = decoder_msg(&mut *lock()?, ch, msg, now_unix());
                         emit(evs);
                     }
                     None => dec_open = false,

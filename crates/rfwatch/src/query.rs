@@ -436,6 +436,7 @@ mod tests {
     fn labels() -> Labels {
         Labels {
             station: "t".into(),
+            channel: None,
             site: "s".into(),
             mode: "dmr".into(),
         }

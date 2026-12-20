@@ -1,4 +1,4 @@
-//! Signal processing for one RFWatch channel.
+//! Signal processing for RFWatch channels (one or several per IQ stream).
 //!
 //! Pipeline (all on the CPU, no unsafe):
 //!
@@ -9,6 +9,9 @@
 //!                         ├─▶ CFO (mean deviation while a carrier is up)
 //!                         └─▶ CW tone detector ─▶ Morse decoder ─▶ CW ID text
 //! ```
+//!
+//! With several channels ([`MultiReceiver`]) the conversion and clip count run
+//! once per chunk and everything from the mixer on runs once per channel.
 
 pub mod carrier;
 pub mod cw;
@@ -20,7 +23,7 @@ pub mod synth;
 
 pub use iq::IqFormat;
 pub use num_complex::Complex32 as C32;
-pub use receiver::{Receiver, ReceiverConfig, RxEvent, RxOutput, RxStats};
+pub use receiver::{MultiReceiver, Receiver, ReceiverConfig, RxEvent, RxOutput, RxStats};
 
 /// Power in dBFS of a block of complex samples (full scale = 1.0 amplitude).
 #[must_use]

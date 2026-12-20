@@ -1,0 +1,57 @@
+# Home test bed, one dongle for every hotspot (issue #28, docs/multichannel.md).
+# The tuner sits at 438.550 MHz and never retunes; every channel lies +100...+300 kHz
+# above it: inside the usable span (+-900 kHz at 2.4 MS/s), well off the DC spike,
+# all on one side of DC (no IQ images on another channel) and 50 kHz apart.
+# Each channel's events carry `channel = "<name>"`, and its metrics a `channel` label.
+
+[station]
+name = "ferro-bed"          # the monitor instance (the `station` label)
+site = "home"
+callsign = "NZ0P"           # CW match target unless a channel sets its own
+
+[sdr]
+device = "00001090"         # dongle serial (`rtl_test` lists them)
+center_hz = 438_550_000
+sample_rate = 2_400_000     # a multiple of 48 kHz; 2.304 MS/s works too
+gain_db = 0.0               # milliwatt hotspots a few metres away: minimum gain
+ppm = 0
+
+# DSD-neo children get ports by channel index: decoder.pcm_port + i and
+# decoder.api_port + i (7355/9911, 7356/9912, ...) unless a channel sets its own.
+
+[[channel]]
+name = "ferro-pi5"          # MMDVM duplex DMR hotspot (TX side), CW ID + roaming beacon
+freq_hz = 438_650_000
+mode = "dmr"
+
+[[channel]]
+name = "ferro-2w"           # YSF simplex hotspot on the Zero 2 W
+freq_hz = 438_750_000
+mode = "ysf"
+[channel.id]
+beacon = false              # beacons are DMR-only anyway; shown as a per-channel [id] key
+
+# Planned, not on air: three SX1255 M17 boards. Uncomment once they transmit.
+# [[channel]]
+# name = "m17-a"
+# freq_hz = 438_700_000
+# mode = "m17"
+#
+# [[channel]]
+# name = "m17-b"
+# freq_hz = 438_800_000
+# mode = "m17"
+#
+# [[channel]]
+# name = "m17-c"
+# freq_hz = 438_850_000
+# mode = "m17"
+
+[id]
+expected_interval_s = 0     # learn it per channel
+
+[export]
+otlp_endpoint = ""          # e.g. "http://10.10.10.90:4318"
+
+[web]
+listen = "0.0.0.0:8090"

@@ -215,6 +215,7 @@ mod tests {
     fn labels() -> Labels {
         Labels {
             station: "ferro-2w".into(),
+            channel: None,
             site: "home".into(),
             mode: "ysf".into(),
         }

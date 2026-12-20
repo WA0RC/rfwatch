@@ -19,6 +19,10 @@ pub struct Event {
     pub event: String,
     pub app: &'static str,
     pub station: String,
+    /// The configured channel name on per-channel events (`rf_start`, `rf_end`,
+    /// `call`, `cw_id`, `id_overdue`, `id_ok`); absent on stream events (`stats`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
     pub site: String,
     pub mode: String,
     pub source: &'static str,
@@ -30,6 +34,8 @@ pub struct Event {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Labels {
     pub station: String,
+    /// `Some` for a channel's events, `None` for the stream's.
+    pub channel: Option<String>,
     pub site: String,
     pub mode: String,
 }
@@ -43,6 +49,7 @@ impl Event {
             event: event.to_string(),
             app: "rfwatch",
             station: labels.station.clone(),
+            channel: labels.channel.clone(),
             site: labels.site.clone(),
             mode: labels.mode.clone(),
             source: "rf-monitor",
@@ -122,6 +129,7 @@ mod tests {
     fn serializes_flat_with_labels() {
         let l = Labels {
             station: "ferro-pi5".into(),
+            channel: Some("ferro-pi5".into()),
             site: "home".into(),
             mode: "dmr".into(),
         };
@@ -133,6 +141,14 @@ mod tests {
         let v: Value = serde_json::from_str(&e.json_line()).unwrap();
         assert_eq!(v["event"], "rf_end");
         assert_eq!(v["station"], "ferro-pi5");
+        assert_eq!(v["channel"], "ferro-pi5");
+        let stream = Labels {
+            channel: None,
+            ..l.clone()
+        };
+        let s: Value =
+            serde_json::from_str(&Event::new(&stream, "stats", 0.0).json_line()).unwrap();
+        assert!(s.get("channel").is_none());
         assert_eq!(v["ts"], "1970-01-01T00:00:00.000Z");
         assert_eq!(v["dur"], 2.3);
         assert_eq!(v["src_id"], 3_192_577);
