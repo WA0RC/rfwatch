@@ -143,10 +143,13 @@ async fn post(hostport: &str, path: &str, body: &Value) -> anyhow::Result<u16> {
     tokio::time::timeout(Duration::from_secs(10), fut).await?
 }
 
-/// Batch events into OTLP logs every 5 s and push metrics every `interval`.
+/// Batch events into OTLP logs every 5 s and push metrics every `interval`
+/// (`None`: no metrics, `export.otlp_metrics = false`). Only events for which
+/// `keep` is true are sent (`export.otlp_events`).
 pub async fn run_otlp(
     endpoint: String,
-    interval: Duration,
+    interval: Option<Duration>,
+    keep: impl Fn(&str) -> bool,
     monitor: Arc<Mutex<Monitor>>,
     mut events: broadcast::Receiver<Event>,
     start: f64,
@@ -159,11 +162,13 @@ pub async fn run_otlp(
     let Some(labels) = labels else { return };
     let mut queue: VecDeque<Event> = VecDeque::new();
     let mut log_tick = tokio::time::interval(Duration::from_secs(5));
-    let mut metric_tick = tokio::time::interval(interval);
+    let push_metrics = interval.is_some();
+    let mut metric_tick = tokio::time::interval(interval.unwrap_or(Duration::from_secs(3_600)));
     let mut failing = false;
     loop {
         tokio::select! {
             e = events.recv() => match e {
+                Ok(e) if !keep(&e.event) => {}
                 Ok(e) => {
                     queue.push_back(e);
                     if queue.len() > MAX_QUEUED_LOGS { queue.pop_front(); }
@@ -180,7 +185,7 @@ pub async fn run_otlp(
                     Err(e) => report(&mut failing, Some(format!("logs: {e}"))),
                 }
             }
-            _ = metric_tick.tick() => {
+            _ = metric_tick.tick(), if push_metrics => {
                 let now = now_unix();
                 let ms = monitor.lock().map_or_else(|_| Vec::new(), |m| m.metrics(now));
                 match post(&hostport, &format!("{base}/v1/metrics"), &metrics_body(&labels, &ms, start, now)).await {
@@ -285,6 +290,83 @@ mod tests {
         assert_eq!(m[0]["gauge"]["dataPoints"][0]["asDouble"], 1.0);
         assert_eq!(m[1]["sum"]["isMonotonic"], true);
         assert_eq!(m[1]["sum"]["dataPoints"].as_array().unwrap().len(), 2);
+    }
+
+    /// `export.otlp_events` drops the other events from the OTLP log batches.
+    #[tokio::test]
+    async fn otlp_logs_send_only_kept_events() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (got_tx, mut got_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut req = Vec::new();
+                let mut buf = vec![0u8; 65_536];
+                // Read until the body announced by Content-Length is in.
+                loop {
+                    let n = s.read(&mut buf).await.unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req).to_string();
+                    let done = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                        head.lines()
+                            .find_map(|h| h.strip_prefix("Content-Length: "))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .is_some_and(|len| body.len() >= len)
+                    });
+                    if done || n == 0 {
+                        break;
+                    }
+                }
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await
+                    .unwrap();
+                let _ = got_tx.send(String::from_utf8_lossy(&req).to_string());
+            }
+        });
+        let cfg = rfwatch_config::Config::from_parts(
+            "[station]\nname = \"ferro-2w\"\nsite = \"home\"\ncallsign = \"NZ0P\"\n\
+             [sdr]\ndevice = \"RFW-B\"\ncenter_hz = 438_650_000\n\
+             [channel]\nfreq_hz = 438_750_000\nmode = \"ysf\"\n\
+             [export]\notlp_events = \"rf_end,stats\"\notlp_metrics = false\n",
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        let monitor = Arc::new(Mutex::new(Monitor::new(&cfg, 0.0)));
+        let (tx, rx) = broadcast::channel(16);
+        assert!(!cfg.export.otlp_metrics);
+        let keep = cfg.export.clone();
+        tokio::spawn(run_otlp(
+            format!("http://{addr}"),
+            None,
+            move |e| keep.otlp_exports(e),
+            monitor,
+            rx,
+            0.0,
+        ));
+        for name in ["rf_start", "rf_end", "cw_id", "stats"] {
+            tx.send(Event::new(&labels(), name, 1.0)).unwrap();
+        }
+        let logs = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let r = got_rx.recv().await.unwrap();
+                // The metrics tick fires at once when on, so this is the first request.
+                assert!(!r.starts_with("POST /v1/metrics "), "metrics are off");
+                if r.starts_with("POST /v1/logs ") {
+                    return r;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let body: Value = serde_json::from_str(logs.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let names: Vec<&str> = body["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["attributes"][0]["value"]["stringValue"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["rf_end", "stats"]);
     }
 
     #[tokio::test]

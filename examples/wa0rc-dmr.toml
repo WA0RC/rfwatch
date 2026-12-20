@@ -1,8 +1,18 @@
 # KD0JWD DMR repeater (Motorola XPR 8300, BrandMeister), output 145.230 MHz.
+# Deployment draft: deploy/wa0rc5070/ (untested).
 # MOTOTRBO repeaters can send an analog CW ID at a configured interval; the
 # learner finds out whether this one does and how often.
 # Use a 2 m band-pass filter on this dongle: the UHF transmitters next to it
 # can overload an RTL-SDR front end.
+#
+# LO: the R820T's oscillator runs about 3.57 MHz above center_hz, and its third
+# harmonic lands on UHF: the old 145.130 MHz centre put LO x 3 at 446.10 MHz,
+# 75 kHz from the KD0JWD-5 iGate's 446.175 MHz receiver. A centre 700 kHz below
+# the channel (144.530 MHz) gives LO ~148.10 MHz and LO x 3 ~444.30 MHz: 1.9 MHz
+# below the iGate, 3.2 MHz below the D-Star input (447.525) and outside the
+# D-Star monitor's span (440.5-442.9 MHz). Needs 2.4 MS/s like the D-Star
+# monitor. Commissioning: measure the iGate's noise floor with this dongle on
+# and off too.
 
 [station]
 name = "KD0JWD"
@@ -11,7 +21,8 @@ callsign = "KD0JWD"
 
 [sdr]
 device = "RFW-DMR"
-center_hz = 145_130_000
+center_hz = 144_530_000     # LO ~148.10 MHz, 3rd harmonic ~444.30 MHz
+sample_rate = 2_400_000
 gain_db = 0.0
 
 [channel]
@@ -22,7 +33,9 @@ mode = "dmr"
 beacon = false              # MMDVM-style roaming beacons don't apply to the XPR
 
 [export]
-otlp_endpoint = "http://alloy:4318"
+otlp_endpoint = "http://alloy:4318"   # placeholder: the site Alloy's OTLP/HTTP receiver
+otlp_metrics = false        # the Wyse Prometheus scrapes /metrics on the LAN
+otlp_events = ["rf_end", "call", "cw_id", "id_overdue", "id_ok", "gt_missing", "gt_unexpected", "stats"]
 
 [web]
 listen = "0.0.0.0:8091"

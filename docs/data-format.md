@@ -7,7 +7,8 @@ These names are an interface: the Grafana boards and alert rules depend on them.
 ## Events
 
 One JSON object per line on stdout (Docker logs → Alloy → Loki), the same object as the body of each OTLP log
-record, and the same rows in `/api/v1/heard` and the SSE `event` stream.
+record (only the kinds listed in `export.otlp_events`, when it is set; decision 35), and the same rows in
+`/api/v1/heard` and the SSE `event` stream.
 
 Common fields: `ts` (RFC 3339 UTC), `event`, `app` = `rfwatch`, `station`, `channel`, `site`, `mode`, `source` = `rf-monitor`.
 

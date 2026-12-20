@@ -35,7 +35,7 @@ Status is against `main`: **done** (implemented and tested), **partial**, **plan
 | NFR-2 | Non-root container, read-only root filesystem, no capabilities, no `--privileged` | done |
 | NFR-3 | Runs on a Wyse 5070 (J5005, no AVX) and on arm64 SBCs; two instances on one host | partial: amd64 and arm64 images built in CI; both run on emulated baseline CPUs (amd64: no-AVX Goldmont `Denverton-v2`; arm64: Cortex-A53), not yet two instances on real Wyse hardware |
 | NFR-4 | Survives dongle unplug, `rtl_tcp`, `rfwatch-soapy-rx` or decoder crash: reconnect/restart with backoff, state shown in UI and metrics | done (code; Soapy helper restart covered by a fake-helper test); unplug test on hardware pending |
-| NFR-5 | Low telemetry volume (the WA0RC site is on metered LTE): events per transmission, metrics every 30 s | done; to be measured |
+| NFR-5 | Low telemetry volume (the WA0RC site is on metered LTE): events per transmission, metrics every 30 s | done; measured 2026-12-20 on the home bed ([telemetry budget](telemetry-budget.md)): ~2 100 events/day, 18 MB/month raw per monitor; the WA0RC plan (events only via the site Alloy's 5-min batches, no `rf_start`, metrics scraped locally) is ~8 MB/month for both monitors. `export.otlp_events` and `export.otlp_metrics` (decision 35). To re-measure on `tailscale0` after commissioning (#16) |
 | NFR-6 | Event and metric names are a stable interface (dashboards and alerts depend on them) | process rule |
 
 ## Out of scope (v1)

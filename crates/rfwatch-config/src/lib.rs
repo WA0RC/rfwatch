@@ -606,10 +606,58 @@ pub struct Export {
     pub stdout_json: bool,
     /// OTLP/HTTP base URL, e.g. `http://alloy:4318` (plain HTTP to a nearby collector). Empty = off.
     pub otlp_endpoint: String,
+    /// Push metrics over OTLP (every `otlp_interval_s`). Off when a local
+    /// Prometheus scrapes `/metrics` and the collector only takes logs.
+    pub otlp_metrics: bool,
     /// How often metrics are pushed over OTLP.
     pub otlp_interval_s: u32,
+    /// Event names sent as OTLP log records (an array, or a comma list such as
+    /// `RFWATCH_EXPORT_OTLP_EVENTS=rf_end,cw_id,stats`). Empty = every event.
+    /// stdout JSON, the API and SSE are not filtered (decision 35).
+    #[serde(deserialize_with = "names_or_comma_list")]
+    pub otlp_events: Vec<String>,
     /// Serve Prometheus text metrics on `/metrics`.
     pub prometheus: bool,
+}
+
+/// Every event name RFWatch emits (`docs/data-format.md`).
+pub const EVENT_NAMES: &[&str] = &[
+    "rf_start",
+    "rf_end",
+    "call",
+    "cw_id",
+    "id_overdue",
+    "id_ok",
+    "gt_missing",
+    "gt_unexpected",
+    "stats",
+];
+
+impl Export {
+    /// Whether `event` goes out as an OTLP log record.
+    #[must_use]
+    pub fn otlp_exports(&self, event: &str) -> bool {
+        self.otlp_events.is_empty() || self.otlp_events.iter().any(|e| e == event)
+    }
+}
+
+/// A TOML array of strings, or one comma-separated string (env overrides are scalars).
+fn names_or_comma_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Names {
+        List(Vec<String>),
+        Comma(String),
+    }
+    Ok(match Names::deserialize(d)? {
+        Names::List(v) => v.into_iter().map(|s| s.trim().to_string()).collect(),
+        Names::Comma(s) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+    })
 }
 
 impl Default for Export {
@@ -617,7 +665,9 @@ impl Default for Export {
         Self {
             stdout_json: true,
             otlp_endpoint: String::new(),
+            otlp_metrics: true,
             otlp_interval_s: 30,
+            otlp_events: Vec::new(),
             prometheus: true,
         }
     }
@@ -1076,6 +1126,14 @@ impl Config {
         }
         if !(5..=3_600).contains(&self.export.otlp_interval_s) {
             bad("export.otlp_interval_s", "must be 5-3600".into());
+        }
+        for e in &self.export.otlp_events {
+            if !EVENT_NAMES.contains(&e.as_str()) {
+                bad(
+                    "export.otlp_events",
+                    format!("unknown event '{e}' (events: {})", EVENT_NAMES.join(", ")),
+                );
+            }
         }
         if self.web.listen.parse::<SocketAddr>().is_err() {
             bad(
@@ -1594,6 +1652,63 @@ mode = "dmr"
         assert_eq!(c.web.query_history, 20_000);
         assert!(!c.id.cw);
         assert_eq!(c.channel().freq_hz, 433_700_000);
+    }
+
+    #[test]
+    fn otlp_events_filter_from_toml_or_env() {
+        let all = Config::from_parts(HOME_DMR, &env(&[])).unwrap();
+        assert_eq!(all.export.otlp_events, Vec::<String>::new());
+        assert!(all.export.otlp_exports("rf_start") && all.export.otlp_exports("stats"));
+
+        let toml = format!("{HOME_DMR}\n[export]\notlp_events = [\"rf_end\", \" stats \"]\n");
+        let c = Config::from_parts(&toml, &env(&[])).unwrap();
+        assert_eq!(c.export.otlp_events, ["rf_end", "stats"]);
+        assert!(c.export.otlp_exports("rf_end") && c.export.otlp_exports("stats"));
+        assert!(!c.export.otlp_exports("rf_start") && !c.export.otlp_exports("cw_id"));
+
+        let c = Config::from_parts(
+            HOME_DMR,
+            &env(&[("RFWATCH_EXPORT_OTLP_EVENTS", "rf_end, cw_id,,id_overdue")]),
+        )
+        .unwrap();
+        assert_eq!(c.export.otlp_events, ["rf_end", "cw_id", "id_overdue"]);
+        assert!(all.export.otlp_metrics);
+        let off = Config::from_parts(HOME_DMR, &env(&[("RFWATCH_EXPORT_OTLP_METRICS", "false")]))
+            .unwrap();
+        assert!(!off.export.otlp_metrics);
+
+        assert_eq!(
+            problems(
+                HOME_DMR,
+                &[("RFWATCH_EXPORT_OTLP_EVENTS", "rf_end,rf_stop")]
+            ),
+            ["export.otlp_events"]
+        );
+    }
+
+    /// The WA0RC deployment configs load, and their R820T LO (centre + 3.57 MHz)
+    /// and its third harmonic stay clear of the co-sited UHF receivers: the
+    /// KD0JWD-5 iGate (446.175) and the WA0RC-B input (447.525). Decision 35.
+    #[test]
+    fn wa0rc_examples_keep_the_lo_off_site_receivers() {
+        const R820T_IF_HZ: u64 = 3_570_000;
+        const SITE_RX_HZ: [u64; 2] = [446_175_000, 447_525_000];
+        for (text, lo_harmonic) in [
+            (include_str!("../../../examples/wa0rc-dstar.toml"), 1),
+            (include_str!("../../../examples/wa0rc-dmr.toml"), 3),
+        ] {
+            let c = Config::from_parts(text, &env(&[])).unwrap();
+            assert!(!c.export.otlp_metrics);
+            assert!(!c.export.otlp_exports("rf_start") && c.export.otlp_exports("stats"));
+            let spur = (c.sdr.center_hz + R820T_IF_HZ) * lo_harmonic;
+            for rx in SITE_RX_HZ {
+                assert!(
+                    spur.abs_diff(rx) >= 800_000,
+                    "{}: LO x{lo_harmonic} {spur}",
+                    c.station.name
+                );
+            }
+        }
     }
 
     #[test]

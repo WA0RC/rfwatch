@@ -1,11 +1,17 @@
-# WA0RC-B D-Star repeater (ICOM ID-RP4000V + RP2C), output 442.525 MHz.
+# WA0RC-B D-Star repeater (ICOM ID-RP4000V + RP2C), output 442.525 MHz
+# (input 447.525). Deployment draft: deploy/wa0rc5070/ (untested).
 # The monitor sits in the shack next to the 25 W transmitter: keep the gain
 # low and check for clipping (rfwatch_adc_clip_ratio) when commissioning.
 #
-# LO leakage: the R820T's oscillator sits about 3.6 MHz above the tuned
-# frequency. A centre at 442.425 MHz puts it near 446.0 MHz, close to the
-# KD0JWD-5 iGate's 446.175 MHz receiver: measure the iGate's noise floor with
-# the dongle on and off, and move center_hz if it matters.
+# LO leakage: the R820T's oscillator runs about 3.57 MHz above center_hz, so
+# for this channel it always lands between about 445.1 and 447.1 MHz, around
+# the KD0JWD-5 iGate's 446.175 MHz receiver and below the repeater's own
+# 447.525 input. The lowest LO is the best spot: a centre 800 kHz below the
+# channel (441.725 MHz) puts it near 445.295 MHz, 880 kHz below the iGate and
+# 2.2 MHz below the repeater input (the old 442.425 centre put it 180 kHz from
+# the iGate). That offset needs 2.4 MS/s (usable span 0.375 x 2.4 MHz = 900 kHz).
+# Commissioning: measure the iGate's and the repeater's noise floor with the
+# dongle on and off (deploy/wa0rc5070/README.md).
 
 [station]
 name = "WA0RC-B"
@@ -14,7 +20,8 @@ callsign = "WA0RC"
 
 [sdr]
 device = "RFW-DSTAR"
-center_hz = 442_425_000
+center_hz = 441_725_000     # LO ~445.295 MHz
+sample_rate = 2_400_000
 gain_db = 0.0
 
 [channel]
@@ -25,7 +32,12 @@ mode = "dstar"
 cw = false                  # D-Star repeaters identify in the header, not by CW
 
 [export]
-otlp_endpoint = "http://alloy:4318"
+otlp_endpoint = "http://alloy:4318"   # placeholder: the site Alloy's OTLP/HTTP receiver
+otlp_metrics = false        # the Wyse Prometheus scrapes /metrics on the LAN
+# Only these go out as OTLP logs, the feed Alloy forwards to vm01; stdout JSON
+# (local Loki) keeps every event. rf_end carries `start`, so rf_start adds
+# nothing off site. See docs/telemetry-budget.md.
+otlp_events = ["rf_end", "call", "cw_id", "id_overdue", "id_ok", "gt_missing", "gt_unexpected", "stats"]
 
 [web]
 listen = "0.0.0.0:8090"

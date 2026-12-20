@@ -157,6 +157,12 @@ decisions 17 and 28).
   `[channel]` the top-level `[groundtruth]` (a `[[channel]]` list rejects a top-level source, so reordering the list
   can't move one station's reports onto another channel). Each gets its own stream client; a correlator only sees
   its channel's carriers and decodes, and its `gt_*` events and metrics carry that `channel`.
+- **Exporters**: every event goes to stdout as a JSON line (`export.stdout_json`), to the history ring and the SSE
+  stream. Events also go to the OTLP task, which drops any kind that isn't in `export.otlp_events` (empty = keep
+  all) and posts the rest as OTLP/HTTP JSON logs every 5 s (queue capped at 2 000). Every `otlp_interval_s` it pushes
+  metrics too, unless `export.otlp_metrics = false`. The OTLP client is plain HTTP with one connection per post and
+  no compression, so it is meant for a collector on the LAN. Batching and compression for a metered WAN belong to
+  that collector ([telemetry budget](telemetry-budget.md), decision 35).
 
 ## HTTP API (read-only)
 
