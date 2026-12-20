@@ -1,0 +1,65 @@
+// RFWatch additions for the wa0rc5070 Alloy (stacks/observability in
+// WA0RC/dell5070-komodo). DRAFT, UNTESTED: component names for the existing
+// pipeline (loki.write.offsite, loki.write.local, the docker relabel rules)
+// are placeholders; match them to the live config.
+//
+// 1. OTLP receiver: RFWatch sends OTLP/HTTP logs here. It already drops
+//    rf_start (export.otlp_events), and export.otlp_metrics = false, so only
+//    logs arrive.
+otelcol.receiver.otlp "rfwatch" {
+  http {
+    endpoint = "0.0.0.0:4318"
+  }
+  output {
+    logs = [otelcol.processor.attributes.rfwatch.input]
+  }
+}
+
+// Turn the resource attributes RFWatch sets (station, site, mode) into Loki
+// labels, and add app="rfwatch" so the RF monitors board's queries match.
+otelcol.processor.attributes "rfwatch" {
+  action {
+    key    = "loki.resource.labels"
+    action = "insert"
+    value  = "station, site, mode"
+  }
+  action {
+    key    = "app"
+    action = "insert"
+    value  = "rfwatch"
+  }
+  action {
+    key    = "loki.attribute.labels"
+    action = "insert"
+    value  = "app"
+  }
+  output {
+    logs = [otelcol.exporter.loki.rfwatch.input]
+  }
+}
+
+// The body is the event's JSON line, the same as on stdout.
+otelcol.exporter.loki "rfwatch" {
+  forward_to = [loki.write.offsite.receiver]   // vm01, existing 5-minute batches + WAL
+}
+
+// 2. Docker logs: keep the rfwatch containers on the station. Add this rule to
+//    the relabel/process stage that feeds loki.write.offsite, so the same
+//    events (and RFWatch's and DSD-neo's own log lines) don't cross the LTE link
+//    twice. Local Loki keeps job=docker for them as before.
+//
+//    rule {
+//      source_labels = ["container"]
+//      regex         = "rfwatch-.*"
+//      action        = "drop"
+//    }
+//
+// 3. Off-site metrics: none by default. If vm01 needs RFWatch graphs, add the
+//    rfwatch job to the existing 60 s off-site scrape with this allowlist
+//    (+2-5 MB/month per monitor, docs/telemetry-budget.md), and keep
+//    remote-write metadata off:
+//
+//    rfwatch_sdr_up|rfwatch_decoder_up|rfwatch_decoder_enabled|
+//    rfwatch_adc_samples_total|rfwatch_adc_clipped_total|rfwatch_noise_floor_dbfs|
+//    rfwatch_airtime_seconds_total|rfwatch_last_heard_timestamp_seconds|
+//    rfwatch_id_overdue|rfwatch_transmissions_total

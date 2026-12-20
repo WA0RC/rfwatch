@@ -522,9 +522,13 @@ async fn run(cfg: Config, exit_at_eof: bool) -> anyhow::Result<()> {
     drop(dec_tx);
 
     if !cfg.export.otlp_endpoint.is_empty() {
+        let filter = cfg.export.clone();
         tokio::spawn(export::run_otlp(
             cfg.export.otlp_endpoint.clone(),
-            Duration::from_secs(u64::from(cfg.export.otlp_interval_s)),
+            cfg.export
+                .otlp_metrics
+                .then(|| Duration::from_secs(u64::from(cfg.export.otlp_interval_s))),
+            move |event| filter.otlp_exports(event),
             Arc::clone(&monitor),
             events_tx.subscribe(),
             start,

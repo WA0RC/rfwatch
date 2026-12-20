@@ -1,0 +1,13 @@
+# Scrape job for the Wyse Prometheus (stacks/observability/prometheus/prometheus.yml
+# in WA0RC/dell5070-komodo). DRAFT, UNTESTED. LAN only: this costs nothing on LTE.
+# Same shape as deploy/observability/README.md: a `station` label per target so
+# the two `up` series don't collide, RFWatch's own labels kept, 15 s so
+# RFWatchStuckCarrier's `for: 30s` sees two samples. Add under scrape_configs:
+- job_name: rfwatch
+  scrape_interval: 15s
+  honor_labels: true
+  static_configs:
+    - targets: ["10.0.0.250:8090"]
+      labels: { station: WA0RC-B, instance: wa0rc5070 }
+    - targets: ["10.0.0.250:8091"]
+      labels: { station: KD0JWD, instance: wa0rc5070 }

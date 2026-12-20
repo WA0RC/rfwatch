@@ -1,0 +1,58 @@
+# RFWatch at the WA0RC club station (wa0rc5070, Dell Wyse 5070, Docker CE +
+# Komodo). DRAFT, UNTESTED: nothing here has run on the Wyse yet. The Komodo
+# stack belongs in WA0RC/dell5070-komodo (issue #16); this copy is the
+# reference. See README.md next to this file for the prerequisites.
+#
+# Two monitors, one dongle each, picked by serial (written once with
+# `rtl_eeprom -s`): RFW-DSTAR for WA0RC-B (D-Star 442.525) and RFW-DMR for
+# KD0JWD (DMR 145.230, through a 2 m band-pass filter). The centre frequencies
+# in the TOMLs keep each R820T LO (and the DMR one's 3rd harmonic) clear of the
+# KD0JWD-5 iGate's 446.175 MHz receiver and the WA0RC-B input (447.525).
+#
+# Exports: stdout JSON -> Docker logs -> the site Alloy's job=docker -> local
+# Loki (every event, kept on the station). OTLP logs (filtered by
+# export.otlp_events) -> the site Alloy -> vm01 Loki over Tailscale, in the
+# existing 5-minute batches. Metrics are scraped by the Wyse Prometheus on the
+# LAN; no RFWatch metrics cross the LTE link (docs/telemetry-budget.md).
+
+x-rfwatch: &rfwatch
+  image: ghcr.io/wa0rc/rfwatch:main   # pin a released tag or digest before going live
+  restart: unless-stopped
+  devices:
+    - /dev/bus/usb:/dev/bus/usb
+  group_add:
+    - "46"                          # plugdev on the Wyse (rfwatch-host-prep.yml reports the GID)
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: 256m
+  cpus: 1.0                         # J5005: one core per monitor at 2.4 MS/s is plenty (to be measured)
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+services:
+  rfwatch-dstar:
+    <<: *rfwatch
+    container_name: rfwatch-dstar
+    environment:
+      RFWATCH_CONFIG: /config/rfwatch.toml
+      # Placeholder: the observability stack's Alloy OTLP/HTTP receiver. With
+      # Alloy on the host network or a published port, use the docker0 address.
+      RFWATCH_EXPORT_OTLP_ENDPOINT: ${ALLOY_OTLP_ENDPOINT:-http://172.17.0.1:4318}
+    volumes:
+      - ./config/wa0rc-dstar.toml:/config/rfwatch.toml:ro   # = examples/wa0rc-dstar.toml
+    ports:
+      - "10.0.0.250:8090:8090"      # station LAN only (UI, /api, /metrics for the Wyse Prometheus)
+
+  rfwatch-dmr:
+    <<: *rfwatch
+    container_name: rfwatch-dmr
+    environment:
+      RFWATCH_CONFIG: /config/rfwatch.toml
+      RFWATCH_EXPORT_OTLP_ENDPOINT: ${ALLOY_OTLP_ENDPOINT:-http://172.17.0.1:4318}
+    volumes:
+      - ./config/wa0rc-dmr.toml:/config/rfwatch.toml:ro     # = examples/wa0rc-dmr.toml
+    ports:
+      - "10.0.0.250:8091:8091"

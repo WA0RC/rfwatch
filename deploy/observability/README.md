@@ -100,8 +100,11 @@ is the OTLP body; check that `| json` still finds `event` before you rely on it.
 2. Scrape each instance with `job="rfwatch"` and a `station` target label (as above), and remote_write to the stack
    that alerts for the site. Logs: the containers' names should start with `rfwatch`, or set `log_selector`.
 3. Import the board and rules into that stack (or rely on the central Unraid copy), and route `site="wa0rc"` in
-   Alertmanager if it should page differently. The site is on metered LTE (NFR-5): 15 s scrapes of about 20-30 series
-   per instance stay small, but measure it.
+   Alertmanager if it should page differently. The site is on metered LTE (NFR-5): scrape on the station's LAN
+   only. A 15 s scrape across the LTE link would be about 1.1 GB/month per instance. Off site, send events through the
+   site Alloy's batched Loki feed instead ([telemetry budget](../../docs/telemetry-budget.md),
+   [`deploy/wa0rc5070`](../wa0rc5070/README.md)). Logs that arrive over OTLP carry `app`, `station`, `site` and
+   `mode` labels and have no `container`, so set `log_selector` to `{app="rfwatch"}` on that stack.
 4. Analog (FM) channels: `RFWatchDecoderDown` skips them by itself (`rfwatch_decoder_enabled` is 0 there, and they
    export no `rfwatch_decoder_up`).
 
