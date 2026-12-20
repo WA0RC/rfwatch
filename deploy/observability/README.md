@@ -112,11 +112,11 @@ is the OTLP body; check that `| json` still finds `event` before you rely on it.
 
 Overview row, across the selected stations: monitor state (SDR, decoder, ground truth), on-air timeline, the Loki
 last-heard table (`rf_end` with decoded identity, SNR, CFO), the ID and ground-truth events table (`id_overdue`,
-`id_ok`, `gt_missing`, `gt_unexpected`) and their hourly counts. One repeated row per station: status, last-heard
+`id_ok`, `id_gap`, `id_gap_end`, `gt_missing`, `gt_unexpected`) and their hourly counts. One repeated row per station: status, last-heard
 age, current carrier (red from 180 s), effective gain, stream lag, on-air timeline, carrier duration with the
 180 s line, channel power vs noise floor, SNR, CFO with ±1.5/±3 kHz lines, ADC clip ratio (last 15 min, as the
 alert, and since the stream started), airtime, transmissions per hour by kind, an ID table per kind (last, next
-due, overdue, period, confidence), time to next ID, ID overdue timeline, ground truth matched/missing/unexpected per 15 min, clock offset, stream lag.
+due, overdue, period, confidence), time to next ID, ID overdue timeline, TX since the last ID with the 10 min line, ground truth matched/missing/unexpected per 15 min, clock offset, stream lag.
 
 ## Alerts
 
@@ -128,6 +128,7 @@ due, overdue, period, confidence), time to next ID, ID overdue timeline, ground 
 | `RFWatchDecoderDown` | `rfwatch_decoder_up == 0` on a channel with `rfwatch_decoder_enabled == 1`, SDR up | 5m | warning |
 | `RFWatchStuckCarrier` | `rfwatch_carrier_duration_seconds > 180` (fires during the TX) | 30s | critical |
 | `RFWatchIDOverdue` | `rfwatch_id_overdue == 1` while the SDR is up, per `id_kind` | 2m | warning |
+| `RFWatchTxWithoutId` | `rfwatch_tx_since_id_seconds > 600` (a transmission ended more than 10 min after the last ID during a communication, Part 97.119(a)), SDR up; resolves with the ID (decision 37) | 0 | warning |
 | `RFWatchADCClipping` | clipped share over 15 min (`rate(clipped) / (2 × rate(samples))`) > 0.1 % | 5m | warning |
 | `RFWatchStreamLagGrowing` | stream lag rising > 1 ms/s and > 1 s, SDR up | 15m | warning |
 | `RFWatchFrequencyOffset` | 1 h median of `rfwatch_cfo_hz` beyond ±1.5 kHz / ±3 kHz (≥ 4 samples) | 5m | warning / critical |

@@ -26,6 +26,7 @@ Status is against `main`: **done** (implemented and tested), **partial**, **plan
 | FR-15 | Replay IQ recordings in cu8, cs8, cs16 or cf32 (`.cu8`/`.cs8`/`.cs16`/`.cf32`, or `sdr.file_format`) for fixtures and demos, and synthesize test recordings in each format | 1 | done |
 | FR-16 | Correlate with ground truth ("station should be on air"): FerroSpot feed, Loki query (dstar-mon), BrandMeister | 3 | partial: FerroSpot SSE (`groundtruth.source = "ferrospot-sse"`, decision 23; per channel with `[channel.groundtruth]`, decision 30) done, unit-tested on recorded and synthetic stream payloads, not yet run against the rigs; Loki and BrandMeister planned (#12) |
 | FR-17 | Grafana board for several monitors side by side; alert rules | 3 | partial: "RF monitors" board and alert rules in `deploy/observability` (decision 26), promtool unit tests and a dashboard lint in CI, every panel query run against a replay stack and the rigs' Loki; not yet imported into the Unraid stack, thresholds still to be set from 1-2 weeks of baseline (#13) |
+| FR-18 | Detect a station transmitting more than 10 minutes without an ID during a communication (Part 97.119(a)): `id_gap` / `id_gap_end` events, `rfwatch_tx_since_id_seconds` and `rfwatch_id_gap_total`, `/api/v1/ids` `tx_since_id`, `?kind=id_gap`, a warning line on the CW ID card and the `RFWatchTxWithoutId` alert (decision 37) | 2 | done (event-level replay of the test bed's real overnight traffic, both hotspots; not yet seen live after deploy) |
 
 ## Non-functional
 

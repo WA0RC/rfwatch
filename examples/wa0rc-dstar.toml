@@ -37,7 +37,7 @@ otlp_metrics = false        # the Wyse Prometheus scrapes /metrics on the LAN
 # Only these go out as OTLP logs, the feed Alloy forwards to vm01; stdout JSON
 # (local Loki) keeps every event. rf_end carries `start`, so rf_start adds
 # nothing off site. See docs/telemetry-budget.md.
-otlp_events = ["rf_end", "call", "cw_id", "id_overdue", "id_ok", "gt_missing", "gt_unexpected", "stats"]
+otlp_events = ["rf_end", "call", "cw_id", "id_overdue", "id_ok", "gt_missing", "gt_unexpected", "id_gap", "id_gap_end", "stats"]
 
 [web]
 listen = "0.0.0.0:8090"

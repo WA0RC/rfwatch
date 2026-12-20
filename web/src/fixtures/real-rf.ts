@@ -235,6 +235,30 @@ export const dmrIds: IdsResponse = {
       last_decode: { ts: at(206), text: "NZ0P", wpm: 24, pitch_hz: 800, match: true },
     },
   },
+  // Two calls since the CW ID, the latest ending 4 s ago: 3:25 into the 10 min limit (decision 37).
+  tx_since_id: {
+    enabled: true,
+    limit_s: 600,
+    idle_s: 600,
+    id_kinds: ["cw"],
+    last_id: at(208.6),
+    last_id_kind: "cw",
+    since_id_s: 204.6,
+    over_limit: false,
+    gaps: 0,
+    run: {
+      start: at(49.1),
+      clock_start: at(208.6),
+      clock_from: "id",
+      last_tx_end: at(4),
+      transmissions: 2,
+      airtime_s: 10.4,
+      over_limit_transmissions: 0,
+      max_since_id_s: 204.6,
+      flagged: false,
+      ends_in_s: 596,
+    },
+  },
 };
 
 export const dmrRf: RfSummary = {

@@ -35,7 +35,7 @@ beacon = false              # MMDVM-style roaming beacons don't apply to the XPR
 [export]
 otlp_endpoint = "http://alloy:4318"   # placeholder: the site Alloy's OTLP/HTTP receiver
 otlp_metrics = false        # the Wyse Prometheus scrapes /metrics on the LAN
-otlp_events = ["rf_end", "call", "cw_id", "id_overdue", "id_ok", "gt_missing", "gt_unexpected", "stats"]
+otlp_events = ["rf_end", "call", "cw_id", "id_overdue", "id_ok", "gt_missing", "gt_unexpected", "id_gap", "id_gap_end", "stats"]
 
 [web]
 listen = "0.0.0.0:8091"

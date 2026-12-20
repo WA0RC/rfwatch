@@ -154,6 +154,35 @@ export interface IdsResponse {
   callsign: string;
   now: string;
   ids: Record<string, IdSummary>;
+  /** Transmitting-without-ID detector (decision 37); absent on older servers. */
+  tx_since_id?: TxSinceId;
+}
+
+/** `/api/v1/ids` `tx_since_id`: time from the last ID to the end of the latest transmission. */
+export interface TxSinceId {
+  enabled: boolean;
+  limit_s?: number;
+  idle_s?: number;
+  id_kinds?: string[];
+  last_id?: string | null;
+  last_id_kind?: string | null;
+  /** 0 when no communication is open. */
+  since_id_s?: number;
+  over_limit?: boolean;
+  /** `id_gap` events since start-up. */
+  gaps?: number;
+  run?: {
+    start: string;
+    clock_start: string;
+    clock_from: "id" | "run_start";
+    last_tx_end: string;
+    transmissions: number;
+    airtime_s: number;
+    over_limit_transmissions: number;
+    max_since_id_s: number;
+    flagged: boolean;
+    ends_in_s: number;
+  } | null;
 }
 
 /** `{count, last, median, p95}` of one series. */

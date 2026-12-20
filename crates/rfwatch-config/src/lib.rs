@@ -682,6 +682,14 @@ pub struct IdOverride {
     pub grace_s: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub beacon: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tx_without_id_s: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id_gap_idle_s: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id_gap_beacon: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id_gap_unmatched_cw: Option<bool>,
 }
 
 impl IdOverride {
@@ -700,6 +708,10 @@ impl IdOverride {
             min_samples: self.min_samples.unwrap_or(base.min_samples),
             grace_s: self.grace_s.unwrap_or(base.grace_s),
             beacon: self.beacon.unwrap_or(base.beacon),
+            max_tx_without_id_s: self.max_tx_without_id_s.unwrap_or(base.max_tx_without_id_s),
+            id_gap_idle_s: self.id_gap_idle_s.unwrap_or(base.id_gap_idle_s),
+            id_gap_beacon: self.id_gap_beacon.unwrap_or(base.id_gap_beacon),
+            id_gap_unmatched_cw: self.id_gap_unmatched_cw.unwrap_or(base.id_gap_unmatched_cw),
         }
     }
 }
@@ -731,6 +743,7 @@ pub struct PlanRow {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
+#[allow(clippy::struct_excessive_bools)] // independent TOML switches, not a state machine
 pub struct Id {
     /// Detect and decode CW ID on the channel.
     pub cw: bool,
@@ -744,7 +757,21 @@ pub struct Id {
     pub grace_s: u32,
     /// On DMR channels, count short undecoded carriers (0.3-5 s) as roaming beacons.
     pub beacon: bool,
+    /// Longest a transmission may end after the last ID while a communication goes on
+    /// (Part 97.119(a): 10 minutes); 0 = no `id_gap` detection (decision 37).
+    pub max_tx_without_id_s: u32,
+    /// Seconds without a transmission that end a communication (and its `id_gap` clock).
+    pub id_gap_idle_s: u32,
+    /// Let a DMR roaming beacon reset the `id_gap` clock (off: a beacon carries a DMR ID, not the callsign).
+    pub id_gap_beacon: bool,
+    /// Let a plausible CW decode that doesn't match the callsign reset the `id_gap` clock.
+    pub id_gap_unmatched_cw: bool,
 }
+
+/// `max_tx_without_id_s`: 0 (off) or this range.
+pub const MAX_TX_WITHOUT_ID_S: std::ops::RangeInclusive<u32> = 60..=3_600;
+/// `id_gap_idle_s` range.
+pub const ID_GAP_IDLE_S: std::ops::RangeInclusive<u32> = 60..=7_200;
 
 impl Default for Id {
     fn default() -> Self {
@@ -755,6 +782,10 @@ impl Default for Id {
             min_samples: 6,
             grace_s: 60,
             beacon: true,
+            max_tx_without_id_s: 600,
+            id_gap_idle_s: 600,
+            id_gap_beacon: false,
+            id_gap_unmatched_cw: false,
         }
     }
 }
@@ -816,6 +847,8 @@ pub const EVENT_NAMES: &[&str] = &[
     "id_ok",
     "gt_missing",
     "gt_unexpected",
+    "id_gap",
+    "id_gap_end",
     "stats",
 ];
 
@@ -1285,6 +1318,12 @@ impl Config {
         if self.id.min_samples < 3 {
             bad("id.min_samples", "at least 3".into());
         }
+        id_gap_checks(
+            "id",
+            Some(self.id.max_tx_without_id_s),
+            Some(self.id.id_gap_idle_s),
+            &mut bad,
+        );
 
         if self.decoder.enabled && self.decoder.path.is_empty() {
             bad(
@@ -1470,6 +1509,12 @@ impl Config {
             if c.id.min_samples.is_some_and(|n| n < 3) {
                 bad(&format!("{p}.id.min_samples"), "at least 3".into());
             }
+            id_gap_checks(
+                &format!("{p}.id"),
+                c.id.max_tx_without_id_s,
+                c.id.id_gap_idle_s,
+                bad,
+            );
             for (j, o) in self.channels.iter().enumerate().take(i) {
                 if !c.name.is_empty() && o.name == c.name {
                     bad(
@@ -1646,6 +1691,36 @@ impl Config {
         }
         a.extend(self.decoder.extra_args.iter().cloned());
         a
+    }
+}
+
+/// Range checks of the `id_gap` keys under `prefix` (`id` or `channel[i].id`).
+fn id_gap_checks(
+    prefix: &str,
+    max_tx: Option<u32>,
+    idle: Option<u32>,
+    bad: &mut impl FnMut(&str, String),
+) {
+    if let Some(s) = max_tx
+        && s != 0
+        && !MAX_TX_WITHOUT_ID_S.contains(&s)
+    {
+        bad(
+            &format!("{prefix}.max_tx_without_id_s"),
+            format!(
+                "0 (off) or {}-{} s",
+                MAX_TX_WITHOUT_ID_S.start(),
+                MAX_TX_WITHOUT_ID_S.end()
+            ),
+        );
+    }
+    if let Some(s) = idle
+        && !ID_GAP_IDLE_S.contains(&s)
+    {
+        bad(
+            &format!("{prefix}.id_gap_idle_s"),
+            format!("{}-{} s", ID_GAP_IDLE_S.start(), ID_GAP_IDLE_S.end()),
+        );
     }
 }
 
@@ -2404,6 +2479,48 @@ decoder = false
             Err(Error::Invalid(p)) => p.into_iter().map(|x| x.path).collect(),
             other => panic!("expected invalid: {other:?}"),
         }
+    }
+
+    #[test]
+    fn id_gap_keys_default_override_and_validate() {
+        let c = Config::from_parts(BED, &env(&[])).unwrap();
+        let id = c.channel_id(0);
+        assert_eq!(
+            (
+                id.max_tx_without_id_s,
+                id.id_gap_idle_s,
+                id.id_gap_beacon,
+                id.id_gap_unmatched_cw
+            ),
+            (600, 600, false, false)
+        );
+        let text = BED.replacen(
+            "[channel.id]\n",
+            "[channel.id]\nmax_tx_without_id_s = 0\nid_gap_beacon = true\n",
+            1,
+        );
+        let c = Config::from_parts(&text, &env(&[("RFWATCH_ID_ID_GAP_IDLE_S", "900")])).unwrap();
+        assert_eq!(c.channel_id(0).max_tx_without_id_s, 600);
+        assert_eq!(c.channel_id(1).max_tx_without_id_s, 0);
+        assert!(c.channel_id(1).id_gap_beacon && !c.channel_id(0).id_gap_beacon);
+        assert_eq!(c.channel_id(1).id_gap_idle_s, 900);
+        let mut p = problems(
+            &BED.replacen(
+                "[channel.id]\n",
+                "[channel.id]\nmax_tx_without_id_s = 30\nid_gap_idle_s = 10\n",
+                1,
+            ),
+            &[("RFWATCH_ID_MAX_TX_WITHOUT_ID_S", "4000")],
+        );
+        p.sort();
+        assert_eq!(
+            p,
+            [
+                "channel[1].id.id_gap_idle_s",
+                "channel[1].id.max_tx_without_id_s",
+                "id.max_tx_without_id_s"
+            ]
+        );
     }
 
     #[test]

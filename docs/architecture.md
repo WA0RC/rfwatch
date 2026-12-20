@@ -146,6 +146,16 @@ decisions 17 and 28).
 - **ID learners**: one set per channel, one learner per ID kind (`cw`, `beacon`), configured by `[id]` plus the
   channel's `[channel.id]`. `call` and `carrier` transmissions count as activity, which
   separates periodic IDs from activity-triggered ones. `tick` (every 0.5 s) emits `id_overdue` / `id_ok` on changes.
+- **Transmitting without an ID** (`idgap.rs`, decision 37): the learners judge periodic IDs; this tracker judges the
+  Part 97.119(a) rule "no transmission ends more than 10 min after the last ID during a communication". Per channel,
+  a run (communication) starts with the first transmission after an ID or after `id.id_gap_idle_s` of silence and
+  ends at the next ID or that much silence. The clock starts at the last ID, or at the run's first transmission when
+  the run begins more than the idle time after it (a new communication). An ID is a matched CW decode, at the
+  `cw_id` event (so a CW ID sent in the tail of a call counts, and that carrier doesn't start a run); optionally an
+  unmatched plausible decode (`id.id_gap_unmatched_cw`) or a DMR beacon (`id.id_gap_beacon`, at its end). Every
+  other finished transmission (`rf_end` of any kind, also uncounted beacons, and carrier-less `call`s) extends the
+  run; the first to end past `id.max_tx_without_id_s` emits `id_gap`, the ID or the idle timeout `id_gap_end`.
+  Exposed as `rfwatch_tx_since_id_seconds`, `rfwatch_id_gap_total` and `/api/v1/ids` `tx_since_id`.
 - **Ground truth** (FR-16, decision 23; off unless `groundtruth.source` is set): a client task reads FerroSpot's
   typed SSE stream (`/api/v1/stream?topics=calls,modem,health`, anonymous, HTTPS through rustls/ring with the
   system CA bundle, or plain HTTP) and hands its events to the `Monitor`'s correlator (`groundtruth/`). It reconnects

@@ -13,7 +13,7 @@ record (only the kinds listed in `export.otlp_events`, when it is set; decision 
 Common fields: `ts` (RFC 3339 UTC), `event`, `app` = `rfwatch`, `station`, `channel`, `site`, `mode`, `source` = `rf-monitor`.
 
 `channel` is the configured channel name on every per-channel event (`rf_start`, `rf_end`, `call`, `cw_id`,
-`id_overdue`, `id_ok`; also `gt_missing`/`gt_unexpected`, which belong to the channel whose ground-truth feed
+`id_overdue`, `id_ok`, `id_gap`, `id_gap_end`; also `gt_missing`/`gt_unexpected`, which belong to the channel whose ground-truth feed
 judged them, decision 30). A single `[channel]`
 table is named after `station.name` unless it sets `name`, so single-channel output gains this one field and loses
 none. Stream events (`stats`) have no `channel`, and their `mode` is the channels' common mode or `mixed`
@@ -26,6 +26,8 @@ none. Stream events (`stats`) have no `channel`, and their `mode` is the channel
 | `call` | DSD-neo decoded a call while no carrier was detected (weak signal) | the decoded fields above |
 | `cw_id` | A plausible CW message was decoded (implausible decodes, e.g. from 4FSK, are dropped and logged at debug) | `text`, `match` (contains `station.callsign`), `wpm`, `pitch_hz`, `dur` |
 | `id_overdue` / `id_ok` | An ID kind became overdue / recovered | `id_kind` (`cw`, `beacon`), `expected`, `late_s`, `period_s`, `id_mode` |
+| `id_gap` | A transmission ended more than `id.max_tx_without_id_s` (default 600 s, Part 97.119(a)) after the clock start of the current communication; once per communication (decision 37). `ts` is that transmission's end. The clock starts at the last ID when the communication began within `id.id_gap_idle_s` of it, else at the communication's first transmission (`clock_from`) | `since_id_s` (end minus clock start), `limit_s`, `last_id`, `last_id_kind` (`cw`, `cw_unmatched`, `beacon`; both absent before the first ID since start-up), `clock_start`, `clock_from` (`id` / `run_start`), `run_start` (first transmission after the ID), `tx_start`, `transmissions` and `airtime_s` (since the ID, this one included) |
+| `id_gap_end` | The communication of an `id_gap` ended: an ID came (`ts` = the ID) or the channel was idle for `id.id_gap_idle_s` (`ts` = last end + idle) | `reason` (`id` / `idle`), `id_kind` (with `reason = id`), `since_id_s` (ID minus clock start; for `idle`, the worst reading), `max_since_id_s` (worst transmission end), `limit_s`, `clock_start`, `clock_from`, `run_start`, `last_tx_end`, `transmissions`, `over_limit_transmissions`, `airtime_s` |
 | `gt_missing` | The station reported a transmission (FerroSpot: a network call, or an RF call it repeats while duplex) and no carrier overlapped it within ± `groundtruth.tolerance_ms`. Judged tolerance + 1 s after its end, only if the SDR was up from its start (decision 23) | `gt_source` (`ferrospot-sse`), `gt_kind` (`network_call` / `rf_repeat`), `expected` (start, station clock), `dur` (s), `fs_mode` (FerroSpot's mode: `DMR`, `YSF`, …), `slot`, `from`, `to`, `tolerance_s`. `ts` is the expected end |
 | `gt_unexpected` | A `call` or `carrier` transmission that no station report overlaps (any FerroSpot call, also an RF call it did not repeat). Same delay; only if the ground-truth stream was up from before it. `cw_id` and `beacon` transmissions are never unexpected (FerroSpot does not report them) | `gt_source`, `rf_kind` (`call` / `carrier`), `start`, `dur`, `tolerance_s`. `ts` is the end |
 | `stats` | Every 10 min, and on SDR up/down (`change` = `sdr_up` / `sdr_down`) | per stream: `sdr_up`, `samples`, `clip_ppm`, `stream_lag_s`, `dropped_chunks`; per channel: `channels` = `{ "<name>": { "decoder_up", "floor_dbfs", "transmissions" } }`. Single-channel configs also keep `decoder_up`, `floor_dbfs` and `transmissions` at the top level |
@@ -66,6 +68,8 @@ configured name; single `[channel]` configs: `station.name`). Counters end in `_
 | `rfwatch_id_period_seconds` | gauge | `channel`, `id_kind` | period in force |
 | `rfwatch_id_last_timestamp_seconds` | gauge | `channel`, `id_kind` | last ID |
 | `rfwatch_id_expected_next_timestamp_seconds` | gauge | `channel`, `id_kind` | next ID due |
+| `rfwatch_tx_since_id_seconds` | gauge | `channel` | seconds from the clock start (the last ID, or the start of a new communication) to the end of the latest transmission of the open communication; 0 when none is open (no transmission since the ID, or `id.id_gap_idle_s` of silence). It changes only at the end of a transmission and at an ID, so `> 600` holds from the transmission that crossed 10 min until the ID. Only on channels with the detector on (`id.max_tx_without_id_s > 0`, decision 37) |
+| `rfwatch_id_gap_total` | counter | `channel` | `id_gap` events since start: communications in which a transmission ended past `id.max_tx_without_id_s`. Same channels |
 | `rfwatch_groundtruth_up` | gauge | `channel` | 1 while that channel's ground-truth stream is connected. This and the next two only exist for channels with a feed (`[channel.groundtruth]`, or `[groundtruth]` on a single channel; decision 30) |
 | `rfwatch_groundtruth_events_total` | counter | `channel`, `result` (`matched` / `missing` / `unexpected`) | station TX reports heard on RF, station TX reports not heard (`gt_missing`), carriers no report explains (`gt_unexpected`) |
 | `rfwatch_groundtruth_clock_offset_seconds` | gauge | `channel` | station clock minus RFWatch's, from the last FerroSpot heartbeat (includes the network delay); absent until one arrived. Keep it well inside the tolerance |
@@ -91,6 +95,10 @@ gain the `channel` label too (one more series identity break, same rules as abov
 keeps its labels and `rfwatch_adc_clip_ratio` stays cumulative per stream). The shipped `RFWatchDecoderDown` and
 `RFWatchADCClipping` rules use the new series, so they need an image with them: on an older image those two rules
 stay silent.
+
+**Additions (decision 37).** `rfwatch_tx_since_id_seconds` and `rfwatch_id_gap_total` (per channel, `channel` label as
+in decision 28) and the `id_gap` / `id_gap_end` events are new; nothing was renamed or changed in meaning. The
+`RFWatchTxWithoutId` rule uses the gauge, so it stays silent on an older image.
 
 `/api/v1/status` has a `groundtruth` object for the selected channel (`null` when it has no feed): `source`, `url`, `up`, `up_since`, `message` (why
 the stream is down), `broker_connected` (FerroSpot's MQTT feed), `duplex`, `tolerance_s`, `clock_offset_s`,
@@ -132,8 +140,8 @@ the kept kinds today) pass every filter. `heard` and `history` answers add `chan
 
 ### `GET /api/v1/history`
 
-The events above, kept in memory: `rf_end`, `cw_id`, `call`, `id_overdue`, `id_ok`, `gt_missing`, `gt_unexpected`
-(not `rf_start` or `stats`). The
+The events above, kept in memory: `rf_end`, `cw_id`, `call`, `id_overdue`, `id_ok`, `gt_missing`, `gt_unexpected`,
+`id_gap`, `id_gap_end` (not `rf_start` or `stats`). The
 ring holds `web.query_history` events (default 20 000, 100-200 000; about 1 KB each), so retention depends on traffic.
 Nothing survives a restart.
 
@@ -141,7 +149,7 @@ Nothing survives a restart.
 |---|---|
 | `since` | events with `ts >= since` |
 | `until` | events with `ts < until` (must not be before `since`) |
-| `kind` | comma list of `call`, `cw_id`, `beacon`, `carrier`, `id`, `gt_missing`, `gt_unexpected`. `rf_end` matches its `kind`; the `cw_id`, `call`, `gt_missing` and `gt_unexpected` events match their own name; `id_overdue` / `id_ok` match `id`. `/api/v1/rf` rejects `id` and the `gt_` kinds |
+| `kind` | comma list of `call`, `cw_id`, `beacon`, `carrier`, `id`, `gt_missing`, `gt_unexpected`, `id_gap`. `rf_end` matches its `kind`; the `cw_id`, `call`, `gt_missing` and `gt_unexpected` events match their own name; `id_overdue` / `id_ok` match `id`; `id_gap` / `id_gap_end` match `id_gap`. `/api/v1/rf` rejects `id`, `id_gap` and the `gt_` kinds |
 | `min_dur_s` | only events with `dur >= min_dur_s` (`rf_end`, `cw_id`, `gt_missing`, `gt_unexpected`) |
 | `after` | cursor: events with `seq > after`; pass the previous page's `next` |
 | `limit` | rows per page, 1-5000, default 500 |
@@ -163,12 +171,12 @@ order except that an `rf_end` can follow the `cw_id` decoded on it.
 | `now` | server time |
 
 Unidentified carriers since T: `?since=T&kind=carrier&min_dur_s=180`. Ground-truth mismatches since T:
-`?since=T&kind=gt_missing,gt_unexpected`.
+`?since=T&kind=gt_missing,gt_unexpected`. Transmitting without an ID since T: `?since=T&kind=id_gap`.
 
 ### `GET /api/v1/ids`
 
-`{station, channel, callsign, now, ids: {cw: {...}, beacon: {...}}}` for the selected channel (`?channel=`). Both
-kinds are always present.
+`{station, channel, callsign, now, ids: {cw: {...}, beacon: {...}}, tx_since_id: {...}}` for the selected channel
+(`?channel=`). Both kinds are always present.
 
 | Field | Meaning |
 |---|---|
@@ -184,6 +192,20 @@ kinds are always present.
 | `tolerance_s` | allowed lateness from the spread of gaps |
 | `overdue`, `late_s` | as `rfwatch_id_overdue`; seconds past `expected_next + tolerance` |
 | `last_decode` (`cw` only) | last plausible CW decode, matched or not: `ts`, `text`, `wpm`, `pitch_hz`, `match`; `null` if none |
+
+`tx_since_id` (decision 37) is `{"enabled": false}` when the detector is off (`id.max_tx_without_id_s = 0`, or no
+ID kind that could reset it), else:
+
+| Field | Meaning |
+|---|---|
+| `enabled` | `true` |
+| `limit_s`, `idle_s` | `id.max_tx_without_id_s`, `id.id_gap_idle_s` |
+| `id_kinds` | what resets the clock: `cw` (matched CW), `cw_unmatched` (`id.id_gap_unmatched_cw`), `beacon` (`id.id_gap_beacon`, DMR with beacons on) |
+| `last_id`, `last_id_kind` | the last ID that reset the clock; `null` before the first since start-up |
+| `since_id_s` | as `rfwatch_tx_since_id_seconds` (0 with no open communication) |
+| `over_limit` | `since_id_s > limit_s` |
+| `gaps` | as `rfwatch_id_gap_total` |
+| `run` | the open communication, or `null`: `start`, `clock_start`, `clock_from` (`id` / `run_start`), `last_tx_end`, `transmissions`, `airtime_s`, `over_limit_transmissions`, `max_since_id_s`, `flagged` (an `id_gap` was sent), `ends_in_s` (idle time left before it closes) |
 
 ### `GET /api/v1/rf`
 

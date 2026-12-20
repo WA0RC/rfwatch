@@ -268,6 +268,10 @@ td .sub .flag {
 .match {
   font-size: 0.85rem;
 }
+.card.id .txgap {
+  font-size: 0.85rem;
+  margin-top: 0.25rem;
+}
 .match.ok {
   color: var(--ok);
 }

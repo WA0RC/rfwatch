@@ -34,6 +34,13 @@ GitHub issues, one milestone per phase (0 spike on real RF, 1 MVP, 2 ID learning
 - **Whole binary:** `scripts/e2e-synth.sh` replays a 150 s synthetic hotspot recording and checks the JSON events;
   `scripts/e2e-multich.sh` replays three hotspots in one 2.4 MS/s recording (two on adjacent 25 kHz channels) and
   checks that each channel reports only its own carriers, CW IDs and CFO.
+- **Event-level replays of real traffic:** `crates/rfwatch/src/testdata/id-gap-overnight.txt` is five hours of
+  the home test bed's two hotspots (06:02-11:08 UTC on 2026-12-20, from the live `/api/v1/history`: carrier start
+  and end, kind, CW decodes; no callsigns of users or radio IDs). The `id_gap` tests feed it through `Monitor` as
+  receiver and decoder events with a 1 s tick and check the gaps against the figures worked out from the same data
+  by hand: ferro-2w 5 runs and 41 transmissions past 10 min, ferro-pi5 5 runs (worst 1859 s between CW IDs), or 2
+  runs and 4 transmissions when beacons count as IDs. Recording events instead of IQ keeps a night in 13 KB; take a
+  new dump with `GET /api/v1/history?since=...&limit=5000` when a detector needs the timing of real traffic.
 - **Real RF (phase 0):** record IQ from the home rigs with `rtl_sdr`, keep the captures as fixtures, and check the
   decoder path against what the rigs logged (FerroSpot MQTT `received network` lines = transmitted to RF).
 

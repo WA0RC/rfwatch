@@ -473,7 +473,7 @@
       "id": 5,
       "type": "table",
       "title": "ID and ground-truth events (Loki)",
-      "description": "id_overdue / id_ok per ID kind, gt_missing (station reported a TX that was not heard) and gt_unexpected (RF that no station report explains). Fields: docs/data-format.md.",
+      "description": "id_overdue / id_ok per ID kind, id_gap / id_gap_end (a transmission ended more than id.max_tx_without_id_s after the last ID, and the ID or idle end of that run), gt_missing (station reported a TX that was not heard) and gt_unexpected (RF that no station report explains). Fields: docs/data-format.md.",
       "datasource": {
         "type": "loki",
         "uid": "${ds_loki}"
@@ -491,7 +491,7 @@
             "uid": "${ds_loki}"
           },
           "refId": "A",
-          "expr": "$log_selector |= \"rf-monitor\" | json event, station, site | station=~\"$station\" | site=~\"$site\" | event=~\"gt_missing|gt_unexpected|id_overdue|id_ok\"",
+          "expr": "$log_selector |= \"rf-monitor\" | json event, station, site | station=~\"$station\" | site=~\"$site\" | event=~\"gt_missing|gt_unexpected|id_overdue|id_ok|id_gap|id_gap_end\"",
           "queryType": "range",
           "maxLines": 200
         }
@@ -534,6 +534,14 @@
                       "id_ok": {
                         "color": "green",
                         "index": 3
+                      },
+                      "id_gap": {
+                        "color": "red",
+                        "index": 4
+                      },
+                      "id_gap_end": {
+                        "color": "orange",
+                        "index": 5
                       }
                     }
                   }
@@ -579,7 +587,10 @@
                 "fs_mode",
                 "from",
                 "to",
-                "dur"
+                "dur",
+                "since_id_s",
+                "transmissions",
+                "reason"
               ]
             }
           }
@@ -627,7 +638,7 @@
             "uid": "${ds_loki}"
           },
           "refId": "A",
-          "expr": "sum by (station, event) (count_over_time($log_selector |= \"rf-monitor\" | json event, station, site | station=~\"$station\" | site=~\"$site\" | event=~\"gt_missing|gt_unexpected|id_overdue\" [1h]))",
+          "expr": "sum by (station, event) (count_over_time($log_selector |= \"rf-monitor\" | json event, station, site | station=~\"$station\" | site=~\"$site\" | event=~\"gt_missing|gt_unexpected|id_overdue|id_gap\" [1h]))",
           "queryType": "range",
           "maxLines": 200,
           "legendFormat": "{{station}} {{event}}"
@@ -1977,6 +1988,79 @@
       }
     },
     {
+      "id": 27,
+      "type": "timeseries",
+      "title": "TX since last ID",
+      "description": "Seconds from the last ID (or the start of the communication) to the end of the latest transmission, per channel; 0 when no communication is open. The red line is Part 97.119(a)'s 10 minutes (RFWatchTxWithoutId).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${ds_prometheus}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 53,
+        "w": 12,
+        "h": 7
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds_prometheus}"
+          },
+          "refId": "A",
+          "expr": "max by (channel) (rfwatch_tx_since_id_seconds{station=\"$station\", site=~\"$site\"})",
+          "legendFormat": "{{channel}}",
+          "range": true,
+          "instant": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "unit": "s",
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "purple"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "transparent"
+              },
+              {
+                "value": 600,
+                "color": "red"
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      }
+    },
+    {
       "id": 24,
       "type": "timeseries",
       "title": "Ground truth per 15 min",
@@ -1986,9 +2070,9 @@
         "uid": "${ds_prometheus}"
       },
       "gridPos": {
-        "x": 0,
+        "x": 12,
         "y": 53,
-        "w": 8,
+        "w": 12,
         "h": 7
       },
       "targets": [
@@ -2085,9 +2169,9 @@
         "uid": "${ds_prometheus}"
       },
       "gridPos": {
-        "x": 8,
-        "y": 53,
-        "w": 8,
+        "x": 0,
+        "y": 60,
+        "w": 12,
         "h": 7
       },
       "targets": [
@@ -2158,9 +2242,9 @@
         "uid": "${ds_prometheus}"
       },
       "gridPos": {
-        "x": 16,
-        "y": 53,
-        "w": 8,
+        "x": 12,
+        "y": 60,
+        "w": 12,
         "h": 7
       },
       "targets": [

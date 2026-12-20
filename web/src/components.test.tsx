@@ -73,6 +73,32 @@ describe("IdCard", () => {
     expect(within(card).getByText(/matches NZ0P/)).toBeTruthy();
   });
 
+  it("shows how far the open communication is from the no-ID limit", () => {
+    render(<IdCard kind="cw" e={dmrStatus.ids.cw} extra={dmrIds.ids.cw} gap={dmrIds.tx_since_id} />);
+    const card = screen.getByRole("region", { name: "CW ID" });
+    expect(within(card).getByText("TX since ID: 3 min of 10 min")).toBeTruthy();
+    expect(within(card).queryByText(/Transmitting without ID/)).toBeNull();
+  });
+
+  it("warns in words when a transmission ended past the no-ID limit, on the CW card only", () => {
+    const run = { ...dmrIds.tx_since_id!.run!, transmissions: 27, over_limit_transmissions: 14, flagged: true };
+    const gap = { ...dmrIds.tx_since_id!, since_id_s: 1230, max_since_id_s: 1230, over_limit: true, gaps: 1, run };
+    render(<IdCard kind="cw" e={dmrStatus.ids.cw} extra={dmrIds.ids.cw} gap={gap} />);
+    const card = screen.getByRole("region", { name: "CW ID" });
+    const line = within(card).getByRole("status");
+    expect(line.textContent).toBe(
+      "⚠ Transmitting without ID: the last transmission ended 21 min after the last ID (limit 10 min, 14 transmissions over) · 1 gap since start",
+    );
+    expect(line.querySelector("[aria-hidden]")?.textContent).toBe("⚠");
+    cleanup();
+    render(<IdCard kind="beacon" e={dmrStatus.ids.beacon} extra={dmrIds.ids.beacon} gap={gap} />);
+    expect(screen.queryByText(/Transmitting without ID/)).toBeNull();
+    cleanup();
+    // Detector off, or an older server without the block: nothing.
+    render(<IdCard kind="cw" e={dmrStatus.ids.cw} extra={dmrIds.ids.cw} gap={{ enabled: false }} />);
+    expect(screen.queryByText(/TX since ID|Transmitting without ID/)).toBeNull();
+  });
+
   it("says overdue in text, not only colour, and shows a learned-only period", () => {
     const e = { ...dmrStatus.ids.beacon, mode: "periodic" as const, overdue: true, late_s: 130, expected_in_s: -190, learned_period_s: 597 };
     const extra = { ...dmrIds.ids.beacon, configured_period_s: null };
