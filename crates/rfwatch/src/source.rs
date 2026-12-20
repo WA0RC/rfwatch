@@ -223,6 +223,7 @@ pub async fn run_file(
         .ok_or_else(|| anyhow::anyhow!("no IQ format for {}", cfg.sdr.file))?;
     let f = tokio::fs::File::open(&cfg.sdr.file).await?;
     tracing::info!(file = %cfg.sdr.file, %format, "replaying IQ file");
+    let _ = state.send(SourceState::Up).await;
     replay(f, format, &cfg, &data).await?;
     let _ = state.send(SourceState::Down("end of file".into())).await;
     Ok(())
@@ -289,6 +290,29 @@ mod tests {
         assert_eq!(c[2], [0x05, 0xff, 0xff, 0xff, 0xfd]); // -3 ppm
         assert_eq!(c[4], [0x03, 0, 0, 0, 1]);
         assert_eq!(c[5], [0x04, 0, 0, 0, 125]);
+    }
+
+    #[tokio::test]
+    async fn file_source_reports_up_then_down() {
+        let path = std::env::temp_dir().join(format!("rfwatch-src-{}.cs8", std::process::id()));
+        std::fs::write(&path, [0u8; 1_000]).unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("RFWATCH_SDR_SOURCE".into(), "file".into());
+        env.insert("RFWATCH_SDR_REALTIME".into(), "false".into());
+        env.insert("RFWATCH_SDR_FILE".into(), path.display().to_string());
+        env.insert("RFWATCH_SDR_SAMPLE_RATE".into(), "240000".into());
+        let cfg = Config::from_parts("[channel]\nfreq_hz = 433650000\n", &env).unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        let (stx, mut srx) = mpsc::channel(4);
+        run_file(Arc::new(cfg), tx, stx).await.unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(srx.recv().await, Some(SourceState::Up));
+        assert!(matches!(srx.recv().await, Some(SourceState::Down(_))));
+        assert!(matches!(rx.recv().await, Some(Chunk::Reset(_))));
+        let Some(Chunk::Data { format, bytes }) = rx.recv().await else {
+            panic!("no data");
+        };
+        assert_eq!((format, bytes.len()), (IqFormat::Cs8, 1_000));
     }
 
     #[test]
