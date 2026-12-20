@@ -59,6 +59,11 @@ enum Cmd {
         seconds: f64,
         #[arg(long, default_value_t = 30.0)]
         id_every: f64,
+        /// Multi-channel recording (repeatable): `FREQ_HZ[,CALLSIGN[,CFO_HZ[,ID_EVERY_S[,FIRST_S]]]]`,
+        /// tuned to `sdr.center_hz`. Defaults: station callsign, 180 Hz, `--id-every`,
+        /// first ID staggered by 1.5 s per channel. Without it, the config's single channel.
+        #[arg(long = "channel", value_name = "SPEC")]
+        channels: Vec<rfwatch_dsp::synth::ChannelSpec>,
     },
 }
 
@@ -91,35 +96,8 @@ fn main() -> anyhow::Result<()> {
             out,
             seconds,
             id_every,
-        } => {
-            use std::io::Write as _;
-            let call = if cfg.station.callsign.is_empty() {
-                "N0CALL"
-            } else {
-                &cfg.station.callsign
-            };
-            let offset = cfg.channel.freq_hz as f64 - cfg.sdr.center_hz as f64;
-            let synth = rfwatch_dsp::synth::Synth::hotspot(
-                cfg.sdr.sample_rate,
-                offset,
-                seconds,
-                id_every,
-                call,
-            );
-            let mut w = std::io::BufWriter::new(std::fs::File::create(&out)?);
-            let mut err = None;
-            synth.render(|b| {
-                if err.is_none() {
-                    err = w.write_all(b).err();
-                }
-            });
-            if let Some(e) = err {
-                return Err(e.into());
-            }
-            w.flush()?;
-            eprintln!("wrote {} ({} bursts)", out.display(), synth.bursts.len());
-            Ok(())
-        }
+            channels,
+        } => write_synth(&cfg, &out, seconds, id_every, &channels),
         Cmd::Run { exit_at_eof } => {
             if path.is_none() {
                 tracing::warn!(config = %cli.config.display(), "config file not found; using defaults + environment");
@@ -130,6 +108,92 @@ fn main() -> anyhow::Result<()> {
                 .block_on(run(cfg, exit_at_eof))
         }
     }
+}
+
+/// The `synth` subcommand: one channel from the config, or several from `--channel`.
+fn write_synth(
+    cfg: &Config,
+    out: &std::path::Path,
+    seconds: f64,
+    id_every: f64,
+    channels: &[rfwatch_dsp::synth::ChannelSpec],
+) -> anyhow::Result<()> {
+    use rfwatch_dsp::synth::{MultiSynth, Synth, SynthChannel};
+    use std::io::Write as _;
+    let call = if cfg.station.callsign.is_empty() {
+        "N0CALL"
+    } else {
+        &cfg.station.callsign
+    };
+    let centre = cfg.sdr.center_hz as f64;
+    let synth = if channels.is_empty() {
+        let s = Synth::hotspot(
+            cfg.sdr.sample_rate,
+            cfg.channel.freq_hz as f64 - centre,
+            seconds,
+            id_every,
+            call,
+        );
+        MultiSynth {
+            sample_rate: s.sample_rate,
+            total_s: s.total_s,
+            noise: s.noise,
+            seed: s.seed,
+            channels: vec![SynthChannel {
+                offset_hz: s.offset_hz,
+                bursts: s.bursts,
+            }],
+        }
+    } else {
+        let half = f64::from(cfg.sdr.sample_rate) / 2.0;
+        let mut chans = Vec::new();
+        for (i, c) in channels.iter().enumerate() {
+            let offset = c.freq_hz as f64 - centre;
+            anyhow::ensure!(
+                offset.abs() < half,
+                "--channel {}: {offset} Hz from sdr.center_hz is outside ±{half} Hz",
+                c.freq_hz
+            );
+            chans.push(SynthChannel::hotspot(
+                offset,
+                seconds,
+                c.id_every_s.unwrap_or(id_every),
+                c.callsign.as_deref().unwrap_or(call),
+                c.cfo_hz.unwrap_or(180.0),
+                c.first_s.unwrap_or(2.0 + 1.5 * i as f64),
+            ));
+        }
+        // Keep the summed peak inside full scale.
+        let amp = (0.8 / chans.len() as f64).min(0.4);
+        for b in chans.iter_mut().flat_map(|c| c.bursts.iter_mut()) {
+            b.amplitude = amp;
+        }
+        MultiSynth {
+            sample_rate: cfg.sdr.sample_rate,
+            total_s: seconds,
+            noise: 0.02,
+            seed: 7,
+            channels: chans,
+        }
+    };
+    let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
+    let mut err = None;
+    synth.render(|b| {
+        if err.is_none() {
+            err = w.write_all(b).err();
+        }
+    });
+    if let Some(e) = err {
+        return Err(e.into());
+    }
+    w.flush()?;
+    let bursts: usize = synth.channels.iter().map(|c| c.bursts.len()).sum();
+    eprintln!(
+        "wrote {} ({} channel(s), {bursts} bursts)",
+        out.display(),
+        synth.channels.len()
+    );
+    Ok(())
 }
 
 fn receiver_config(cfg: &Config) -> ReceiverConfig {

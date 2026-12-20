@@ -23,13 +23,16 @@
 | Crate / dir | Role |
 |---|---|
 | `crates/rfwatch-config` | Config model, TOML + env overrides, validation, `rtl_tcp` / DSD-neo argument builders |
-| `crates/rfwatch-dsp` | Pure DSP, no I/O: `Receiver` (cu8 in → audio + carrier/CW events), filters, discriminator, carrier detector, CW decoder, synthesizer |
+| `crates/rfwatch-dsp` | Pure DSP, no I/O: `Receiver` (cu8 in → audio + carrier/CW events), filters, discriminator, carrier detector, CW decoder, synthesizer (one channel, or several in one stream with `MultiSynth`) |
 | `crates/rfwatch-learn` | `IdLearner`: ID period, mode, next expected, overdue |
 | `crates/rfwatch` | The service: sources, DSP thread, decoder supervisor, `Monitor`, exporters, web server, CLI |
 | `web/` | Preact UI, embedded into the binary at build time (`rust-embed`) |
 | `upstream/` | DSD-neo and mbelib-neo submodules, built into the image |
 
 ## Data flow details
+
+One channel per instance today; several channels per dongle are designed in [multichannel.md](multichannel.md).
+
 
 - **Source**: `rtl_tcp` client (12-byte greeting, then tuning commands: sample rate, frequency, ppm, gain mode/gain,
   AGC off), or `.cu8` file replay (optionally paced in real time). Chunks of 32 KiB go into a bounded channel; a full
