@@ -14,7 +14,8 @@ device = "00001090"         # dongle serial (`rtl_test` lists them)
 center_hz = 438_550_000
 sample_rate = 2_400_000     # 2.304 or 2.048 MS/s work too (2.048: fractional resampler)
 gain_db = 0.0               # milliwatt hotspots a few metres away: minimum gain
-ppm = 0
+ppm = 0                     # whole ppm, sent to the tuner (`rfwatch calibrate` suggests both)
+ppm_fine = 0.0              # sub-ppm remainder, corrected in software
 
 # DSD-neo children get ports by channel index: decoder.pcm_port + i and
 # decoder.api_port + i (7355/9911, 7356/9912, ...) unless a channel sets its own.

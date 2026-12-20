@@ -12,7 +12,8 @@ callsign = "NZ0P"
 device = "00001090"         # dongle serial (`rtl_test` lists them; set one with `rtl_eeprom -s`)
 center_hz = 438_550_000     # 100 kHz below the channel
 gain_db = 0.0               # 10 mW a few metres away: start at minimum gain
-ppm = 0
+ppm = 0                     # whole ppm, sent to the tuner (`rfwatch calibrate` suggests both)
+ppm_fine = 0.0              # sub-ppm remainder, corrected in software
 
 [channel]
 freq_hz = 438_650_000

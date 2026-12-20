@@ -55,6 +55,7 @@ configured name; single `[channel]` configs: `station.name`). Counters end in `_
 | `rfwatch_adc_samples_total` | counter | | complex IQ samples received from the ADC, since RFWatch started (survives SDR reconnects). Per stream, present from start-up (0 before the first sample) |
 | `rfwatch_adc_clipped_total` | counter | | I/Q components received at the rails (up to two per sample), same thresholds and scope as `rfwatch_adc_clip_ratio`. Clipped share over a window: `rate(rfwatch_adc_clipped_total[15m]) / (2 * rate(rfwatch_adc_samples_total[15m]))` (issue #44, decision 31) |
 | `rfwatch_stream_lag_seconds` | gauge | | wall minus stream time (sample loss) |
+| `rfwatch_sdr_ppm_correction` | gauge | | frequency correction in force, ppm: `sdr.ppm` (sent to the tuner) plus `sdr.ppm_fine` (applied in the channel mixers, decision 33) |
 | `rfwatch_sdr_gain_db` | gauge | | tuner gain in use: `sdr.gain_db` snapped to the nearest step the tuner supports; for `soapy`, the overall gain the driver reports (absent with AGC, file sources, or before the source first connects) |
 | `rfwatch_last_heard_timestamp_seconds` | gauge | `channel` | Unix time of the last carrier |
 | `rfwatch_airtime_seconds_total` | counter | `channel` | carrier seconds heard |
@@ -120,6 +121,7 @@ the kept kinds today) pass every filter. `heard` and `history` answers add `chan
 | Field | Meaning |
 |---|---|
 | `name`, `freq_hz`, `offset_hz`, `mode` | configuration (`offset_hz` = `freq_hz − sdr.center_hz`) |
+| `fine_correction_hz` | software mixer shift from `sdr.ppm_fine` at this channel, `-ppm_fine × freq_hz / 10⁶` (0 when unset; decision 33) |
 | `state` | `on_air` (a carrier is open), `idle`, or `sdr_down` (the stream is down) |
 | `carrier`, `floor_dbfs`, `power_dbfs`, `cfo_hz` | the receiver's last readings |
 | `decoder` | `{enabled, up}` |
@@ -189,7 +191,8 @@ default 20), `kind` (as for history, without `id`) and `channel`.
 
 | Field | Meaning |
 |---|---|
-| `freq_hz`, `ppm` | channel frequency and configured `sdr.ppm` correction |
+| `freq_hz`, `ppm` | channel frequency and configured `sdr.ppm` correction (whole ppm, sent to the tuner) |
+| `ppm_fine`, `fine_correction_hz` | configured `sdr.ppm_fine` (applied in software, decision 33) and its mixer shift at this channel in Hz; `cfo_hz` is already corrected by both |
 | `n`, `count` | requested and used transmissions |
 | `first`, `last` | end time of the oldest and newest used |
 | `cfo_hz`, `rssi_dbfs`, `snr_db` | each `{count, last, median, p95}` (nearest-rank p95 of the signed value, 0.1 rounding). `cfo_hz.count` can be lower when no offset was measured |
@@ -210,6 +213,8 @@ helper's header (decision 24):
 | `gain_requested_db` | `sdr.gain_db` as configured (`null` = AGC, or `soapy` with per-element `sdr.gains`) |
 | `gain_db` | `rtl_tcp`: gain sent to the tuner, the nearest supported step. `soapy`: overall gain the driver reports. `null` = AGC or not connected |
 | `bias_tee` | `true` only when `sdr.bias_tee` is set and RFWatch switched it on |
+| `ppm`, `ppm_fine` | frequency correction in force (decision 33): `sdr.ppm` (tuner) and `sdr.ppm_fine` (software); the total is their sum |
+| `fine_correction_hz` | the selected channel's software mixer shift, `-ppm_fine × freq_hz / 10⁶` Hz |
 
 ## `rfwatch calibrate --json`
 
@@ -223,13 +228,16 @@ or failed (no IQ, bad options: no object). Frequencies in Hz, `*_ppm` in parts p
 | `ok`, `reason` | accepted, or why not (`reason` is `null` when `ok`) |
 | `source`, `center_hz`, `sample_rate`, `seconds` | what was measured: `rtl_tcp`/`soapy`/`file`, tuner centre used, rate, seconds analysed |
 | `reference_hz` | `--freq` |
-| `measured_hz` | carrier frequency as the dongle hears it (median of the one-second segments) |
+| `measured_hz` | carrier frequency as the dongle hears it with the correction in force, `sdr.ppm` and `sdr.ppm_fine` (median of the one-second segments) |
 | `offset_hz`, `offset_ppm` | `measured_hz - reference_hz`, and that over `reference_hz` × 10⁶ |
 | `applied_ppm` | `sdr.ppm` (or `--ppm`) in force while measuring |
-| `dongle_ppm` | the dongle's error with no correction: `applied_ppm - offset_ppm` (positive = crystal fast) |
+| `applied_ppm_fine` | `sdr.ppm_fine` (or `--ppm-fine`) in force while measuring (software, decision 33) |
+| `dongle_ppm` | the dongle's error with no correction: `applied_ppm + applied_ppm_fine - offset_ppm` (positive = crystal fast) |
 | `suggested_ppm` | `round(dongle_ppm)`, the `sdr.ppm` to set (integer: `rtl_tcp` takes whole ppm) |
-| `residual_ppm`, `residual_hz` | `suggested_ppm - dongle_ppm`: the offset still read with the suggestion applied, in ppm and at `reference_hz` |
-| `channels` | `[{ "channel", "freq_hz", "residual_hz" }]`: `residual_ppm` at each configured channel, the dongle's share of CFO there |
+| `suggested_ppm_fine` | `dongle_ppm - suggested_ppm` (4 decimals, \|x\| ≤ 0.5), the `sdr.ppm_fine` to set with it |
+| `suggested_config` | the `[sdr]` lines to paste, e.g. `["ppm = 1", "ppm_fine = -0.3626"]` |
+| `residual_ppm`, `residual_hz` | `suggested_ppm - dongle_ppm`: the offset still read with only `suggested_ppm` applied (`ppm_fine = 0`), in ppm and at `reference_hz`; `suggested_ppm_fine` (= `-residual_ppm`) removes it |
+| `channels` | `[{ "channel", "freq_hz", "residual_hz" }]`: `residual_ppm` at each configured channel, the dongle's share of CFO there without `ppm_fine` (and the mixer shift `ppm_fine` applies there) |
 | `snr_db` | carrier over the median noise bin in the search window (11.7 Hz bins) |
 | `spread_hz`, `range_hz`, `stderr_hz` | standard deviation, max - min and standard error of the used segment frequencies |
 | `segments`, `segments_used` | one-second segments analysed, and those above `--min-snr-db` |

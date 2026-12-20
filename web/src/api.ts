@@ -168,6 +168,10 @@ export interface Stat {
 export interface RfSummary {
   freq_hz: number;
   ppm: number;
+  /** `sdr.ppm_fine`, applied in software; absent from servers before decision 33. */
+  ppm_fine?: number;
+  /** Mixer shift from `ppm_fine` at this channel, Hz. */
+  fine_correction_hz?: number;
   n: number;
   count: number;
   first: string | null;

@@ -22,12 +22,21 @@
 //! After applying the suggestion, readings at any frequency `f` keep a residual
 //! offset of `(suggested - e) × f / 10⁶` Hz (CFO sign), because `rtl_tcp` takes
 //! whole ppm: the dongle's remaining share of every CFO reading at `f`.
+//!
+//! # Fine correction (decision 33)
+//!
+//! `sdr.ppm_fine` takes that remainder in software: `run` and `calibrate` move
+//! each mixer by `-ppm_fine × f / 10⁶` Hz ([`Config::mixer_offset_hz`]), so the
+//! correction in force is `p = sdr.ppm + sdr.ppm_fine` and the formulas above
+//! hold with that `p`. The suggestion is `sdr.ppm = round(e)` plus
+//! `sdr.ppm_fine = e - round(e)` (= `-residual_ppm`); with both applied the
+//! offset reads about 0 at every frequency.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use rfwatch_config::{Config, SourceKind, USABLE_SPAN};
+use rfwatch_config::{Config, PPM_FINE_RANGE, SourceKind, USABLE_SPAN};
 use rfwatch_dsp::calibrate::{CarrierMeter, MAX_SEARCH_HZ, Measurement, MeterConfig};
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -50,6 +59,8 @@ pub struct Opts {
     pub tune_offset_hz: u32,
     /// Measure with this `sdr.ppm` instead of the configured one.
     pub ppm: Option<i32>,
+    /// Measure with this `sdr.ppm_fine` instead of the configured one.
+    pub ppm_fine: Option<f64>,
     pub gain_db: Option<f32>,
     pub min_snr_db: f64,
     pub max_spread_hz: f64,
@@ -63,6 +74,7 @@ impl Default for Opts {
             search_hz: 10_000.0,
             tune_offset_hz: 100_000,
             ppm: None,
+            ppm_fine: None,
             gain_db: None,
             min_snr_db: 15.0,
             max_spread_hz: 3.0,
@@ -89,19 +101,28 @@ pub struct Report {
     pub center_hz: u64,
     pub sample_rate: u32,
     pub seconds: f64,
-    /// Measured carrier frequency (centre + baseband offset, nominal frame).
+    /// Measured carrier frequency (centre + baseband offset), in the frame
+    /// corrected by `sdr.ppm` (tuner) and `sdr.ppm_fine` (software).
     pub measured_hz: f64,
     /// `measured_hz - reference_hz` (same sign as CFO).
     pub offset_hz: f64,
     pub offset_ppm: f64,
     /// `sdr.ppm` in force while measuring.
     pub applied_ppm: i32,
-    /// The dongle's error with no correction: `applied_ppm - offset_ppm` (positive = crystal fast).
+    /// `sdr.ppm_fine` in force while measuring (software, decision 33).
+    pub applied_ppm_fine: f64,
+    /// The dongle's error with no correction:
+    /// `applied_ppm + applied_ppm_fine - offset_ppm` (positive = crystal fast).
     pub dongle_ppm: f64,
     /// `round(dongle_ppm)`: the `sdr.ppm` to set.
     pub suggested_ppm: i32,
-    /// `suggested_ppm - dongle_ppm`: the offset (CFO sign) still read with the
-    /// suggestion applied, because `rtl_tcp` takes whole ppm.
+    /// `dongle_ppm - suggested_ppm`: the `sdr.ppm_fine` to set with it.
+    pub suggested_ppm_fine: f64,
+    /// The `[sdr]` lines to paste: `ppm = N` and `ppm_fine = X`.
+    pub suggested_config: Vec<String>,
+    /// `suggested_ppm - dongle_ppm`: the offset (CFO sign) still read with only
+    /// the whole-ppm suggestion applied (`sdr.ppm_fine = 0`), because `rtl_tcp`
+    /// takes whole ppm. `suggested_ppm_fine` removes it.
     pub residual_ppm: f64,
     /// `residual_ppm` at the reference frequency.
     pub residual_hz: f64,
@@ -134,13 +155,22 @@ impl Report {
         checked: Result<(), String>,
     ) -> Self {
         let reference = reference_hz as f64;
-        let measured_hz = cfg.sdr.center_hz as f64 + m.freq_hz;
+        // The meter's mixer carries the fine correction (as `run`'s do); its
+        // frequency is relative to that, so this is the corrected frame.
+        let shift = cfg.fine_correction_hz(reference_hz);
+        let measured_hz = cfg.sdr.center_hz as f64 + m.freq_hz - shift;
         let offset_hz = measured_hz - reference;
         let offset_ppm = offset_hz / reference * 1e6;
         let applied_ppm = cfg.sdr.ppm;
-        let dongle_ppm = f64::from(applied_ppm) - offset_ppm;
+        let dongle_ppm = cfg.ppm_total() - offset_ppm;
         let suggested_ppm = dongle_ppm.round().clamp(-200.0, 200.0) as i32;
         let residual_ppm = f64::from(suggested_ppm) - dongle_ppm;
+        let suggested_ppm_fine =
+            round4(-residual_ppm).clamp(*PPM_FINE_RANGE.start(), *PPM_FINE_RANGE.end()) + 0.0; // no "-0"
+        let suggested_config = vec![
+            format!("ppm = {suggested_ppm}"),
+            format!("ppm_fine = {suggested_ppm_fine:.4}"),
+        ];
         let channels = cfg
             .plan()
             .into_iter()
@@ -174,8 +204,11 @@ impl Report {
             offset_hz: round3(offset_hz),
             offset_ppm: round4(offset_ppm),
             applied_ppm,
+            applied_ppm_fine: cfg.sdr.ppm_fine,
             dongle_ppm: round4(dongle_ppm),
             suggested_ppm,
+            suggested_ppm_fine,
+            suggested_config,
             residual_ppm: round4(residual_ppm),
             residual_hz: round3(residual_ppm * reference / 1e6),
             channels,
@@ -230,26 +263,40 @@ impl Report {
         }
         let _ = writeln!(
             s,
-            "dongle       {:+.4} ppm with no correction ({}; measured with sdr.ppm = {})",
+            "dongle       {:+.4} ppm with no correction ({}; measured with sdr.ppm = {}{})",
             self.dongle_ppm,
             if self.dongle_ppm >= 0.0 {
                 "crystal fast, hears signals low"
             } else {
                 "crystal slow, hears signals high"
             },
-            self.applied_ppm
+            self.applied_ppm,
+            if self.applied_ppm_fine == 0.0 {
+                String::new()
+            } else {
+                format!(", sdr.ppm_fine = {}", self.applied_ppm_fine)
+            }
         );
         let _ = writeln!(
             s,
-            "suggested    sdr.ppm = {}   (residual {:+.4} ppm: {:+.1} Hz here)",
-            self.suggested_ppm, self.residual_ppm, self.residual_hz
+            "suggested    sdr.ppm = {}, sdr.ppm_fine = {:+.4}   (total {:+.4} ppm)",
+            self.suggested_ppm, self.suggested_ppm_fine, self.dongle_ppm
+        );
+        let _ = writeln!(
+            s,
+            "             without ppm_fine the residual is {:+.4} ppm: {:+.1} Hz here",
+            self.residual_ppm, self.residual_hz
         );
         for c in &self.channels {
             let _ = writeln!(
                 s,
-                "             residual at {} ({} Hz): {:+.1} Hz",
+                "             residual at {} ({} Hz): {:+.1} Hz, which ppm_fine removes",
                 c.channel, c.freq_hz, c.residual_hz
             );
+        }
+        let _ = writeln!(s, "config       paste into [sdr]:");
+        for l in &self.suggested_config {
+            let _ = writeln!(s, "               {l}");
         }
         let _ = writeln!(s, "confidence   {}", self.confidence);
         s
@@ -290,6 +337,15 @@ pub fn tuned_config(cfg: &Config, o: &Opts) -> anyhow::Result<Config> {
     if let Some(p) = o.ppm {
         anyhow::ensure!((-200..=200).contains(&p), "--ppm must be within -200..200");
         c.sdr.ppm = p;
+    }
+    if let Some(f) = o.ppm_fine {
+        anyhow::ensure!(
+            PPM_FINE_RANGE.contains(&f),
+            "--ppm-fine must be within {}..{}",
+            PPM_FINE_RANGE.start(),
+            PPM_FINE_RANGE.end()
+        );
+        c.sdr.ppm_fine = f;
     }
     if o.gain_db.is_some() {
         c.sdr.gain_db = o.gain_db;
@@ -345,7 +401,7 @@ pub async fn measure(cfg: Config, o: &Opts) -> anyhow::Result<Report> {
     let cfg = Arc::new(cfg);
     let mut meter = CarrierMeter::new(MeterConfig {
         sample_rate: cfg.sdr.sample_rate,
-        offset_hz: o.freq_hz as f64 - cfg.sdr.center_hz as f64,
+        offset_hz: cfg.mixer_offset_hz(o.freq_hz),
         search_hz: o.search_hz,
     });
     let (chunk_tx, mut chunk_rx) = mpsc::channel::<Chunk>(64);
@@ -356,6 +412,7 @@ pub async fn measure(cfg: Config, o: &Opts) -> anyhow::Result<Report> {
         reference_hz = o.freq_hz,
         center_hz = cfg.sdr.center_hz,
         ppm = cfg.sdr.ppm,
+        ppm_fine = cfg.sdr.ppm_fine,
         seconds = o.seconds,
         "calibrating"
     );
@@ -655,6 +712,150 @@ mod tests {
             );
             assert_eq!(r2.suggested_ppm, p, "stable on a re-run");
             assert!((r2.dongle_ppm - dongle).abs() < 0.002);
+        }
+    }
+
+    /// Issue #54, closed loop: a dongle 0.37 ppm fast (162 Hz at 438.65 MHz, below
+    /// one whole-ppm step) is calibrated on a reference, the printed `[sdr]` lines
+    /// are pasted into a config, and the channels' CFO then reads the
+    /// transmitters' own error within a few hertz, on several channels, at a
+    /// multiple of 48 kHz and at a rate that runs the fractional resampler.
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::too_many_lines)] // one closed loop: calibrate, re-measure, monitor
+    async fn ppm_fine_closes_the_loop_on_every_channel() {
+        use rfwatch_dsp::{MultiReceiver, RxEvent};
+        const DONGLE: f64 = 0.37;
+        const CENTER: u64 = 438_500_000;
+        // (channel frequency, transmitter's own error in Hz)
+        let chans = [
+            (438_600_000u64, 40.0f64),
+            (438_650_000, 0.0),
+            (438_750_000, -25.0),
+        ];
+        for rate in [960_000u32, 1_024_000] {
+            // 1. Calibrate on the reference, with no correction configured.
+            let path = std::env::temp_dir().join(format!(
+                "rfwatch-cal-fine-{}-{rate}.cu8",
+                std::process::id()
+            ));
+            recording(rate, DONGLE, 0, &path);
+            let o = Opts {
+                freq_hz: NOAA,
+                seconds: 3.0,
+                ..Opts::default()
+            };
+            let r = measure(tuned_config(&file_cfg(rate, &path, 0), &o).unwrap(), &o)
+                .await
+                .unwrap();
+            assert!(r.ok, "{r:?}");
+            assert_eq!(r.suggested_ppm, 0, "whole ppm can't help: {r:?}");
+            assert!((r.suggested_ppm_fine - DONGLE).abs() < 0.002, "{r:?}");
+            assert_eq!(r.suggested_config[0], "ppm = 0");
+            assert!(
+                r.suggested_config[1].starts_with("ppm_fine = 0.37"),
+                "{r:?}"
+            );
+            assert!(r.text().contains("ppm_fine = 0.37"), "{}", r.text());
+
+            // 2. Re-measure the same recording with the fine part applied: ~0 Hz.
+            let o2 = Opts {
+                ppm_fine: Some(r.suggested_ppm_fine),
+                ..o.clone()
+            };
+            let r2 = measure(tuned_config(&file_cfg(rate, &path, 0), &o2).unwrap(), &o2)
+                .await
+                .unwrap();
+            std::fs::remove_file(&path).ok();
+            assert!(r2.ok, "{r2:?}");
+            assert!(r2.offset_hz.abs() < 0.5, "{rate}: {r2:?}");
+            assert!((r2.dongle_ppm - DONGLE).abs() < 0.002, "{r2:?}");
+            assert!((r2.suggested_ppm_fine - r.suggested_ppm_fine).abs() < 0.002);
+            assert_eq!(r2.applied_ppm_fine, r.suggested_ppm_fine);
+
+            // 3. Paste the suggestion and monitor three channels heard by that dongle.
+            let toml = format!(
+                "[sdr]\ncenter_hz = {CENTER}\nsample_rate = {rate}\n{}\n{}",
+                r.suggested_config.join("\n"),
+                chans
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (f, _))| {
+                        format!("[[channel]]\nname = \"c{i}\"\nfreq_hz = {f}\nmode = \"fm\"\n")
+                    })
+                    .collect::<Vec<_>>()
+                    .concat()
+            );
+            let fixed = Config::from_parts(&toml, &BTreeMap::new()).unwrap();
+            let mut plain = fixed.clone();
+            plain.sdr.ppm_fine = 0.0;
+            let synth = MultiSynth {
+                sample_rate: rate,
+                total_s: 3.0,
+                noise: 0.02,
+                seed: 54,
+                channels: chans
+                    .iter()
+                    .map(|&(f, tx)| SynthChannel {
+                        offset_hz: f as f64 - CENTER as f64,
+                        bursts: vec![Burst {
+                            start_s: 0.5,
+                            dur_s: 2.0,
+                            cw: None,
+                            // A fast crystal tunes high and hears everything low.
+                            cfo_hz: tx - DONGLE * f as f64 / 1e6,
+                            amplitude: 0.15,
+                            fsk4: None,
+                        }],
+                    })
+                    .collect(),
+            };
+            let cfos = |cfg: &Config| {
+                let mut rx = MultiReceiver::new(&crate::receiver_configs(cfg));
+                let mut cfo = vec![Vec::new(); chans.len()];
+                synth.render(|b| {
+                    for (c, out) in cfo.iter_mut().zip(rx.process(IqFormat::Cu8, b)) {
+                        c.extend(out.events.into_iter().filter_map(|e| match e {
+                            RxEvent::CarrierEnd { cfo_hz, .. } => cfo_hz.map(f64::from),
+                            _ => None,
+                        }));
+                    }
+                });
+                cfo
+            };
+            for (i, ((f, tx), (got, raw))) in chans
+                .iter()
+                .zip(cfos(&fixed).iter().zip(&cfos(&plain)))
+                .enumerate()
+            {
+                let dongle_hz = DONGLE * *f as f64 / 1e6;
+                assert_eq!((got.len(), raw.len()), (1, 1), "{rate} c{i}");
+                assert!(
+                    (raw[0] - (tx - dongle_hz)).abs() < 5.0,
+                    "{rate} c{i}: uncorrected {} vs {}",
+                    raw[0],
+                    tx - dongle_hz
+                );
+                assert!(
+                    (got[0] - tx).abs() < 5.0,
+                    "{rate} c{i}: corrected CFO {} vs transmitter {tx}",
+                    got[0]
+                );
+                // The mixer moved by the dongle's error there, to the calibration's precision.
+                let moved = crate::receiver_configs(&fixed)[i].offset_hz
+                    - crate::receiver_configs(&plain)[i].offset_hz;
+                assert!(
+                    (moved + dongle_hz).abs() < 1.0,
+                    "{rate} c{i}: moved {moved} Hz"
+                );
+            }
+            // The residual calibrate reports per channel is the mixer shift that removes it.
+            let c0 = &r.channels[0];
+            let mut at = fixed.clone();
+            at.sdr.ppm_fine = r.suggested_ppm_fine;
+            assert!(
+                (c0.residual_hz - at.fine_correction_hz(c0.freq_hz)).abs() < 0.01,
+                "{c0:?}"
+            );
         }
     }
 

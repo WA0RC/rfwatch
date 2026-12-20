@@ -228,8 +228,15 @@ pub struct Sdr {
     /// tuner, it is snapped to the nearest step that tuner supports. For `soapy`, the
     /// overall gain (the driver distributes it), clamped to the device's range.
     pub gain_db: Option<f32>,
-    /// Crystal correction in ppm.
+    /// Crystal correction in whole ppm, sent to the tuner (`rtl_tcp -P`, command
+    /// 0x05; Soapy `--ppm`). `rfwatch calibrate` suggests it.
     pub ppm: i32,
+    /// Sub-ppm remainder of the correction, applied in software (decision 33): each
+    /// channel's mixer is moved by `-ppm_fine × freq_hz / 10⁶` Hz, so CFO, the
+    /// channel filter and the decoder audio sit in the corrected frame. The total
+    /// correction is `ppm + ppm_fine` (same sign as `ppm`); `calibrate` prints both.
+    /// Within [`PPM_FINE_RANGE`]; 0 = off (the DSP chain is unchanged).
+    pub ppm_fine: f64,
     /// Power the antenna port (bias tee, e.g. RTL-SDR Blog V3/V4) for an LNA or
     /// active antenna. Off unless set: `rtl_tcp -T` and command 0x0e are only
     /// sent when this is true. `rtl_tcp` only; for `soapy`, use the driver's setting
@@ -257,6 +264,11 @@ pub struct Sdr {
 /// Accepted `sdr.gain_db` range: covers every librtlsdr tuner table (FC0012/FC0013
 /// reach -9.9 dB, E4000 -1 dB, R820T/R828D top out at 49.6 dB).
 pub const GAIN_DB_RANGE: std::ops::RangeInclusive<f32> = -10.0..=50.0;
+
+/// Accepted `sdr.ppm_fine`: the remainder after whole ppm (`calibrate` suggests
+/// ±0.5), with room for a value kept across a re-rounded `sdr.ppm`. Bigger errors
+/// belong in `sdr.ppm`, where the tuner corrects the sample clock too.
+pub const PPM_FINE_RANGE: std::ops::RangeInclusive<f64> = -1.0..=1.0;
 
 impl Sdr {
     /// The file's sample format: `file_format`, else the one its extension names.
@@ -359,6 +371,7 @@ impl Default for Sdr {
             sample_rate: 960_000,
             gain_db: Some(10.0),
             ppm: 0,
+            ppm_fine: 0.0,
             bias_tee: false,
             args: String::new(),
             antenna: String::new(),
@@ -791,6 +804,35 @@ impl Config {
         Some((pcm, api))
     }
 
+    /// The software part of the frequency correction at `freq_hz` (decision 33):
+    /// `-sdr.ppm_fine × freq_hz / 10⁶` Hz, added to the channel's mixer offset.
+    /// A dongle `e` ppm fast, corrected by whole `sdr.ppm` in the tuner, hears a
+    /// signal at `f` about `(e - ppm) × f / 10⁶` Hz low (sample-clock error
+    /// included, to first order); `ppm_fine = e - ppm` moves the mixer there.
+    #[must_use]
+    pub fn fine_correction_hz(&self, freq_hz: u64) -> f64 {
+        -self.sdr.ppm_fine * freq_hz as f64 / 1e6
+    }
+
+    /// Mixer offset for a channel at `freq_hz`: `freq_hz - sdr.center_hz`, plus
+    /// [`Config::fine_correction_hz`] when `sdr.ppm_fine` is set. With
+    /// `ppm_fine = 0` it is exactly the uncorrected offset (bit for bit).
+    #[must_use]
+    pub fn mixer_offset_hz(&self, freq_hz: u64) -> f64 {
+        let nominal = freq_hz as f64 - self.sdr.center_hz as f64;
+        if self.sdr.ppm_fine == 0.0 {
+            nominal
+        } else {
+            nominal + self.fine_correction_hz(freq_hz)
+        }
+    }
+
+    /// The correction in force: `sdr.ppm + sdr.ppm_fine`.
+    #[must_use]
+    pub fn ppm_total(&self) -> f64 {
+        f64::from(self.sdr.ppm) + self.sdr.ppm_fine
+    }
+
     /// The channel plan: offsets, edge margins, neighbours and ports.
     #[must_use]
     pub fn plan(&self) -> Vec<PlanRow> {
@@ -951,6 +993,16 @@ impl Config {
         }
         if !(-200..=200).contains(&self.sdr.ppm) {
             bad("sdr.ppm", "must be within -200..200".into());
+        }
+        if !PPM_FINE_RANGE.contains(&self.sdr.ppm_fine) {
+            bad(
+                "sdr.ppm_fine",
+                format!(
+                    "must be within {}..{} (whole ppm go in sdr.ppm)",
+                    PPM_FINE_RANGE.start(),
+                    PPM_FINE_RANGE.end()
+                ),
+            );
         }
         match self.sdr.source {
             SourceKind::RtlTcp => {
@@ -1542,6 +1594,53 @@ mode = "dmr"
         assert_eq!(c.web.query_history, 20_000);
         assert!(!c.id.cw);
         assert_eq!(c.channel().freq_hz, 433_700_000);
+    }
+
+    #[test]
+    fn ppm_fine_is_validated_and_moves_the_mixer() {
+        let c = Config::from_parts(HOME_DMR, &env(&[])).unwrap();
+        assert_eq!(c.sdr.ppm_fine, 0.0);
+        let f = c.channel().freq_hz;
+        assert_eq!(
+            c.mixer_offset_hz(f).to_bits(),
+            (f as f64 - c.sdr.center_hz as f64).to_bits(),
+            "off = unchanged offset"
+        );
+        let c = Config::from_parts(
+            HOME_DMR,
+            &env(&[("RFWATCH_SDR_PPM", "1"), ("RFWATCH_SDR_PPM_FINE", "-0.37")]),
+        )
+        .unwrap();
+        assert!((c.ppm_total() - 0.63).abs() < 1e-12);
+        // -(-0.37) ppm at 438.65 MHz: the mixer moves 162.3 Hz up.
+        assert!((c.fine_correction_hz(438_650_000) - 162.3005).abs() < 1e-6);
+        assert!(
+            (c.mixer_offset_hz(f) - (f as f64 - c.sdr.center_hz as f64) - c.fine_correction_hz(f))
+                .abs()
+                < 1e-9
+        );
+        // An integer in TOML is accepted for the float key.
+        let text = HOME_DMR.replacen(
+            "center_hz = 433_550_000",
+            "center_hz = 433_550_000\nppm_fine = 1",
+            1,
+        );
+        assert_eq!(
+            Config::from_parts(&text, &env(&[])).unwrap().sdr.ppm_fine,
+            1.0
+        );
+        for bad in ["1.01", "-3", "nan", "inf"] {
+            let text = HOME_DMR.replacen(
+                "center_hz = 433_550_000",
+                &format!("center_hz = 433_550_000\nppm_fine = {bad}"),
+                1,
+            );
+            let res = Config::from_parts(&text, &env(&[]));
+            let Err(Error::Invalid(probs)) = res else {
+                panic!("{bad}: {res:?}")
+            };
+            assert!(probs.iter().any(|x| x.path == "sdr.ppm_fine"), "{bad}");
+        }
     }
 
     #[test]

@@ -10,6 +10,7 @@ import {
   fmtFreq,
   fmtGain,
   fmtPeriod,
+  fmtPpm,
   kindOf,
   target,
   who,
@@ -77,5 +78,12 @@ describe("format", () => {
     expect(fmtGain(49.6, 49.6)).toBe("49.6 dB");
     expect(fmtGain(null, null)).toBe("AGC");
     expect(fmtGain(30, null)).toBe("30 dB set, not applied yet");
+  });
+
+  it("shows the whole and the software ppm correction", () => {
+    expect(fmtPpm(0, undefined)).toBe("0");
+    expect(fmtPpm(-2, 0)).toBe("-2");
+    expect(fmtPpm(1, -0.3626)).toBe("+0.6374 ppm (tuner 1, software −0.3626)");
+    expect(fmtPpm(0, -0.37)).toBe("−0.3700 ppm (tuner 0, software −0.3700)");
   });
 });

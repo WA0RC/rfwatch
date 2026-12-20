@@ -56,7 +56,7 @@ Annotated examples: [`examples/`](examples/), including several channels on one 
 check-config` validates a file and prints the effective settings and the channel plan.
 
 CFO readings include the dongle's own crystal error. `rfwatch calibrate --freq 162550000` measures it on a
-reference carrier (NOAA Weather Radio, a GPSDO-locked generator) and prints the `sdr.ppm` to set; stop the instance
+reference carrier (NOAA Weather Radio, a GPSDO-locked generator) and prints the `sdr.ppm` and `sdr.ppm_fine` to set; stop the instance
 using the dongle first ([host-prep.md](docs/host-prep.md#9-calibrate-sdrppm-against-a-known-carrier)).
 
 ## Documentation
