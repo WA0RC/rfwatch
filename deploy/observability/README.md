@@ -33,8 +33,12 @@ curl -fsSLo stacks/observability/dashboards/RF/rf-monitors.json "$base/grafana/r
 curl -fsSLo stacks/observability/prometheus/rules/rfwatch.rules.yml "$base/prometheus/rfwatch.rules.yml"
 ```
 
-Then mount the rules directory into the `prometheus` service (`./prometheus/rules:/etc/prometheus/rules:ro`). The
-compose file had `rule_files` but no mount yet. Name the source commit in the PR. Komodo doesn't restart a service
+Then make the rules readable by Prometheus. **Don't bind-mount the checkout directly on Unraid:** Komodo's checkout
+there is root-only, and Prometheus runs as `nobody` (65534), so it would silently load no rules. komodo-unraid
+(gx1400/komodo-unraid#103) copies the rules with a one-shot root step (`prometheus-rules`) into
+`appdata/observability/prometheus-rules`, owned by 65534, and Prometheus mounts that copy read-only and waits for
+the step. That's the same pattern as the `grafana-dashboards` step. Record the source commit next to the files
+(`RFWATCH_VERSION`). Komodo doesn't restart a service
 when only a mounted file changed, so run `RestartStack {services: [prometheus, grafana]}` after the deploy (the
 `grafana-dashboards` copy step runs on every deploy). Then check `/api/v1/rules` and the board.
 
