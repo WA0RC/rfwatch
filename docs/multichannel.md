@@ -35,7 +35,7 @@ callsign = "NZ0P"
 [sdr]
 device = "00001090"
 center_hz = 438_550_000       # all channels on one side of DC
-sample_rate = 2_400_000       # a multiple of 48 kHz (see section 3)
+sample_rate = 2_400_000       # 2.048 MS/s works too (see section 3)
 gain_db = 0.0
 
 [[channel]]
@@ -75,7 +75,7 @@ Rules use `fs = sdr.sample_rate`, `o = freq_hz − center_hz` and `bw = bandwidt
 | Off DC | `abs(o) − bw/2 ≥ bw` (12.5 kHz channel: `abs(o) ≥ 18.75 kHz`) | DC spike and LO leakage; also keeps 1/f noise out of the channel |
 | Spacing | `abs(f_a − f_b) ≥ (bw_a + bw_b)/2 + 12.5 kHz` (25 kHz for 12.5 kHz channels) | The 63-tap channel filter needs a guard band; tested by the fixtures (section 9) |
 | IQ image (warning) | `abs(o_a + o_b) ≥ bw` | R820T IQ imbalance puts an image of a strong channel at `−o` (typically −30 to −40 dBc); keeping all channels on one side of DC avoids it |
-| Rate | `fs` a multiple of 48 kHz (existing rule) | The decimator chain is integer; see section 3 for 2.048 MS/s |
+| Rate | `fs` inside the source's range (no multiple-of-48 kHz rule since decision 29) | Non-multiples of 48 kHz add a fractional resampler per channel (section 3) |
 | Names | unique, label-safe; unique `freq_hz` | Metric label and API key |
 | Ports | allocated ports unique and not equal to the web port | Section 4 |
 | Count | ≤ 8 channels (warning above 5) | CPU budget (section 3) |
@@ -99,11 +99,14 @@ stages with `8·f + 1` taps (complex sample × real tap = 2 MACs per tap per out
 |---|---|---|---|---|---|---|
 | 2.4 MS/s | 5, 5, 2 | 9.6 M | 41 × 480 k × 2 = 39.4 M | 41 × 96 k × 2 = 7.9 M | 6.0 M | **≈ 63 M MAC/s** |
 | 2.304 MS/s | 4, 4, 3 | 9.2 M | 33 × 576 k × 2 = 38.0 M | 33 × 144 k × 2 = 9.5 M | 6.0 M | **≈ 63 M MAC/s** |
-| 2.048 MS/s | 4, 4, 2 to 64 k, then 4:3 resampler | 8.2 M | 33 × 512 k × 2 = 33.8 M | 33 × 128 k × 2 = 8.4 M | 8.1 M + 2.3 M | **≈ 61 M MAC/s** |
+| 2.048 MS/s | 5, 4, 2 to 51.2 k, then 16:15 resampler | 8.2 M | 41 × 409.6 k × 2 = 33.6 M | 33 × 102.4 k × 2 = 6.8 M | 6.5 M + 1.7 M | **≈ 57 M MAC/s** |
+| 2.5 MS/s | 5, 5, 2 to 50 k, then 25:24 resampler | 10.0 M | 41 × 500 k × 2 = 41.0 M | 41 × 100 k × 2 = 8.2 M | 6.3 M + 1.7 M | **≈ 67 M MAC/s** |
 
-2.048 MS/s isn't a multiple of 48 kHz, so it would need a rational 4:3 resampler after the chain; the same span is
-available at 2.016 MS/s (42 × 48 k) or 2.304 MS/s with no new code, so **use 2.304 or 2.4 MS/s** and keep the
-integer chain. In every case about 60–65 M MAC/s per channel, ~75 % of it in the mixer and the first stage, plus
+Rates that aren't multiples of 48 kHz (2.048 MS/s, Airspy's 2.5/3/10 MS/s) decimate by integers to the nearest
+rate at or above 48 kHz whose factor is made of 2, 3 and 5, then a polyphase resampler (`filter::Resampler`, 12 taps
+there, 3 MACs per tap per output) takes the channel to 48 kHz: about 1.7 M MAC/s, 3 % of the chain (decision 29).
+2.048 MS/s is therefore no longer a reason to pick 2.016 or 2.304 MS/s; multiples of 48 kHz keep the integer chain
+bit for bit. In every case about 55–67 M MAC/s per channel, ~75 % of it in the mixer and the first stage, plus
 2–2.4 M `sin_cos` calls per second. At ~1 MAC per cycle (conservative scalar f32), five channels are ≈ 315 M MAC/s:
 about 13 % of a Pi 5 core (A76, 2.4 GHz) or 17 % of a Pi 4 core (A72, 1.8 GHz), *plus* 12 M `sin_cos`/s, which at
 20–40 ns each would be 25–50 % of a core on its own. The oscillator, not the FIR, is the first thing to fix.
@@ -138,6 +141,16 @@ monitor excluded):
 | 2 | 145.0 | 0.348 s | 3.5 % | 4.2 |
 | 3 | 217.4 | 0.504 s | 5.0 % | 4.3 |
 | 5 | 362.4 | 0.818 s | 8.2 % | 4.4 |
+
+Fractional rates (`bench_fanout_fractional`, same machine and method, with 2.4 MS/s in the same run):
+
+| Rate | Channels | Needed (M MAC/s) | CPU time per 10 s of IQ | Share of one core |
+|---|---|---|---|---|
+| 2.4 MS/s (integer) | 1 / 5 | 72.5 / 362.4 | 0.193 / 0.826 s | 1.9 / 8.3 % |
+| 2.048 MS/s | 1 / 5 | 64.9 / 324.5 | 0.175 / 0.752 s | 1.7 / 7.5 % |
+| 2.5 MS/s | 1 / 5 | 77.2 / 386.1 | 0.208 / 0.900 s | 2.1 / 9.0 % |
+
+The resampler is 1.7 M of the 64.9 M MAC/s per channel at 2.048 MS/s; CPU scales with the input rate as before.
 
 "Needed" counts the mixer as 8 MACs per sample (signal and oscillator multiply) plus the FIR taps, hence 72.5 rather
 than the 63 M above. Fit: about 1.6 % of a core per channel plus 0.3 % for the shared conversion. Before the FIR
@@ -248,6 +261,10 @@ Tests:
   `Synth` byte for byte; a spectral check (Hann-windowed FFT) shows > 98 % of the energy inside the channel bands,
   each channel at its share, the carrier's peak at offset + CFO, and < −30 dB in a silent channel 25 kHz from an
   active one; three `Receiver`s on one stream each report only their own carrier, CFO (±15 Hz) and CW ID.
+- Fractional rates (decision 29): five channels at 1.024 MS/s each see only their own transmission; 4FSK crosstalk
+  at 2.5 MS/s stays below -30 dB (measured -59 dB); CFO, CW and 4FSK audio levels at 2.048 and 2.5 MS/s match the
+  2.4 MS/s chain; multiples of 48 kHz are bit-identical to before (golden hashes); `scripts/e2e-synth.sh` replays
+  2.048 MS/s cu8 and 2.5 MS/s cs16.
 - Config: both shapes, every plan rule with its path, env overrides, port allocation.
 - Pipeline/monitor: per-channel events, decode matching per channel, learners per channel.
 - E2E: `scripts/e2e-multich.sh`: three channels via `synth --channel`, replay, per-channel event counts and CFO.

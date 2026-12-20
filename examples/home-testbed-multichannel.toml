@@ -12,7 +12,7 @@ callsign = "NZ0P"           # CW match target unless a channel sets its own
 [sdr]
 device = "00001090"         # dongle serial (`rtl_test` lists them)
 center_hz = 438_550_000
-sample_rate = 2_400_000     # a multiple of 48 kHz; 2.304 MS/s works too
+sample_rate = 2_400_000     # 2.304 or 2.048 MS/s work too (2.048: fractional resampler)
 gain_db = 0.0               # milliwatt hotspots a few metres away: minimum gain
 ppm = 0
 

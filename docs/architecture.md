@@ -5,7 +5,7 @@
  RTL-SDR ──USB──▶ rtl_tcp (child) ──TCP──▶ source ──IQ chunks──▶ DSP thread (rfwatch-dsp MultiReceiver:
                      │                                             │  convert + clip count once, then per channel:)
  or any SoapySDR device ──USB──▶ rfwatch-soapy-rx (child, RX only) ──stdout──▶ source
-                     │                                             │  mixer → FIR decimators → 48 kHz channel
+                     │                                             │  mixer → FIR decimators (→ fractional resampler) → 48 kHz channel
                      │                                             │  power/noise floor/carrier detector
                      │                                             │  FM discriminator → CFO, CW tone + Morse
                      │                                             ├──▶ 48 kHz s16 audio ──UDP──▶ DSD-neo (child per digital channel)
@@ -66,7 +66,8 @@ decisions 17 and 28).
   `channel.freq_hz` and `sdr.gain_db` against the configured source. `rtl_tcp`: the RTL2832U rate ranges
   (225-300 kS/s, 0.9-3.2 MS/s), 24-1766 MHz, -10..50 dB. `soapy`: 48 kS/s-61.44 MS/s, 1 MHz-6 GHz,
   -20..100 dB (overall gain), with the device's own ranges checked by the helper when it opens. `file`: 48 kS/s-61.44 MS/s,
-  1 MHz-6 GHz. Every source still needs a multiple of 48 kHz (integer decimators; no fractional resampler yet, #20).
+  1 MHz-6 GHz. Any rate inside the ranges works (decision 29): multiples of 48 kHz decimate by integers only, other
+  rates (RTL 2.048 MS/s, Airspy 2.5/3/10 MS/s, HackRF, other Soapy devices) add a fractional stage per channel.
 - **SoapySDR helper** (`rfwatch-soapy-rx`, `helpers/soapy-rx`): RFWatch starts it with arguments from
   `Config::soapy_args` (`rfwatch soapy-args` prints them): device string, rate, centre, ppm (if the device supports
   correction), overall gain or per-element `sdr.gains` (neither = AGC), antenna, bandwidth, driver settings and
@@ -79,7 +80,15 @@ decisions 17 and 28).
   hardware key, `driver`, `antenna`, `iq_format`, `gain_db`). Helper logs go to RFWatch's stderr.
 - **Receiver**: the channel is shifted to 0 Hz (a phasor NCO: one complex multiply per sample, re-anchored to
   the exact phase every 4096 samples) and decimated in stages (factors 5/4/3/2) to 48 kHz; the last stage
-  is the channel filter (`channel.bandwidth_hz`). Power is measured per 10 ms block. The noise floor follows drops
+  is the channel filter (`channel.bandwidth_hz`). If `sdr.sample_rate` isn't a multiple of 48 kHz, the stages
+  decimate by the largest factor M made of 2, 3 and 5 with rate/M ≥ 48 kHz (2.048 MS/s: 40, to 51.2 kHz;
+  2.5, 3 and 10 MS/s: to 50 kHz), and a polyphase resampler takes the filtered channel to exactly 48 kHz
+  (`filter::Resampler`: Blackman-windowed sinc, 128 phases with linear interpolation between them, 12 taps at
+  51.2/50 kHz; output instants are exact fractions of input samples, so it never drifts). Flat to 12 kHz,
+  -6 dB at 24 kHz; tones across the channel come out within -75 to -84 dB of their exact values (images,
+  interpolation error and ripple together).
+  It costs about 1.7 M MAC/s per channel (3 % of the chain). Multiples of 48 kHz skip it and give bit-identical
+  output to the integer chain (golden-hash test). Power is measured per 10 ms block. The noise floor follows drops
   quickly, rises about 3 dB per minute, and is frozen during carriers. A carrier opens at `squelch_db` above the
   floor, closes 3 dB lower after `hang_ms`, and must last 30 ms to count. The CFO is the mean discriminator output
   over the blocks with signal. CW: the discriminator is averaged down to 8 kHz; a Goertzel bank over 400-1300 Hz

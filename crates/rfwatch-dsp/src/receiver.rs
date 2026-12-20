@@ -858,4 +858,520 @@ mod tests {
             }
         }
     }
+
+    /// Rates that are not multiples of 48 kHz (issue #20, decision 29): the
+    /// fractional stage must leave CFO, CW and decoder audio as the integer
+    /// chain has them. 2.4 MS/s (integer) is the reference for every comparison.
+    mod fractional {
+        use super::super::*;
+        use crate::fm::{AUDIO_FULL_SCALE_HZ, AUDIO_LIMIT_HZ};
+        use crate::synth::{Burst, Fsk4, MultiSynth, Synth, SynthChannel};
+
+        fn cfg(sample_rate: u32, offset_hz: f64) -> ReceiverConfig {
+            ReceiverConfig {
+                sample_rate,
+                offset_hz,
+                bandwidth_hz: 12_500,
+                squelch_db: 10.0,
+                hang_ms: 300,
+                cw: true,
+                cw_pitch_hz: None,
+            }
+        }
+
+        fn burst(start_s: f64, dur_s: f64, cw: Option<&str>, cfo_hz: f64) -> Burst {
+            Burst {
+                start_s,
+                dur_s,
+                cw: cw.map(str::to_string),
+                cfo_hz,
+                amplitude: 0.4,
+                fsk4: None,
+            }
+        }
+
+        fn run(s: &Synth, format: IqFormat) -> (RxOutput, RxStats) {
+            let mut rx = Receiver::new(&cfg(s.sample_rate, s.offset_hz));
+            let mut out = RxOutput::default();
+            s.render_as(format, |b| {
+                let o = rx.process(format, b);
+                out.audio.extend(o.audio);
+                out.events.extend(o.events);
+            });
+            (out, rx.stats())
+        }
+
+        /// (CW ID: text, wpm, pitch, start), (carrier start, CFO) per carrier.
+        type Summary = ((String, f32, f32, f64), Vec<(f64, f32)>);
+
+        fn summary(ev: &[RxEvent]) -> Summary {
+            let ids: Vec<_> = ev
+                .iter()
+                .filter_map(|e| match e {
+                    RxEvent::CwId {
+                        text,
+                        wpm,
+                        pitch_hz,
+                        t_s,
+                        ..
+                    } => Some((text.clone(), *wpm, *pitch_hz, *t_s)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ids.len(), 1, "{ev:?}");
+            let ends = ev
+                .iter()
+                .filter_map(|e| match e {
+                    RxEvent::CarrierEnd {
+                        t_start_s, cfo_hz, ..
+                    } => Some((*t_start_s, cfo_hz.expect("cfo"))),
+                    _ => None,
+                })
+                .collect();
+            (ids[0].clone(), ends)
+        }
+
+        /// A CW ID (CFO +250 Hz) and a plain carrier (CFO -167 Hz), at 2.048 MS/s
+        /// (cu8, RTL) and 2.5 MS/s (cs16, Airspy R2): same text, speed, pitch
+        /// and timing as at 2.4 MS/s, and the CFO within 3 Hz of the truth and
+        /// no more than 1 Hz worse than at 2.4 MS/s.
+        #[test]
+        fn cfo_and_cw_match_the_integer_chain() {
+            let mk = |rate| Synth {
+                sample_rate: rate,
+                offset_hz: 200_000.0,
+                total_s: 8.5,
+                noise: 0.02,
+                seed: 21,
+                bursts: vec![
+                    burst(1.0, 0.0, Some("NZ0P"), 250.0), // on air 1.0-4.9 s
+                    burst(5.6, 2.0, None, -167.0),
+                ],
+            };
+            let (r_out, _) = run(&mk(2_400_000), IqFormat::Cu8);
+            let (r_id, r_car) = summary(&r_out.events);
+            assert_eq!(r_id.0, "NZ0P");
+            for (rate, fmt) in [(2_048_000, IqFormat::Cu8), (2_500_000, IqFormat::Cs16)] {
+                let (out, st) = run(&mk(rate), fmt);
+                // 48 kHz audio exactly: 8.5 s of it, less the chain's start-up.
+                assert!(
+                    out.audio.len().abs_diff(8 * 48_000 + 24_000) <= 16,
+                    "{rate}: {} audio samples",
+                    out.audio.len()
+                );
+                assert!((st.stream_s - 8.5).abs() < 0.011, "{rate}: {}", st.stream_s);
+                let (id, car) = summary(&out.events);
+                assert_eq!(id.0, r_id.0, "{rate}");
+                assert!(
+                    (id.1 - r_id.1).abs() < 0.5,
+                    "{rate}: wpm {} vs {}",
+                    id.1,
+                    r_id.1
+                );
+                assert!(
+                    (id.2 - r_id.2).abs() <= 1.0,
+                    "{rate}: pitch {} vs {}",
+                    id.2,
+                    r_id.2
+                );
+                assert!(
+                    (id.3 - r_id.3).abs() <= 0.011,
+                    "{rate}: ID at {} vs {}",
+                    id.3,
+                    r_id.3
+                );
+                assert_eq!(car.len(), 2, "{rate}: {:?}", out.events);
+                for ((t, cfo), ((rt, rcfo), truth)) in
+                    car.iter().zip(r_car.iter().zip([250.0, -167.0]))
+                {
+                    assert!((t - rt).abs() <= 0.011, "{rate}: carrier at {t} vs {rt}");
+                    // No worse than the integer chain (whose own error is noise:
+                    // 2.4 MS/s reads 248.7 and -163.6 Hz here, 2.048 MS/s 250.5 and -166.4).
+                    let (err, r_err) = ((cfo - truth).abs(), (rcfo - truth).abs());
+                    assert!(
+                        err < r_err.max(1.0) + 1.0,
+                        "{rate}: CFO {cfo} vs {rcfo} (truth {truth})"
+                    );
+                    assert!(err < 3.0, "{rate}: CFO {cfo} vs {truth}");
+                }
+            }
+        }
+
+        /// DSD-neo's input: DMR 4FSK through the fractional chain has the same
+        /// symbol levels as through the integer chain (mean and 99th percentile
+        /// of the deviation within 2 %), noise never passes the limiter,
+        /// and 4FSK is never taken for CW.
+        #[test]
+        fn fsk4_decoder_audio_matches_the_integer_chain() {
+            let mk = |rate| Synth {
+                sample_rate: rate,
+                offset_hz: -150_000.0,
+                total_s: 4.0,
+                noise: 0.02,
+                seed: 11,
+                bursts: vec![Burst {
+                    fsk4: Some(Fsk4::DMR),
+                    ..burst(1.0, 2.0, None, -240.0)
+                }],
+            };
+            let at = |t: f64| (t * f64::from(CHANNEL_RATE)) as usize;
+            let limit = (AUDIO_LIMIT_HZ / AUDIO_FULL_SCALE_HZ * 32_767.0) as u16;
+            // Mean and 99th percentile of the deviation around the CFO. The
+            // symbols are random per recording, so the mean varies by ~0.5 %.
+            let levels = |audio: &[i16]| {
+                let a = &audio[at(1.1)..at(2.9)];
+                let dc = a.iter().map(|&s| f32::from(s)).sum::<f32>() / a.len() as f32;
+                let mut d: Vec<f32> = a.iter().map(|&s| (f32::from(s) - dc).abs()).collect();
+                d.sort_unstable_by(f32::total_cmp);
+                (
+                    d.iter().sum::<f32>() / d.len() as f32,
+                    d[d.len() * 99 / 100],
+                )
+            };
+            let (r_out, _) = run(&mk(2_400_000), IqFormat::Cu8);
+            let (r50, r99) = levels(&r_out.audio);
+            assert!(r99 > 6_000.0, "{r99}");
+            for (rate, fmt) in [(2_048_000, IqFormat::Cu8), (2_500_000, IqFormat::Cs16)] {
+                let (out, _) = run(&mk(rate), fmt);
+                let (p50, p99) = levels(&out.audio);
+                assert!(
+                    (p50 / r50 - 1.0).abs() < 0.02,
+                    "{rate}: mean {p50} vs {r50}"
+                );
+                assert!((p99 / r99 - 1.0).abs() < 0.02, "{rate}: p99 {p99} vs {r99}");
+                let noise = out.audio[..at(0.9)].iter().chain(&out.audio[at(3.1)..]);
+                assert!(noise.clone().all(|s| s.unsigned_abs() <= limit), "{rate}");
+                assert!(
+                    !out.events.iter().any(|e| matches!(e, RxEvent::CwId { .. })),
+                    "{rate}: {:?}",
+                    out.events
+                );
+            }
+        }
+
+        /// Five channels on a 25 kHz raster at 1.024 MS/s (an RTL rate, 51.2 kHz
+        /// before the fractional stage, like 2.048 MS/s): each sees only its own
+        /// transmission, CW ID and CFO.
+        #[test]
+        fn five_channels_each_see_only_their_own() {
+            const RATE: u32 = 1_024_000;
+            let offs = [50_000.0, 75_000.0, 100_000.0, 125_000.0, 150_000.0];
+            let plan: [(Option<&str>, f64, f64); 5] = [
+                (Some("NZ0P"), -190.0, 1.0),
+                (None, -95.0, 1.6),
+                (Some("N0CALL"), 60.0, 2.2),
+                (None, 150.0, 2.8),
+                (Some("W1AW"), 230.0, 3.4),
+            ];
+            let m = MultiSynth {
+                sample_rate: RATE,
+                total_s: 9.0,
+                noise: 0.02,
+                seed: 5,
+                channels: offs
+                    .iter()
+                    .zip(&plan)
+                    .map(|(&offset_hz, &(cw, cfo, start))| SynthChannel {
+                        offset_hz,
+                        bursts: vec![Burst {
+                            amplitude: 0.15,
+                            ..burst(start, 3.0, cw, cfo)
+                        }],
+                    })
+                    .collect(),
+            };
+            let cfgs: Vec<_> = offs.iter().map(|&o| cfg(RATE, o)).collect();
+            let mut rx = MultiReceiver::new(&cfgs);
+            assert!(rx.receivers.iter().all(|r| r.chain.resampler().is_some()));
+            let mut events = vec![Vec::new(); offs.len()];
+            m.render(|b| {
+                for (ev, o) in events.iter_mut().zip(rx.process(IqFormat::Cu8, b)) {
+                    ev.extend(o.events);
+                }
+            });
+            for (i, (ev, &(cw, cfo, start))) in events.iter().zip(&plan).enumerate() {
+                let ends: Vec<(f64, f32)> = ev
+                    .iter()
+                    .filter_map(|e| match e {
+                        RxEvent::CarrierEnd {
+                            t_start_s, cfo_hz, ..
+                        } => Some((*t_start_s, cfo_hz.unwrap_or(f32::NAN))),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(ends.len(), 1, "channel {i}: {ev:?}");
+                assert!(
+                    (ends[0].0 - start).abs() < 0.05,
+                    "channel {i}: start {}",
+                    ends[0].0
+                );
+                assert!(
+                    (f64::from(ends[0].1) - cfo).abs() < 15.0,
+                    "channel {i}: CFO {} vs {cfo}",
+                    ends[0].1
+                );
+                let ids: Vec<&str> = ev
+                    .iter()
+                    .filter_map(|e| match e {
+                        RxEvent::CwId { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(ids, cw.into_iter().collect::<Vec<_>>(), "channel {i}");
+            }
+            let st = rx.all_stats();
+            assert!(st.iter().all(|s| s.samples == 9 * u64::from(RATE)));
+        }
+
+        /// A strong DMR channel at 2.5 MS/s: its 25 kHz neighbours stay more
+        /// than 30 dB below it and raise nothing (docs/multichannel.md section 9).
+        #[test]
+        fn adjacent_channel_crosstalk_stays_below_30_db() {
+            const RATE: u32 = 2_500_000;
+            let offs = [100_000.0, 125_000.0, 150_000.0];
+            let m = MultiSynth {
+                sample_rate: RATE,
+                total_s: 4.0,
+                noise: 0.01,
+                seed: 9,
+                channels: vec![SynthChannel {
+                    offset_hz: offs[1],
+                    bursts: vec![Burst {
+                        amplitude: 0.6,
+                        fsk4: Some(Fsk4::DMR),
+                        ..burst(1.0, 2.5, None, 120.0)
+                    }],
+                }],
+            };
+            let cfgs: Vec<_> = offs.iter().map(|&o| cfg(RATE, o)).collect();
+            let mut rx = MultiReceiver::new(&cfgs);
+            let mut events = vec![Vec::new(); 3];
+            let mut during: Vec<[f32; 3]> = Vec::new();
+            let mut t = 0.0;
+            m.render(|b| {
+                for (ev, o) in events.iter_mut().zip(rx.process(IqFormat::Cu8, b)) {
+                    ev.extend(o.events);
+                }
+                t += (b.len() / 2) as f64 / f64::from(RATE);
+                if (1.5..3.4).contains(&t) {
+                    let st = rx.all_stats();
+                    during.push([st[0].power_dbfs, st[1].power_dbfs, st[2].power_dbfs]);
+                }
+            });
+            assert!(during.len() > 10, "{}", during.len());
+            let mean = |k: usize| during.iter().map(|p| p[k]).sum::<f32>() / during.len() as f32;
+            for k in [0, 2] {
+                assert!(
+                    mean(k) - mean(1) < -30.0,
+                    "neighbour {k}: {:.1} dB",
+                    mean(k) - mean(1)
+                );
+                assert!(events[k].is_empty(), "silent channel {k}: {:?}", events[k]);
+            }
+            assert_eq!(
+                events[1]
+                    .iter()
+                    .filter(|e| matches!(e, RxEvent::CarrierEnd { .. }))
+                    .count(),
+                1
+            );
+        }
+
+        /// Throughput at 2.048 and 2.5 MS/s (and 2.4 MS/s for comparison), 1 and
+        /// 5 channels. Not a pass/fail test:
+        /// `cargo test --release -p rfwatch-dsp -- --ignored --nocapture bench`.
+        #[test]
+        #[ignore = "timing; run in release with --ignored --nocapture"]
+        fn bench_fanout_fractional() {
+            let secs = 10.0;
+            let offs = [100_000.0, 150_000.0, 200_000.0, 250_000.0, 300_000.0];
+            for rate in [2_400_000u32, 2_048_000, 2_500_000] {
+                let m = MultiSynth {
+                    sample_rate: rate,
+                    total_s: secs,
+                    noise: 0.02,
+                    seed: 1,
+                    channels: offs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &o)| {
+                            SynthChannel::hotspot(o, secs, 4.0, "NZ0P", 100.0, 0.5 + 0.3 * i as f64)
+                        })
+                        .collect(),
+                };
+                let mut bytes = Vec::new();
+                m.render(|b| bytes.extend_from_slice(b));
+                for n in [1usize, 5] {
+                    let cfgs: Vec<_> = offs[..n].iter().map(|&o| cfg(rate, o)).collect();
+                    let mut best = f64::INFINITY;
+                    let mut macs = 0.0;
+                    for _ in 0..3 {
+                        let mut rx = MultiReceiver::new(&cfgs);
+                        macs = rx.macs_per_input_sample();
+                        let t = std::time::Instant::now();
+                        for c in bytes.chunks(262_144) {
+                            std::hint::black_box(rx.process(IqFormat::Cu8, c));
+                        }
+                        best = best.min(t.elapsed().as_secs_f64());
+                    }
+                    let fs = f64::from(rate);
+                    println!(
+                        "bench: {n} channel(s) at {:.3} MS/s: {:.1} M MAC/s needed ({:.1} per channel), {:.3} s per {secs} s of IQ = {:.1} % of one core, {:.0} M MAC/s achieved",
+                        fs / 1e6,
+                        macs * fs / 1e6,
+                        macs * fs / 1e6 / n as f64,
+                        best,
+                        100.0 * best / secs,
+                        macs * secs * fs / best / 1e6
+                    );
+                }
+            }
+        }
+    }
+
+    /// Rates that are multiples of 48 kHz keep the integer chain bit for bit
+    /// (issue #20, decision 29): every output (audio, events, stats) hashed here
+    /// was recorded with the chain before the fractional stage existed.
+    mod integer_path_golden {
+        use super::super::*;
+        use crate::synth::{Burst, Fsk4, MultiSynth, Synth, SynthChannel};
+
+        /// FNV-1a, 64-bit.
+        fn fnv(h: &mut u64, bytes: &[u8]) {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+
+        fn hash_outputs(outs: &[RxOutput], stats: &[RxStats]) -> u64 {
+            let mut h = 0xcbf2_9ce4_8422_2325;
+            for o in outs {
+                for s in &o.audio {
+                    fnv(&mut h, &s.to_le_bytes());
+                }
+                fnv(&mut h, format!("{:?}", o.events).as_bytes());
+            }
+            fnv(&mut h, format!("{stats:?}").as_bytes());
+            h
+        }
+
+        fn cfg(sample_rate: u32, offset_hz: f64) -> ReceiverConfig {
+            ReceiverConfig {
+                sample_rate,
+                offset_hz,
+                bandwidth_hz: 12_500,
+                squelch_db: 10.0,
+                hang_ms: 300,
+                cw: true,
+                cw_pitch_hz: None,
+            }
+        }
+
+        fn run_multi(m: &MultiSynth, format: IqFormat, cfgs: &[ReceiverConfig]) -> u64 {
+            let mut rx = MultiReceiver::new(cfgs);
+            let mut outs = vec![RxOutput::default(); cfgs.len()];
+            m.render_as(format, |b| {
+                for (acc, o) in outs.iter_mut().zip(rx.process(format, b)) {
+                    acc.audio.extend(o.audio);
+                    acc.events.extend(o.events);
+                }
+            });
+            hash_outputs(&outs, &rx.all_stats())
+        }
+
+        fn golden_hashes() -> Vec<(&'static str, u64)> {
+            let mut v = Vec::new();
+            // One channel at 240 kS/s (factor 5), the e2e rate: IDs and carriers.
+            let s = Synth::hotspot(240_000, 50_000.0, 24.0, 10.0, "NZ0P");
+            let mut rx = Receiver::new(&cfg(240_000, 50_000.0));
+            let mut out = RxOutput::default();
+            s.render(|b| {
+                let o = rx.process(IqFormat::Cu8, b);
+                out.audio.extend(o.audio);
+                out.events.extend(o.events);
+            });
+            v.push(("240k cu8", hash_outputs(&[out], &[rx.stats()])));
+
+            // Five channels at 480 kS/s (5, 2), DMR on one of them.
+            let offs = [50_000.0, 75_000.0, 100_000.0, 125_000.0, 150_000.0];
+            let mut channels: Vec<SynthChannel> = offs
+                .iter()
+                .enumerate()
+                .map(|(i, &o)| {
+                    SynthChannel::hotspot(
+                        o,
+                        8.0,
+                        3.0,
+                        "W1AW",
+                        -120.0 + 60.0 * i as f64,
+                        0.5 + 0.4 * i as f64,
+                    )
+                })
+                .collect();
+            channels[1].bursts.push(Burst {
+                start_s: 5.0,
+                dur_s: 2.0,
+                cw: None,
+                cfo_hz: 90.0,
+                amplitude: 0.3,
+                fsk4: Some(Fsk4::DMR),
+            });
+            let m = MultiSynth {
+                sample_rate: 480_000,
+                total_s: 8.0,
+                noise: 0.02,
+                seed: 4,
+                channels,
+            };
+            let cfgs: Vec<_> = offs.iter().map(|&o| cfg(480_000, o)).collect();
+            v.push(("480k cs8 x5", run_multi(&m, IqFormat::Cs8, &cfgs)));
+
+            // 2.304 MS/s (4, 4, 3), cs16; and 336 kS/s (a leftover factor 7), cf32.
+            for (rate, fmt, name) in [
+                (2_304_000, IqFormat::Cs16, "2304k cs16"),
+                (336_000, IqFormat::Cf32, "336k cf32"),
+            ] {
+                let m = MultiSynth {
+                    sample_rate: rate,
+                    total_s: 3.0,
+                    noise: 0.02,
+                    seed: 8,
+                    channels: vec![SynthChannel::hotspot(
+                        -80_000.0, 3.0, 2.0, "NZ0P", 150.0, 0.2,
+                    )],
+                };
+                // hotspot() needs 5 s per ID; add one by hand.
+                let mut m = m;
+                m.channels[0].bursts.push(Burst {
+                    start_s: 0.3,
+                    dur_s: 0.0,
+                    cw: Some("NZ0P".into()),
+                    cfo_hz: 150.0,
+                    amplitude: 0.4,
+                    fsk4: None,
+                });
+                v.push((name, run_multi(&m, fmt, &[cfg(rate, -80_000.0)])));
+            }
+            v
+        }
+
+        /// Recorded on main before the fractional stage (2603dd8).
+        const GOLDEN: [(&str, u64); 4] = [
+            ("240k cu8", 0xee74_712e_359d_34a9),
+            ("480k cs8 x5", 0x0237_686c_ffac_197f),
+            ("2304k cs16", 0xffb8_bd02_7fc7_7cea),
+            ("336k cf32", 0xa30b_b8d6_79ab_05d0),
+        ];
+
+        #[test]
+        fn integer_rates_are_bit_identical_to_before() {
+            let got = golden_hashes();
+            for ((name, h), (want_name, want)) in got.iter().zip(GOLDEN) {
+                assert_eq!(*name, want_name);
+                assert_eq!(*h, want, "{name}: output changed ({h:#018x})");
+            }
+            assert_eq!(got.len(), GOLDEN.len());
+        }
+    }
 }

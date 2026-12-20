@@ -195,10 +195,12 @@ The `rfwatch-soapy-rx: streaming ...` log line shows what the device actually ru
 
 Settings:
 
-- `sdr.sample_rate` must be a rate the device accepts *and* a multiple of 48 kHz. If the driver rounds it, RFWatch
-  stays down with "runs N S/s, sdr.sample_rate is M". HackRF: 2-20 MS/s (e.g. 2 016 000 or 8 064 000). Airspy
-  offers only fixed rates (2.5/10 MS/s on the R2, 3/6 MS/s on the Mini), none of them a multiple of 48 kHz, so it
-  needs the fractional resampler (#20) first. Higher rates cost CPU (NFR-3): stay near 2 MS/s on the Wyse and Pis.
+- `sdr.sample_rate` must be a rate the device accepts exactly. If the driver rounds it, RFWatch stays down with
+  "runs N S/s, sdr.sample_rate is M". Any rate works for the DSP: a multiple of 48 kHz (2 016 000, 2 304 000,
+  2 400 000, 8 064 000) keeps the decimators integer; any other rate adds a fractional resampler that costs about
+  3 % more per channel (decision 29). HackRF: 2-20 MS/s (e.g. 2 016 000 or 8 000 000). Airspy has fixed rates only:
+  2.5/10 MS/s on the R2, 3/6 MS/s on the Mini; use 2.5 or 3 MS/s. RTL dongles through Soapy: 2.048 or 2.4 MS/s.
+  Higher rates cost CPU (NFR-3): stay near 2-3 MS/s on the Wyse and Pis (10 MS/s is about 4× the cost of 2.5).
 - Gain: `sdr.gain_db` sets the overall gain, which the driver spreads over its stages. `sdr.gains` sets elements
   directly (HackRF: `{ AMP = 0, LNA = 16, VGA = 20 }`) and replaces `gain_db`. Near transmitters, start low and
   watch `rfwatch_adc_clip_ratio`. Leave HackRF's `AMP` at 0 next to a repeater.
