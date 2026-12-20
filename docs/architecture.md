@@ -30,6 +30,7 @@
 | `web/` | Preact UI, embedded into the binary at build time (`rust-embed`) |
 | `upstream/` | DSD-neo and mbelib-neo submodules, built into the image |
 | `helpers/soapy-rx` | `rfwatch-soapy-rx`, the receive-only SoapySDR helper (C, against Debian's `libsoapysdr0.8`; decision 24), built into the image |
+| `deploy/observability` | Not built into the image: the "RF monitors" Grafana board and the Prometheus alert rules (FR-17, decision 26), copied into the observability stacks; checked in CI against the metric names |
 
 ## Data flow details
 
@@ -142,7 +143,8 @@ sent only when `sdr.bias_tee = true`.
   source and linked symbols) → runtime (Debian trixie slim, `rtl-sdr`, `libsoapysdr0.8` with the rtlsdr, hackrf
   and airspy modules, `tini`, non-root UID 1000).
 - CI (`.github/workflows/ci.yml`): Rust fmt/clippy/test + end-to-end replay, cargo-deny, web lint/typecheck/test/
-  build/audit, actionlint/hadolint/shellcheck, gitleaks, image build + smoke test, aggregated as `CI OK`.
+  build/audit, actionlint/hadolint/shellcheck, observability (`scripts/check-observability.sh`: `promtool check
+  rules` + `promtool test rules`, dashboard lint), gitleaks, image build + smoke test, aggregated as `CI OK`.
 - Portability (NFR-3): DSD-neo and mbelib-neo build without `-march/-mcpu=native` (decision 14), and both image
   architectures run their binaries on a conservative emulated CPU, failing on SIGILL or any signal death.
   arm64: `scripts/arm64-check.sh` under `QEMU_CPU=cortex-a53` (ARMv8.0, decision 16). amd64:

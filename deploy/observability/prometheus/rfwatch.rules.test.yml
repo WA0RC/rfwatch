@@ -1,0 +1,197 @@
+# promtool test rules deploy/observability/prometheus/rfwatch.rules.test.yml
+# Unit tests for the key alerts. Series use 15 s samples, as RFWatch is scraped (README).
+rule_files:
+  - rfwatch.rules.yml
+
+evaluation_interval: 15s
+
+tests:
+  # Stuck carrier: a 195 s+ carrier fires 30 s after it passes 180 s; a 120 s one never does.
+  - interval: 15s
+    input_series:
+      - series: 'rfwatch_carrier_duration_seconds{station="ferro-pi5", site="home", job="rfwatch", instance="ferro-pi5"}'
+        values: '0+15x30'
+      - series: 'rfwatch_carrier_duration_seconds{station="ferro-2w", site="home", job="rfwatch", instance="ferro-pi5"}'
+        values: '0+15x8 0x22'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: RFWatchStuckCarrier
+        exp_alerts: []
+      # 195 s at 3m15s: pending until 3m45s.
+      - eval_time: 3m30s
+        alertname: RFWatchStuckCarrier
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: RFWatchStuckCarrier
+        exp_alerts:
+          - exp_labels:
+              alertname: RFWatchStuckCarrier
+              severity: critical
+              station: ferro-pi5
+              site: home
+              job: rfwatch
+              instance: ferro-pi5
+            exp_annotations:
+              summary: "ferro-pi5 (home): carrier stuck on (4m 0s)"
+              description: >-
+                ferro-pi5 at home has transmitted continuously for over 3.5 minutes (fires during the TX). A
+                hotspot or repeater stuck in transmit; check its PTT/modem and stop it if needed.
+
+  # ID overdue: fires 2 min after the flag goes up, only while the SDR is up.
+  - interval: 15s
+    input_series:
+      - series: 'rfwatch_id_overdue{station="ferro-pi5", site="home", id_kind="cw", job="rfwatch", instance="ferro-pi5"}'
+        values: '0x7 1x20'
+      - series: 'rfwatch_id_overdue{station="ferro-pi5", site="home", id_kind="beacon", job="rfwatch", instance="ferro-pi5"}'
+        values: '0x27'
+      - series: 'rfwatch_sdr_up{station="ferro-pi5", site="home", job="rfwatch", instance="ferro-pi5"}'
+        values: '1x27'
+      # Deaf monitor: overdue, but the SDR is down, so no ID alert (RFWatchSDRDown covers it).
+      - series: 'rfwatch_id_overdue{station="ferro-2w", site="home", id_kind="cw", job="rfwatch", instance="ferro-pi5"}'
+        values: '1x27'
+      - series: 'rfwatch_sdr_up{station="ferro-2w", site="home", job="rfwatch", instance="ferro-pi5"}'
+        values: '0x27'
+    alert_rule_test:
+      - eval_time: 2m30s
+        alertname: RFWatchIDOverdue
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: RFWatchIDOverdue
+        exp_alerts:
+          - exp_labels:
+              alertname: RFWatchIDOverdue
+              severity: warning
+              station: ferro-pi5
+              site: home
+              id_kind: cw
+            exp_annotations:
+              summary: "ferro-pi5 (home): cw ID overdue"
+              description: >-
+                No cw ID heard from ferro-pi5 at home past its expected time plus tolerance, while the monitor is
+                receiving. /api/v1/ids shows the period, last ID and lateness.
+      - eval_time: 4m
+        alertname: RFWatchSDRDown
+        exp_alerts:
+          - exp_labels:
+              alertname: RFWatchSDRDown
+              severity: critical
+              station: ferro-2w
+              site: home
+              job: rfwatch
+              instance: ferro-pi5
+            exp_annotations:
+              summary: "RFWatch ferro-2w (home): SDR down"
+              description: >-
+                No IQ from the SDR for 2 minutes on the ferro-2w monitor at home: dongle unplugged, rtl_tcp /
+                rfwatch-soapy-rx down, or the USB bus reset. /api/v1/status sdr.message says why.
+
+  # Down, case 1: the scrape fails.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="rfwatch", instance="ferro-pi5", station="ferro-pi5"}'
+        values: '1x3 0x20'
+    alert_rule_test:
+      - eval_time: 1m30s
+        alertname: RFWatchDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: RFWatchDown
+        exp_alerts:
+          - exp_labels:
+              alertname: RFWatchDown
+              severity: critical
+              reason: scrape
+              job: rfwatch
+              instance: ferro-pi5
+              station: ferro-pi5
+            exp_annotations:
+              summary: "RFWatch ferro-pi5: scrape failing"
+              description: >-
+                The rfwatch scrape of ferro-pi5 has failed for 2 minutes, so nothing below fires for it. Check
+                the RFWatch container on ferro-pi5 and its /metrics port (export.prometheus = true).
+
+  # Down, case 2: samples stop (remote_write path dead); the series goes stale, no `up` == 0 arrives.
+  - interval: 15s
+    input_series:
+      - series: 'rfwatch_sdr_up{station="ferro-2w", site="home", job="rfwatch", instance="ferro-pi5"}'
+        values: '1x20 stale'
+      - series: 'rfwatch_sdr_up{station="ferro-pi5", site="home", job="rfwatch", instance="ferro-pi5"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: RFWatchDown
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: RFWatchDown
+        exp_alerts:
+          - exp_labels:
+              alertname: RFWatchDown
+              severity: critical
+              reason: no_samples
+              station: ferro-2w
+              site: home
+            exp_annotations:
+              summary: "RFWatch ferro-2w (home): no samples"
+              description: >-
+                RFWatch ferro-2w at home reported in the last 6 hours but has sent no samples for 5 minutes.
+                Check the container, the scrape target and the Alloy remote_write.
+
+  # Ground truth: a missing report fires at once while both sides are up; none when the stream is down.
+  - interval: 15s
+    input_series:
+      - series: 'rfwatch_groundtruth_events_total{station="ferro-pi5", site="home", result="missing", job="rfwatch", instance="ferro-pi5"}'
+        values: '0x10 1x10'
+      - series: 'rfwatch_sdr_up{station="ferro-pi5", site="home", job="rfwatch", instance="ferro-pi5"}'
+        values: '1x20'
+      - series: 'rfwatch_groundtruth_up{station="ferro-pi5", site="home", job="rfwatch", instance="ferro-pi5"}'
+        values: '1x20'
+      - series: 'rfwatch_groundtruth_events_total{station="ferro-2w", site="home", result="missing", job="rfwatch", instance="ferro-pi5"}'
+        values: '0x10 1x10'
+      - series: 'rfwatch_sdr_up{station="ferro-2w", site="home", job="rfwatch", instance="ferro-pi5"}'
+        values: '1x20'
+      - series: 'rfwatch_groundtruth_up{station="ferro-2w", site="home", job="rfwatch", instance="ferro-pi5"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: RFWatchGroundTruthMissing
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: RFWatchGroundTruthMissing
+        exp_alerts:
+          - exp_labels:
+              alertname: RFWatchGroundTruthMissing
+              severity: warning
+              station: ferro-pi5
+              site: home
+              result: missing
+              job: rfwatch
+              instance: ferro-pi5
+            exp_annotations:
+              summary: "ferro-pi5 (home): reported TX not heard on RF"
+              description: >-
+                ferro-pi5 at home reported transmissions in the last 15 minutes that the monitor did not hear,
+                with both the SDR and the ground-truth stream up: the station may not be putting RF out.
+                gt_missing events in Loki have the details.
+
+  # Frequency offset: median -1.8 kHz over enough carriers -> warning only, not critical.
+  - interval: 15s
+    input_series:
+      - series: 'rfwatch_cfo_hz{station="ferro-2w", site="home", job="rfwatch", instance="ferro-pi5"}'
+        values: '-1800x40'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: RFWatchFrequencyOffset
+        exp_alerts:
+          - exp_labels:
+              alertname: RFWatchFrequencyOffset
+              severity: warning
+              station: ferro-2w
+              site: home
+              job: rfwatch
+              instance: ferro-pi5
+            exp_annotations:
+              summary: "ferro-2w (home): frequency offset 1800 Hz"
+              description: >-
+                The median carrier offset of ferro-2w at home over the last hour is beyond ±1.5 kHz. Either the
+                station's TX is off frequency or the monitor's sdr.ppm is wrong; compare with the other station
+                on the same dongle. /api/v1/rf has the per-transmission figures.

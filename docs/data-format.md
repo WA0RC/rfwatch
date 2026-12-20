@@ -1,7 +1,8 @@
 # Data format
 
 These names are an interface: the Grafana boards and alert rules depend on them. Change one only with a decision
-(`decisions.md`) and a migration note here.
+(`decisions.md`) and a migration note here. The board and rules kept in this repo are in
+[`deploy/observability`](../deploy/observability/README.md); CI fails if they use a metric this page doesn't list.
 
 ## Events
 
