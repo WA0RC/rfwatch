@@ -16,6 +16,7 @@
 //! With several channels ([`MultiReceiver`]) the conversion and clip count run
 //! once per chunk and everything from the mixer on runs once per channel.
 
+pub mod calibrate;
 pub mod carrier;
 pub mod cw;
 pub mod filter;

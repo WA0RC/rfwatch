@@ -24,6 +24,11 @@ GitHub issues, one milestone per phase (0 spike on real RF, 1 MVP, 2 ID learning
 - **DSP without a radio:** every block (mixer, decimators, discriminator, carrier detector, CW detector and decoder)
   has unit tests on synthesized signals, and `Receiver` has an end-to-end test from cu8 bytes (carrier timing, CW
   text/speed/pitch, CFO within 5 Hz).
+- **Calibration:** the carrier meter is tested on synthetic carriers with known offsets at 960 k, 1.024 M, 250 k and
+  2.4 MS/s (the fractional resampler included), on cu8, on an FM-modulated reference, and on noise, drifting,
+  mostly-off and sideband-dominated signals that must be rejected. `rfwatch calibrate` is tested end to end on
+  synthetic file recordings of a dongle with a known ppm error: the suggestion is re-applied, and the re-run must
+  read the predicted residual and suggest the same ppm. A fake `rtl_tcp` checks that it tunes below the reference.
 - **Service:** `Monitor` is synchronous and takes `now`, so carrier/decode matching, learners and overdue
   transitions are tested without a clock; router tests use `tower::ServiceExt::oneshot`.
 - **Whole binary:** `scripts/e2e-synth.sh` replays a 150 s synthetic hotspot recording and checks the JSON events;

@@ -211,6 +211,35 @@ helper's header (decision 24):
 | `gain_db` | `rtl_tcp`: gain sent to the tuner, the nearest supported step. `soapy`: overall gain the driver reports. `null` = AGC or not connected |
 | `bias_tee` | `true` only when `sdr.bias_tee` is set and RFWatch switched it on |
 
+## `rfwatch calibrate --json`
+
+One JSON object on stdout (decision 32, [host-prep.md](host-prep.md#9-calibrate-sdrppm-against-a-known-carrier));
+logs go to stderr. The exit status is 0 when `ok`, 1 when the measurement was rejected (the object is still printed)
+or failed (no IQ, bad options: no object). Frequencies in Hz, `*_ppm` in parts per million. Sign: offsets are
+`measured - reference`, the same sign as `cfo_hz`; negative means the dongle hears low (crystal fast).
+
+| Field | Meaning |
+|---|---|
+| `ok`, `reason` | accepted, or why not (`reason` is `null` when `ok`) |
+| `source`, `center_hz`, `sample_rate`, `seconds` | what was measured: `rtl_tcp`/`soapy`/`file`, tuner centre used, rate, seconds analysed |
+| `reference_hz` | `--freq` |
+| `measured_hz` | carrier frequency as the dongle hears it (median of the one-second segments) |
+| `offset_hz`, `offset_ppm` | `measured_hz - reference_hz`, and that over `reference_hz` × 10⁶ |
+| `applied_ppm` | `sdr.ppm` (or `--ppm`) in force while measuring |
+| `dongle_ppm` | the dongle's error with no correction: `applied_ppm - offset_ppm` (positive = crystal fast) |
+| `suggested_ppm` | `round(dongle_ppm)`, the `sdr.ppm` to set (integer: `rtl_tcp` takes whole ppm) |
+| `residual_ppm`, `residual_hz` | `suggested_ppm - dongle_ppm`: the offset still read with the suggestion applied, in ppm and at `reference_hz` |
+| `channels` | `[{ "channel", "freq_hz", "residual_hz" }]`: `residual_ppm` at each configured channel, the dongle's share of CFO there |
+| `snr_db` | carrier over the median noise bin in the search window (11.7 Hz bins) |
+| `spread_hz`, `range_hz`, `stderr_hz` | standard deviation, max - min and standard error of the used segment frequencies |
+| `segments`, `segments_used` | one-second segments analysed, and those above `--min-snr-db` |
+| `second_line_db` | strongest other line in the search window relative to the carrier (≤ 0), `null` if none |
+| `dropped_chunks` | IQ chunks the source dropped while measuring (should be 0) |
+| `confidence` | `high` (SNR ≥ 25 dB, spread ≤ 0.5 Hz, ≥ 90 % of segments used), `medium` (spread ≤ 1.5 Hz, ≥ 70 %), `low`, or `none` when rejected |
+
+Fields are only ever added. `confidence` covers the measurement, not the reference: a reference that is itself off
+moves `offset_hz` with full confidence.
+
 ## Query examples
 
 ```logql
