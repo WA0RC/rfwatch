@@ -40,6 +40,7 @@ const SECTIONS: &[&str] = &[
     "export",
     "web",
     "groundtruth",
+    "record",
 ];
 
 /// Most channels per instance (CPU budget, `docs/multichannel.md` section 3).
@@ -65,6 +66,8 @@ pub struct Config {
     pub export: Export,
     pub web: Web,
     pub groundtruth: GroundTruth,
+    /// Durable event log for `rfwatch analyze` (decision 39).
+    pub record: Record,
     /// `true` when the file used the `[[channel]]` list shape: list configs get
     /// the channel-plan rules and `channel[i].` paths; a single `[channel]`
     /// table keeps the single-channel rules it always had.
@@ -83,6 +86,7 @@ impl Default for Config {
             export: Export::default(),
             web: Web::default(),
             groundtruth: GroundTruth::default(),
+            record: Record::default(),
             channel_list: false,
         }
     }
@@ -912,6 +916,82 @@ impl Default for Web {
     }
 }
 
+/// The durable event log (`[record]`, decision 39): daily NDJSON files of the
+/// events plus periodic `stats` snapshots, read back by `rfwatch analyze`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Record {
+    /// Write the log. Off by default: it needs a writable volume (`/data`).
+    pub enabled: bool,
+    /// Directory of the `events-YYYY-MM-DD.ndjson` files.
+    pub dir: String,
+    /// Days of files kept (today included).
+    pub retention_days: u32,
+    /// Cap on all files together, MB (10^6 bytes); the oldest go first.
+    pub max_mb: u32,
+    /// Seconds between `stats` snapshots in the log.
+    pub stats_interval_s: u32,
+    /// Seconds between batched writes (one write and one fsync each).
+    pub flush_s: u32,
+}
+
+/// `record.retention_days` range.
+pub const RECORD_RETENTION_DAYS: std::ops::RangeInclusive<u32> = 1..=400;
+/// `record.max_mb` range.
+pub const RECORD_MAX_MB: std::ops::RangeInclusive<u32> = 1..=100_000;
+/// `record.stats_interval_s` range.
+pub const RECORD_STATS_INTERVAL_S: std::ops::RangeInclusive<u32> = 30..=3_600;
+/// `record.flush_s` range.
+pub const RECORD_FLUSH_S: std::ops::RangeInclusive<u32> = 1..=900;
+
+impl Default for Record {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: "/data/events".into(),
+            retention_days: 60,
+            max_mb: 500,
+            stats_interval_s: 300,
+            flush_s: 300,
+        }
+    }
+}
+
+impl Record {
+    fn problems(&self) -> Vec<Problem> {
+        let mut p = Vec::new();
+        let mut bad = |path: &str, message: String| {
+            p.push(Problem {
+                path: format!("record.{path}"),
+                message,
+            });
+        };
+        if self.enabled && self.dir.trim().is_empty() {
+            bad("dir", "must not be empty when record.enabled".into());
+        }
+        let ranges = [
+            (
+                "retention_days",
+                self.retention_days,
+                &RECORD_RETENTION_DAYS,
+            ),
+            ("max_mb", self.max_mb, &RECORD_MAX_MB),
+            (
+                "stats_interval_s",
+                self.stats_interval_s,
+                &RECORD_STATS_INTERVAL_S,
+            ),
+            ("flush_s", self.flush_s, &RECORD_FLUSH_S),
+        ];
+        for (key, v, r) in ranges {
+            if !r.contains(&v) {
+                bad(key, format!("must be {}-{}", r.start(), r.end()));
+            }
+        }
+        p
+    }
+}
+
 /// A configuration problem, addressed by its TOML path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
@@ -1374,6 +1454,7 @@ impl Config {
         }
         p.extend(self.groundtruth.problems());
         p.extend(self.groundtruth_channel_problems());
+        p.extend(self.record.problems());
         p
     }
 
@@ -2803,5 +2884,36 @@ decoder = false
         // A top-level table without a source stays allowed with a list.
         let ok = format!("{list}[groundtruth]\ntolerance_ms = 1000\n");
         assert!(Config::from_parts(&ok, &BTreeMap::new()).is_ok());
+    }
+
+    #[test]
+    fn record_defaults_env_and_ranges() {
+        let c = Config::from_parts(HOME_DMR, &BTreeMap::new()).unwrap();
+        assert!(!c.record.enabled, "off unless asked for");
+        assert_eq!(c.record.dir, "/data/events");
+        assert_eq!((c.record.retention_days, c.record.max_mb), (60, 500));
+        assert_eq!((c.record.stats_interval_s, c.record.flush_s), (300, 300));
+        let on = Config::from_parts(
+            HOME_DMR,
+            &env(&[
+                ("RFWATCH_RECORD_ENABLED", "true"),
+                ("RFWATCH_RECORD_MAX_MB", "50"),
+            ]),
+        )
+        .unwrap();
+        assert!(on.record.enabled);
+        assert_eq!(on.record.max_mb, 50);
+        for (k, v) in [
+            ("retention_days", "0"),
+            ("max_mb", "0"),
+            ("stats_interval_s", "10"),
+            ("flush_s", "1000"),
+        ] {
+            let text = format!("{HOME_DMR}\n[record]\n{k} = {v}\n");
+            let e = Config::from_parts(&text, &BTreeMap::new()).unwrap_err();
+            assert!(e.to_string().contains(&format!("record.{k}")), "{k}: {e}");
+        }
+        let empty = format!("{HOME_DMR}\n[record]\nenabled = true\ndir = \" \"\n");
+        assert!(Config::from_parts(&empty, &BTreeMap::new()).is_err());
     }
 }

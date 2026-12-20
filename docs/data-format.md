@@ -143,7 +143,7 @@ the kept kinds today) pass every filter. `heard` and `history` answers add `chan
 The events above, kept in memory: `rf_end`, `cw_id`, `call`, `id_overdue`, `id_ok`, `gt_missing`, `gt_unexpected`,
 `id_gap`, `id_gap_end` (not `rf_start` or `stats`). The
 ring holds `web.query_history` events (default 20 000, 100-200 000; about 1 KB each), so retention depends on traffic.
-Nothing survives a restart.
+Nothing survives a restart; `[record]` keeps a durable log for `rfwatch analyze` (decision 39).
 
 | Parameter | Meaning |
 |---|---|
@@ -172,6 +172,14 @@ order except that an `rf_end` can follow the `cw_id` decoded on it.
 
 Unidentified carriers since T: `?since=T&kind=carrier&min_dur_s=180`. Ground-truth mismatches since T:
 `?since=T&kind=gt_missing,gt_unexpected`. Transmitting without an ID since T: `?since=T&kind=id_gap`.
+
+### `GET /api/v1/analysis`
+
+`rfwatch analyze` run by the instance on its own event log (decision 39). The answer is `{"report": <the --json report>, "text": "<the human report>"}`, usually 10-40 kB, so a site on a metered link can be checked over Tailscale without pulling its events (`rfwatch analyze --url http://host:8090 --remote`). One analysis runs at a time (HTTP 429 otherwise). HTTP 404 when `[record]` is off.
+
+| Parameter | Meaning |
+|---|---|
+| `days` | only the last N days (0-400); default: everything in the log |
 
 ### `GET /api/v1/ids`
 
@@ -302,3 +310,55 @@ rfwatch_carrier_duration_seconds > 180
 increase(rfwatch_groundtruth_events_total{result="missing"}[15m]) > 0
   and on (station) rfwatch_sdr_up == 1 and on (station) rfwatch_groundtruth_up == 1
 ```
+
+## Event log (`[record]`, decision 39)
+
+This format is an interface: `rfwatch analyze` and any other reader depend on it.
+
+- Files: `record.dir/events-YYYY-MM-DD.ndjson`, one per UTC day of the event's `ts`. Other files in the directory
+  are ignored and never deleted.
+- Lines: one event per line, the same object as on stdout (`ts`, `event`, labels, fields). Every event kind except
+  `rf_start` is kept; `rf_end` carries `start`. A line cut short by a power loss is ended with a newline at the
+  next start, and readers skip lines that don't parse.
+- `stats`: stdout's 10-minute `stats` is not logged. The recorder writes its own snapshot every
+  `record.stats_interval_s` (default 300 s, and once at start-up): the stdout `stats` fields plus `record: true`,
+  `clipped` (clipped I/Q components on this stream connection, with `samples`), `ppm`, `ppm_fine` and per channel
+  `power_dbfs`, `carrier`, `cfo_hz` (running value during a carrier, else absent), `airtime_s` (since start).
+  `stats` with `change` (`sdr_up` / `sdr_down`) is logged as on stdout. These fields appear only in the log; stdout
+  and OTLP `stats` are unchanged.
+- Coverage: `analyze` counts the time between consecutive snapshots no further apart than 2.5 times their usual
+  spacing as monitored. Larger gaps are outages (restarts, host down), and ID gaps that span one are not ID gaps.
+- Size: about 0.3 MB/day for a WA0RC repeater and 0.55 MB/day for a home hotspot (host-prep.md section 10).
+
+## `rfwatch analyze --json`
+
+One object: `generated_from`, `events`, `channels` (one report per channel, by name). Per channel:
+
+| Field | Meaning |
+|---|---|
+| `coverage` | `first`, `last`, `span_days`, `covered_days`, `basis` (`snapshots` / `assumed` = first to last event), `outages` (`[from, to, seconds]`) |
+| `need_more_days` | days still to record before the 7-day minimum (`null` when met) |
+| `traffic` | `transmissions` (decoded calls and undecoded carriers over 15 s), `airtime_s`, `per_day`, `duty_pct`, `by_hour` (24) and `by_weekday` (Mon-Sun) buckets of `transmissions`, `airtime_s`, `covered_h`, `duty_pct`, `per_hour`, in `--utc-offset-h` local time; `busiest_hour` |
+| `mechanisms` | candidate ID mechanisms: `name` (`cw`, `cw_unmatched`, `inband`, `beacon`, `short_carrier`, `courtesy`), `count`, `per_day`, `class` (`fixed_interval`, `after_activity`, `deferred`, `per_transmission`, `irregular`, `none`), `accepted` (counts as a station ID), `period_s`, distributions `gaps_s`, `idle_gaps_s`, `busy_gaps_s`, `after_traffic_s`, `durations_s` (each `n`, `min`, `p50`, `p90`, `p99`, `max`), the learner's `learned_period_s`, `learned_after_traffic_s`, `learner_confidence`, `detail` (decoded texts, pitch, wpm; for `inband`, `share_pct`, `matched_fields`, `identity_fields_seen`, `rpt_fields_seen`), `note` |
+| `id_summary` | one line, e.g. `identifies by cw (deferred, 33x, period 600 s, 150 s after traffic)` or `no station ID seen ...` |
+| `compliance_live`, `compliance_any` | Part 97.119(a) with the IDs the live `id_gap` detector counts, and with every accepted mechanism (in-band included): `accepted`, `limit_s`, `tx_since_id_s`, `transmissions_over_limit`, `runs_over_limit` (`clock_start`, `clock_from`, `run_start`, `worst_since_id_s`, `transmissions`, `over_limit_transmissions`, `airtime_s`, `ended_by`), `verdict` (`compliant` / `runs_over_limit` / `no_id_seen` / `no_traffic`) |
+| `id_gap_events` | `id_gap` events the monitor logged |
+| `durations` | `calls_s`, `undecoded_carriers_s`, `longest_call` |
+| `rf` | `floor_dbfs`, `snr_db_decoded`, `snr_db_short_carriers`, `cfo_hz`, `ppm`, `ppm_fine`, `clip_pct` (per snapshot interval), `stream_lag_s`, `decoder_up_pct`, `decoder_down_runs`, `sdr_up_pct` |
+| `ground_truth` | `gt_missing`, `gt_unexpected`, `rf_confirmed_pct` |
+| `rules` | each matching `--rules` entry with `observed_class`, `observed_period_s`, `observed_after_traffic_s`, `class_agrees` |
+| `anomalies` | strings: too little data, no ID seen, each communication over 10 min, outages over 1 h, a suspiciously long TX |
+| `config`, `alerts` | recommendations: `key` (`id.cw`, `id.expected_interval_s`, `id.grace_s`, `id.id_gap_idle_s`, `id.max_tx_without_id_s`, `id.beacon` (DMR), `channel.squelch_db`; alert names), `current`, `suggested`, `basis`, `confidence` (`high` = 7+ days and enough samples, `medium`, `low`) |
+
+`--rules FILE` takes documented ID behaviour as TOML:
+
+```toml
+[[rule]]
+channel = "*"            # or a channel name
+mechanism = "cw"         # cw, inband, beacon
+class = "deferred"       # optional
+period_s = 600           # optional; wins over the observed period in the recommendations
+after_traffic_s = 150    # optional
+source = "gx1400/FerroSpot#400"
+```
+

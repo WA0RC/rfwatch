@@ -53,6 +53,10 @@ pub struct App {
     pub events: broadcast::Sender<Event>,
     pub prometheus: bool,
     pub sse_permits: Arc<Semaphore>,
+    /// For `/api/v1/analysis` (the event log's directory and the `[id]` in force).
+    pub config: Option<Arc<rfwatch_config::Config>>,
+    /// One analysis at a time (it reads the whole log).
+    pub analysis_permit: Arc<Semaphore>,
 }
 
 impl App {
@@ -67,7 +71,24 @@ impl App {
             events,
             prometheus,
             sse_permits: Arc::new(Semaphore::new(MAX_SSE)),
+            config: None,
+            analysis_permit: Arc::new(Semaphore::new(1)),
         })
+    }
+
+    /// Attach the config, for `/api/v1/analysis`.
+    #[must_use]
+    pub fn with_config(self: Arc<Self>, cfg: Arc<rfwatch_config::Config>) -> Arc<Self> {
+        let mut a = Arc::try_unwrap(self).unwrap_or_else(|a| Self {
+            monitor: Arc::clone(&a.monitor),
+            events: a.events.clone(),
+            prometheus: a.prometheus,
+            sse_permits: Arc::clone(&a.sse_permits),
+            config: a.config.clone(),
+            analysis_permit: Arc::clone(&a.analysis_permit),
+        });
+        a.config = Some(cfg);
+        Arc::new(a)
     }
 
     fn status(&self, ch: usize) -> serde_json::Value {
@@ -102,6 +123,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/v1/heard", get(heard))
         .route("/api/v1/signal", get(signal))
         .route("/api/v1/history", get(history))
+        .route("/api/v1/analysis", get(analysis))
         .route("/api/v1/ids", get(ids))
         .route("/api/v1/rf", get(rf))
         .route("/api/v1/events", get(events))
@@ -190,6 +212,60 @@ async fn history(State(app): State<Arc<App>>, Query(p): Params) -> Response {
             Json(v).into_response()
         },
     )
+}
+
+/// `rfwatch analyze` on this instance's event log (decision 39): the report and
+/// its text, a few kB, so a site on a metered link can be checked without
+/// pulling its events. 404 when `[record]` is off.
+async fn analysis(State(app): State<Arc<App>>, Query(p): Params) -> Response {
+    let Some(cfg) = app.config.clone().filter(|c| c.record.enabled) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "the event log is off ([record] enabled = false)" })),
+        )
+            .into_response();
+    };
+    if let Some(k) = p.keys().find(|k| k.as_str() != "days") {
+        return bad_request(&crate::query::BadParam(format!(
+            "unknown parameter '{k}' (accepted: days)"
+        )));
+    }
+    let days = match p.get("days").map(|d| d.parse::<f64>()) {
+        None => None,
+        Some(Ok(d)) if d > 0.0 && d <= 400.0 => Some(d),
+        Some(_) => {
+            return bad_request(&crate::query::BadParam(
+                "days must be a number 0-400".into(),
+            ));
+        }
+    };
+    let Ok(_permit) = app.analysis_permit.clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "an analysis is already running" })),
+        )
+            .into_response();
+    };
+    let r =
+        tokio::task::spawn_blocking(move || crate::analyze::local_report(&cfg, days, now_unix()))
+            .await;
+    match r {
+        Ok(Ok(report)) => Json(json!({
+            "text": crate::analyze::render_text(&report),
+            "report": report,
+        }))
+        .into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn ids(State(app): State<Arc<App>>, Query(p): Params) -> Response {
@@ -387,6 +463,45 @@ mod tests {
         let status = r.status();
         let b = r.into_body().collect().await.unwrap().to_bytes();
         (status, String::from_utf8_lossy(&b).to_string())
+    }
+
+    #[tokio::test]
+    async fn analysis_endpoint_reads_the_event_log() {
+        // Off: 404, so a remote `rfwatch analyze --remote` says why.
+        let (s, b) = get_body(app(), "/api/v1/analysis").await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+        assert!(b.contains("[record]"));
+        let dir = std::env::temp_dir().join(format!("rfwatch-web-analysis-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = Config::from_parts(
+            "[station]\nname = \"ferro-2w\"\ncallsign = \"NZ0P\"\n[channel]\nfreq_hz = 438750000\nmode = \"ysf\"\n",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        cfg.record.enabled = true;
+        cfg.record.dir = dir.to_string_lossy().into_owned();
+        let mut rec =
+            crate::record::Recorder::new(crate::record::RecordConfig::from_config(&cfg.record));
+        let mon = Monitor::new(&cfg, now_unix());
+        let now = now_unix();
+        rec.push_snapshot(&mon.record_snapshot(now - 60.0));
+        rec.push(
+            &crate::event::Event::new(&mon.labels_of(0), "cw_id", now - 30.0)
+                .with("text", "NZ0P")
+                .with("match", true),
+        );
+        rec.flush(now);
+        let with_log = app().with_config(Arc::new(cfg));
+        let (s, b) = get_body(Arc::clone(&with_log), "/api/v1/analysis?days=7").await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["report"]["channels"][0]["channel"], "ferro-2w");
+        assert!(v["text"].as_str().unwrap().contains("Station ID"));
+        let (s, _) = get_body(Arc::clone(&with_log), "/api/v1/analysis?days=x").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (s, _) = get_body(with_log, "/api/v1/analysis?since=1").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

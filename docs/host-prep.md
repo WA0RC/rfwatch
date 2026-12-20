@@ -449,3 +449,47 @@ up and with the seasons; re-check it after moving the dongle or when CFO reading
 `sdr.ppm_fine` is applied in software on replay, like live);
 CI tests it this way on synthetic recordings. For `soapy`, `sdr.ppm` only takes effect when the driver supports
 frequency correction; re-run with `--ppm` to check that it moves the offset.
+
+## 10. Event log volume (`[record]`, analyze mode)
+
+`rfwatch analyze` needs days to weeks of events, and the in-memory history is lost on every restart (podman
+auto-update restarts daily). With `record.enabled = true`, RFWatch appends them to `/data/events` (decision 39). The
+image declares `/data` as a volume and runs as UID 1000. Give each instance its own host directory, owned by that
+UID, so the log survives container re-creation:
+
+```sh
+sudo install -d -o 1000 -g 1000 /var/lib/rfwatch/dmr /var/lib/rfwatch/ysf
+```
+
+```ini
+# Quadlet (.container), one per instance
+Volume=/var/lib/rfwatch/dmr:/data:Z
+Environment=RFWATCH_RECORD_ENABLED=true
+```
+
+or `volumes: ["/var/lib/rfwatch/dmr:/data"]` in compose. A read-only root filesystem is fine: only `/data` is
+written.
+
+**Size.** These are estimates from the telemetry-budget event sizes (about 400 B per `rf_end`, 470 B per record
+snapshot, 288 snapshots a day):
+
+| Monitor | Events/day | Log/day | Log/week |
+|---|---:|---:|---:|
+| Home hotspot (ferro-pi5: ~900 transmissions, CW + beacon every 10 min) | ~1 400 | ~0.55 MB | ~3.7 MB |
+| WA0RC-B (D-Star, ~300 transmissions, no CW) | ~600 | ~0.26 MB | ~1.8 MB |
+| KD0JWD (DMR, ~200 transmissions, worst case CW ID 4×/hour) | ~680 | ~0.27 MB | ~1.9 MB |
+
+The defaults (`retention_days = 60`, `max_mb = 500`) keep two months of a busy hotspot in under 40 MB. Size isn't
+the constraint, so the files aren't compressed.
+
+**SD cards.** Lines are batched in memory and written every `record.flush_s` (default 300 s) with one `write` and
+one `fdatasync`: 288 small writes a day per file. Counting a 4 KiB page plus the ext4 journal commit per sync, that
+is roughly 4-5 MB/day of physical writes per instance, about the size of the data. A power cut loses at most the
+last `flush_s` of events; a normal stop (SIGTERM) flushes first. Lower `flush_s` only on SSDs. A failing card or a
+full volume makes RFWatch log one warning and carry on monitoring without the log.
+
+**Metered links (WA0RC).** The log stays on the monitor's host. Nothing in it is shipped: the extra snapshot fields
+exist only in the files, and stdout/OTLP `stats` are unchanged. Run `rfwatch analyze` on site, or from home over
+Tailscale with `rfwatch analyze --url http://wa0rc5070:8090 --remote`. That fetches the instance's own report
+(`/api/v1/analysis`, 10-40 kB per call), not its events. A weekly look costs well under 1 MB/month.
+

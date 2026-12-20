@@ -34,6 +34,21 @@ Files:
    - set `ALLOY_OTLP_ENDPOINT` (placeholder `http://172.17.0.1:4318`, the docker0 address);
    - add the `rfwatch-*` drop rule to the off-site Docker log fan-out.
 5. **Image tag:** pin a release tag or digest instead of `:main`.
+6. **Event log for analyze mode** (decision 39): `install -d -o 1000 -g 1000 data/dstar data/dmr` next to
+   `compose.yaml`. Both monitors log locally (`RFWATCH_RECORD_ENABLED`), about 2 MB a week each.
+
+## Finding out how the repeaters identify
+
+Nobody knows yet how either repeater IDs. WA0RC-B may rely on the callsign in its D-Star headers (RPT1/RPT2, which
+RFWatch does not record yet: #66). KD0JWD's XPR 8300 may or may not send a MOTOTRBO CWID (TX-interval/mix-mode
+timers). For the first 1-2 weeks after commissioning:
+
+- Leave `id.cw = true` on the DMR monitor, so an analog CWID gets decoded if there is one. Consider setting it on
+  the D-Star monitor for the same window too (`RFWATCH_ID_CW=true`): it costs nothing, and it proves the negative.
+- Then, from home over Tailscale: `rfwatch analyze --url http://10.0.0.250:8090 --remote` (and `:8091`). This fetches
+  each monitor's own report (10-40 kB), not its events. The report lists every candidate mechanism with counts,
+  timing and class. It says "NO STATION ID SEEN" loudly if there is none, and recommends `[id]` settings for each
+  monitor. With under 7 days it says how many more it needs.
 
 ## Frequency plan (LO leakage)
 

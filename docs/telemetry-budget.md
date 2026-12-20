@@ -126,6 +126,8 @@ transmissions a day per repeater), the batched, filtered feed is about **7 MB pe
 | RFWatch events, both monitors, no `rf_start`, 5-min batches (WA0RC estimate) | **~8** |
 | Same at home-bed traffic (busy case) | ~14 |
 | Optional: 10-series metric allowlist at 60 s, both monitors | +4-10 |
+| Event log for analyze mode (`[record]`, decision 39): local files only | 0 |
+| `rfwatch analyze --remote` over Tailscale, both monitors, weekly (10-40 kB per report) | <0.5 |
 | **Total with events only** | **~288 (busy: ~294)** |
 
 Events alone fit, with little room to spare. The allowlisted metrics only fit on a quiet month, or after something
@@ -133,6 +135,12 @@ else is trimmed. The scope's earlier guess ("under 10 MB/month") holds for event
 still an open decision (Derek's to make).
 
 ## Recommendation
+
+0. **Analyze mode adds nothing to the link by default.** The event log (`[record]`) is written on the Wyse (about
+   2 MB per monitor per week at the WA0RC estimate; host-prep section 10). Its extra snapshot fields stay in the
+   files, and stdout/OTLP `stats` keep their field set. Look at it with `rfwatch analyze` on site, or with
+   `rfwatch analyze --url ... --remote`, which fetches only the finished report. Don't pull the raw log
+   (`--url` without `--remote` pulls `/api/v1/history`, up to 20 000 events, about 8 MB) over LTE.
 
 1. **Off site, events only, via the site Alloy.** Point `export.otlp_endpoint` at the Wyse Alloy's OTLP/HTTP receiver.
    Forward those logs to vm01 through the existing `loki.write` with its 5-minute batches. RFWatch then adds bytes to
