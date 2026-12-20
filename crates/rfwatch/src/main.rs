@@ -334,8 +334,7 @@ fn spawn_source(
 
 fn apply_stats(m: &mut Monitor, cfg: &Config, stats: &[rfwatch_dsp::RxStats], t0: f64, now: f64) {
     let Some(s) = stats.first() else { return };
-    m.sdr.samples = s.samples;
-    m.sdr.clipped = s.clipped;
+    m.set_adc_counts(t0, s.samples, s.clipped);
     for (i, c) in stats.iter().enumerate() {
         m.apply_rx_stats(i, c);
     }

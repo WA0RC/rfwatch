@@ -2,8 +2,9 @@
 # Validate: scripts/check-observability.sh (promtool check rules + promtool test rules + dashboard lint).
 #
 # Every RFWatch series carries `station` (the watched hotspot or repeater) and `site`; the scrape adds `job` and
-# `instance` (and the rigs' Alloy adds `cluster`). Joins use `and on (station, site)` so they keep working when a
-# `channel` label arrives (#28): set operations match many-to-many.
+# `instance` (and the rigs' Alloy adds `cluster`). Per-stream series (sdr_up, clipping, lag) have no `channel`
+# label, per-channel ones do (#28). Joins to a per-stream series use `and on (station, site)` (set operations match
+# many-to-many); joins between per-channel series add `channel`.
 #
 # Thresholds are first guesses until 1-2 weeks of baseline are in (issue #13); the README lists what to revisit.
 groups:
@@ -53,20 +54,21 @@ groups:
             unplugged, rtl_tcp / rfwatch-soapy-rx down, or the USB bus reset. /api/v1/status sdr.message says why.
 
       - alert: RFWatchDecoderDown
-        # Metrics carry no `mode` label, so "digital channel" = the decoder was up at some point in the last 7 d
-        # (FM channels and decoder.enabled = false never are). Follow-up: a mode label to make this exact (#44).
+        # rfwatch_decoder_enabled (#44) is 1 on exactly the channels that run DSD-neo (digital mode, decoder on),
+        # so a decoder that never came up after a deploy fires too, and one down for over 7 d keeps firing.
         expr: |
           rfwatch_decoder_up == 0
+            and on (station, site, channel) rfwatch_decoder_enabled == 1
             and on (station, site) rfwatch_sdr_up == 1
-            and on (station, site) max_over_time(rfwatch_decoder_up[7d]) == 1
         for: 5m
         labels:
           severity: warning
         annotations:
           summary: "RFWatch {{ $labels.station }} ({{ $labels.site }}): decoder down"
           description: >-
-            DSD-neo has not been running (or its API is disconnected) for 5 minutes on the {{ $labels.station }}
-            monitor at {{ $labels.site }}, while the SDR is up. Carriers are still seen but calls are not decoded.
+            DSD-neo has not been running (or its API is disconnected) for 5 minutes on channel {{ $labels.channel }}
+            of the {{ $labels.station }} monitor at {{ $labels.site }}, while the SDR is up. Carriers are still seen
+            but calls are not decoded.
             /api/v1/status decoder.message says why.
 
       - alert: RFWatchStreamLagGrowing
@@ -86,20 +88,20 @@ groups:
             15 minutes. Look at dropped_chunks in its stats events, the host's CPU and the link to the SDR.
 
       - alert: RFWatchADCClipping
-        # The ratio is cumulative since the receiver started, so it reacts slowly. `deriv >= 0` means the recent
-        # clip rate is at least the lifetime average, i.e. the overload is still going on. Counters would be
-        # better (follow-up #44).
+        # Clipped share over the last 15 min, from the counters (#44): clipped I/Q components / (2 x samples).
+        # rfwatch_adc_clip_ratio is the same share since the stream started, too slow for an alert. No samples
+        # (SDR down) is 0/0 = NaN, which never fires.
         expr: |
-          rfwatch_adc_clip_ratio > 0.001
-            and deriv(rfwatch_adc_clip_ratio[15m]) >= 0
-        for: 15m
+          rate(rfwatch_adc_clipped_total[15m]) / (2 * rate(rfwatch_adc_samples_total[15m])) > 0.001
+        for: 5m
         labels:
           severity: warning
         annotations:
           summary: "RFWatch {{ $labels.station }} ({{ $labels.site }}): ADC clipping ({{ $value | humanizePercentage }})"
           description: >-
             The {{ $labels.station }} monitor at {{ $labels.site }} has had more than 0.1 % of ADC samples at the
-            rails for 15 minutes: the dongle is overloaded. Lower sdr.gain_db, or add attenuation when the hotspot
+            rails over the last 15 minutes, for 5 minutes now: the dongle is overloaded. Lower sdr.gain_db, or add
+            attenuation when the hotspot
             is close.
 
       # --- The watched station ------------------------------------------------------------------------------

@@ -176,7 +176,7 @@
       "id": 2,
       "type": "state-timeline",
       "title": "Monitor state",
-      "description": "SDR, decoder and ground-truth stream per monitor. Gaps = no samples (monitor not reporting). The ground-truth row exists only where groundtruth.source is set.",
+      "description": "SDR, decoder and ground-truth stream per monitor. Gaps = no samples (monitor not reporting). Decoder OFF = no channel runs one (FM, or decoder.enabled = false). The ground-truth row exists only where groundtruth.source is set.",
       "datasource": {
         "type": "prometheus",
         "uid": "${ds_prometheus}"
@@ -205,7 +205,7 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "B",
-          "expr": "max by (station) (rfwatch_decoder_up{station=~\"$station\", site=~\"$site\"})",
+          "expr": "max by (station) (rfwatch_decoder_up{station=~\"$station\", site=~\"$site\"}) or max by (station) (rfwatch_decoder_enabled{station=~\"$station\", site=~\"$site\"}) - 1",
           "legendFormat": "{{station}} decoder",
           "range": true,
           "instant": false
@@ -241,6 +241,11 @@
                   "text": "UP",
                   "color": "green",
                   "index": 1
+                },
+                "-1": {
+                  "text": "OFF",
+                  "color": "text",
+                  "index": 2
                 }
               }
             }
@@ -671,7 +676,7 @@
       "id": 8,
       "type": "stat",
       "title": "Status",
-      "description": "reporting = scrape up (or samples arriving); SDR = IQ arriving; decoder = DSD-neo running with its API connected (always DOWN on FM channels); ground truth = FerroSpot stream connected (n/a when off).",
+      "description": "reporting = scrape up (or samples arriving); SDR = IQ arriving; decoder = DSD-neo running with its API connected (OFF when no channel runs one: FM, or decoder.enabled = false); ground truth = FerroSpot stream connected (n/a when off).",
       "datasource": {
         "type": "prometheus",
         "uid": "${ds_prometheus}"
@@ -711,7 +716,7 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "C",
-          "expr": "max(rfwatch_decoder_up{station=\"$station\", site=~\"$site\"})",
+          "expr": "max(rfwatch_decoder_up{station=\"$station\", site=~\"$site\"}) or max(rfwatch_decoder_enabled{station=\"$station\", site=~\"$site\"}) - 1",
           "legendFormat": "decoder",
           "range": false,
           "instant": true
@@ -744,6 +749,11 @@
                   "text": "UP",
                   "color": "green",
                   "index": 1
+                },
+                "-1": {
+                  "text": "OFF",
+                  "color": "text",
+                  "index": 2
                 }
               }
             }
@@ -1401,7 +1411,7 @@
       "id": 18,
       "type": "timeseries",
       "title": "ADC clip ratio",
-      "description": "Share of ADC samples at the rails since the receiver started (cumulative). The line is the 0.1 % RFWatchADCClipping threshold.",
+      "description": "Share of ADC samples at the rails (clipped I/Q components / 2 x samples). Last 15 min is what RFWatchADCClipping uses; the line is its 0.1 % threshold. Since the stream started is the cumulative rfwatch_adc_clip_ratio, which moves slowly after a long clean run.",
       "datasource": {
         "type": "prometheus",
         "uid": "${ds_prometheus}"
@@ -1419,8 +1429,19 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "A",
+          "expr": "max(rate(rfwatch_adc_clipped_total{station=\"$station\", site=~\"$site\"}[15m]) / (2 * rate(rfwatch_adc_samples_total{station=\"$station\", site=~\"$site\"}[15m])))",
+          "legendFormat": "last 15 min (alert)",
+          "range": true,
+          "instant": false
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${ds_prometheus}"
+          },
+          "refId": "B",
           "expr": "max(rfwatch_adc_clip_ratio{station=\"$station\", site=~\"$site\"})",
-          "legendFormat": "clipped share",
+          "legendFormat": "since the stream started",
           "range": true,
           "instant": false
         }

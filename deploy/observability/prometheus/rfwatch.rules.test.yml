@@ -195,3 +195,112 @@ tests:
                 The median carrier offset of ferro-2w at home over the last hour is beyond ±1.5 kHz. Either the
                 station's TX is off frequency or the monitor's sdr.ppm is wrong; compare with the other station
                 on the same dongle. /api/v1/rf has the per-transmission figures.
+
+  # Decoder down (#44): fires on a decoder that never came up (no 7-day history needed), per channel, and only
+  # where rfwatch_decoder_enabled says a decoder runs. FM (no decoder_up, enabled 0) and a deaf SDR stay quiet.
+  - interval: 15s
+    input_series:
+      - series: 'rfwatch_decoder_up{station="ferro-pi5", site="home", channel="ferro-pi5", job="rfwatch", instance="ferro-pi5"}'
+        values: '0x40'
+      - series: 'rfwatch_decoder_enabled{station="ferro-pi5", site="home", channel="ferro-pi5", job="rfwatch", instance="ferro-pi5"}'
+        values: '1x40'
+      - series: 'rfwatch_sdr_up{station="ferro-pi5", site="home", job="rfwatch", instance="ferro-pi5"}'
+        values: '1x40'
+      # Two digital channels on one dongle: only the one whose decoder is down fires.
+      - series: 'rfwatch_decoder_up{station="ferro-bed", site="home", channel="dmr", job="rfwatch", instance="bed"}'
+        values: '1x40'
+      - series: 'rfwatch_decoder_up{station="ferro-bed", site="home", channel="ysf", job="rfwatch", instance="bed"}'
+        values: '1x4 0x36'
+      - series: 'rfwatch_decoder_enabled{station="ferro-bed", site="home", channel="dmr", job="rfwatch", instance="bed"}'
+        values: '1x40'
+      - series: 'rfwatch_decoder_enabled{station="ferro-bed", site="home", channel="ysf", job="rfwatch", instance="bed"}'
+        values: '1x40'
+      # An FM channel next to them: enabled 0 and no decoder_up at all.
+      - series: 'rfwatch_decoder_enabled{station="ferro-bed", site="home", channel="fm", job="rfwatch", instance="bed"}'
+        values: '0x40'
+      - series: 'rfwatch_sdr_up{station="ferro-bed", site="home", job="rfwatch", instance="bed"}'
+        values: '1x40'
+      # SDR down: RFWatchSDRDown covers it, no decoder alert on top.
+      - series: 'rfwatch_decoder_up{station="ferro-2w", site="home", channel="ferro-2w", job="rfwatch", instance="ferro-pi5"}'
+        values: '0x40'
+      - series: 'rfwatch_decoder_enabled{station="ferro-2w", site="home", channel="ferro-2w", job="rfwatch", instance="ferro-pi5"}'
+        values: '1x40'
+      - series: 'rfwatch_sdr_up{station="ferro-2w", site="home", job="rfwatch", instance="ferro-pi5"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: RFWatchDecoderDown
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: RFWatchDecoderDown
+        exp_alerts:
+          - exp_labels:
+              alertname: RFWatchDecoderDown
+              severity: warning
+              station: ferro-pi5
+              site: home
+              channel: ferro-pi5
+              job: rfwatch
+              instance: ferro-pi5
+            exp_annotations:
+              summary: "RFWatch ferro-pi5 (home): decoder down"
+              description: >-
+                DSD-neo has not been running (or its API is disconnected) for 5 minutes on channel ferro-pi5 of
+                the ferro-pi5 monitor at home, while the SDR is up. Carriers are still seen but calls are not
+                decoded. /api/v1/status decoder.message says why.
+          - exp_labels:
+              alertname: RFWatchDecoderDown
+              severity: warning
+              station: ferro-bed
+              site: home
+              channel: ysf
+              job: rfwatch
+              instance: bed
+            exp_annotations:
+              summary: "RFWatch ferro-bed (home): decoder down"
+              description: >-
+                DSD-neo has not been running (or its API is disconnected) for 5 minutes on channel ysf of the
+                ferro-bed monitor at home, while the SDR is up. Carriers are still seen but calls are not
+                decoded. /api/v1/status decoder.message says why.
+
+  # ADC clipping (#44): windowed share from the counters at 2.4 MS/s (36 M samples per 15 s scrape). ferro-pi5:
+  # 15 min clean, then 0.5 % clipped from 15m to 35m, then clean. Fires about 8 min in (3 min to cross 0.1 % in
+  # the 15 min window, then `for: 5m`), whatever the clean history before; resolves once the window is clean.
+  # ferro-2w clips 0.01 % throughout and never fires.
+  - interval: 15s
+    input_series:
+      - series: 'rfwatch_adc_samples_total{station="ferro-pi5", site="home", job="rfwatch", instance="ferro-pi5"}'
+        values: '0+36000000x240'
+      - series: 'rfwatch_adc_clipped_total{station="ferro-pi5", site="home", job="rfwatch", instance="ferro-pi5"}'
+        values: '0x59 360000+360000x79 28800000x100'
+      - series: 'rfwatch_adc_samples_total{station="ferro-2w", site="home", job="rfwatch", instance="ferro-pi5"}'
+        values: '0+36000000x240'
+      - series: 'rfwatch_adc_clipped_total{station="ferro-2w", site="home", job="rfwatch", instance="ferro-pi5"}'
+        values: '0+7200x240'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: RFWatchADCClipping
+        exp_alerts: []
+      # Crosses 0.1 % near 18m: pending, not firing yet.
+      - eval_time: 21m
+        alertname: RFWatchADCClipping
+        exp_alerts: []
+      - eval_time: 32m
+        alertname: RFWatchADCClipping
+        exp_alerts:
+          - exp_labels:
+              alertname: RFWatchADCClipping
+              severity: warning
+              station: ferro-pi5
+              site: home
+              job: rfwatch
+              instance: ferro-pi5
+            exp_annotations:
+              summary: "RFWatch ferro-pi5 (home): ADC clipping (0.5%)"
+              description: >-
+                The ferro-pi5 monitor at home has had more than 0.1 % of ADC samples at the rails over the last
+                15 minutes, for 5 minutes now: the dongle is overloaded. Lower sdr.gain_db, or add attenuation
+                when the hotspot is close.
+      - eval_time: 55m
+        alertname: RFWatchADCClipping
+        exp_alerts: []

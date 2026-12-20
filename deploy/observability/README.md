@@ -102,7 +102,8 @@ is the OTLP body; check that `| json` still finds `event` before you rely on it.
 3. Import the board and rules into that stack (or rely on the central Unraid copy), and route `site="wa0rc"` in
    Alertmanager if it should page differently. The site is on metered LTE (NFR-5): 15 s scrapes of about 20-30 series
    per instance stay small, but measure it.
-4. Analog (FM) channels: `RFWatchDecoderDown` skips them by itself, because their decoder never comes up.
+4. Analog (FM) channels: `RFWatchDecoderDown` skips them by itself (`rfwatch_decoder_enabled` is 0 there, and they
+   export no `rfwatch_decoder_up`).
 
 ## Panels
 
@@ -110,9 +111,9 @@ Overview row, across the selected stations: monitor state (SDR, decoder, ground 
 last-heard table (`rf_end` with decoded identity, SNR, CFO), the ID and ground-truth events table (`id_overdue`,
 `id_ok`, `gt_missing`, `gt_unexpected`) and their hourly counts. One repeated row per station: status, last-heard
 age, current carrier (red from 180 s), effective gain, stream lag, on-air timeline, carrier duration with the
-180 s line, channel power vs noise floor, SNR, CFO with ±1.5/±3 kHz lines, ADC clip ratio, airtime, transmissions
-per hour by kind, an ID table per kind (last, next due, overdue, period, confidence), time to next ID, ID overdue
-timeline, ground truth matched/missing/unexpected per 15 min, clock offset, stream lag.
+180 s line, channel power vs noise floor, SNR, CFO with ±1.5/±3 kHz lines, ADC clip ratio (last 15 min, as the
+alert, and since the stream started), airtime, transmissions per hour by kind, an ID table per kind (last, next
+due, overdue, period, confidence), time to next ID, ID overdue timeline, ground truth matched/missing/unexpected per 15 min, clock offset, stream lag.
 
 ## Alerts
 
@@ -121,10 +122,10 @@ timeline, ground truth matched/missing/unexpected per 15 min, clock offset, stre
 | `RFWatchDown` (`reason=scrape`) | `up{job="rfwatch"} == 0` | 2m | critical |
 | `RFWatchDown` (`reason=no_samples`) | a station that reported in the last 6 h sends nothing (remote_write path dead, target gone) | 5m | critical |
 | `RFWatchSDRDown` | `rfwatch_sdr_up == 0` | 2m | critical |
-| `RFWatchDecoderDown` | decoder down while the SDR is up, on a channel whose decoder was up in the last 7 d | 5m | warning |
+| `RFWatchDecoderDown` | `rfwatch_decoder_up == 0` on a channel with `rfwatch_decoder_enabled == 1`, SDR up | 5m | warning |
 | `RFWatchStuckCarrier` | `rfwatch_carrier_duration_seconds > 180` (fires during the TX) | 30s | critical |
 | `RFWatchIDOverdue` | `rfwatch_id_overdue == 1` while the SDR is up, per `id_kind` | 2m | warning |
-| `RFWatchADCClipping` | clip ratio > 0.1 % and not falling | 15m | warning |
+| `RFWatchADCClipping` | clipped share over 15 min (`rate(clipped) / (2 × rate(samples))`) > 0.1 % | 5m | warning |
 | `RFWatchStreamLagGrowing` | stream lag rising > 1 ms/s and > 1 s, SDR up | 15m | warning |
 | `RFWatchFrequencyOffset` | 1 h median of `rfwatch_cfo_hz` beyond ±1.5 kHz / ±3 kHz (≥ 4 samples) | 5m | warning / critical |
 | `RFWatchGroundTruthDown` | `rfwatch_groundtruth_up == 0` | 5m | warning |
@@ -139,6 +140,6 @@ stations, and the board computes its own figures.
 slope, the CFO windows (check the rigs' `/api/v1/rf` medians, about ±300 Hz today), and whether ground-truth
 `unexpected` is noisy on a shared frequency (raise it to `> 1`, or `for:`).
 
-**Known approximations** (follow-up #44): metrics have no `mode` label, so "digital" means "decoder was up in the
-last 7 d". A decoder that never came up after a deploy doesn't fire, and a decoder down for over 7 d resolves.
-`rfwatch_adc_clip_ratio` is cumulative since the receiver started, so the rule uses its slope as "still clipping".
+**Image requirement** (issue #44, decision 31): `RFWatchDecoderDown` joins on `rfwatch_decoder_enabled` and
+`RFWatchADCClipping` uses `rfwatch_adc_samples_total` / `rfwatch_adc_clipped_total`. Monitors on an image without
+those series (before #44) don't fire either rule; `podman auto-update` picks up `:main` within the hour.

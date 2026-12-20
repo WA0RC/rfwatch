@@ -61,7 +61,10 @@ decisions 17 and 28).
   `Complex32` once (full scale = 1.0 per component, so dBFS readings match across formats). Clipped component:
   cu8 code 0 or 255; cs8 -128 or 127; cs16 \|x\| ≥ 32440 (99 % of full scale, just under the top code of a
   left-justified 12/14/16-bit ADC); cf32 \|x\| ≥ 1.0 or NaN. `rfwatch_adc_clip_ratio` is clipped components /
-  (2 × samples) for every format. A file's format is `sdr.file_format`, or inferred from the extension.
+  (2 × samples) for every format, since the stream started; `rfwatch_adc_samples_total` and
+  `rfwatch_adc_clipped_total` count the same over the process's life (the monitor carries a finished stream's counts
+  forward when the receiver restarts), for windowed ratios. A file's format is `sdr.file_format`, or inferred from
+  the extension.
 - **Source limits** (`SourceKind::limits`, decision 24): `Config::validate` checks `sdr.sample_rate`,
   `channel.freq_hz` and `sdr.gain_db` against the configured source. `rtl_tcp`: the RTL2832U rate ranges
   (225-300 kS/s, 0.9-3.2 MS/s), 24-1766 MHz, -10..50 dB. `soapy`: 48 kS/s-61.44 MS/s, 1 MHz-6 GHz,

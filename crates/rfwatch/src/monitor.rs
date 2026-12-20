@@ -153,6 +153,20 @@ pub struct Monitor {
     /// Bounded event history behind `/api/v1/history`.
     log: EventLog,
     ppm: i32,
+    adc: AdcTotals,
+}
+
+/// ADC sample and clip counts over the process's life, behind the
+/// `rfwatch_adc_*_total` counters. The receiver's own counts (`SdrStatus`
+/// `samples`/`clipped`, the `rfwatch_adc_clip_ratio` gauge) restart with every
+/// stream; these carry the finished streams' counts forward.
+#[derive(Debug, Default)]
+struct AdcTotals {
+    /// `t0` of the stream the current counts belong to.
+    stream: Option<f64>,
+    /// Totals of the streams before it.
+    base_samples: u64,
+    base_clipped: u64,
 }
 
 /// The ID kinds `/api/v1/ids` reports.
@@ -515,7 +529,34 @@ impl Monitor {
             started: now,
             log: EventLog::new(cfg.web.query_history),
             ppm: cfg.sdr.ppm,
+            adc: AdcTotals::default(),
         }
+    }
+
+    /// The receiver's sample and clip counts for the stream that started at
+    /// `stream_t0` (both cumulative within that stream). A new `stream_t0` means
+    /// the receiver restarted: the previous stream's last counts are carried into
+    /// the lifetime totals, so `rfwatch_adc_*_total` never go backwards.
+    pub fn set_adc_counts(&mut self, stream_t0: f64, samples: u64, clipped: u64) {
+        if self
+            .adc
+            .stream
+            .is_some_and(|t| t.to_bits() != stream_t0.to_bits())
+        {
+            self.adc.base_samples += self.sdr.samples;
+            self.adc.base_clipped += self.sdr.clipped;
+        }
+        self.adc.stream = Some(stream_t0);
+        self.sdr.samples = samples;
+        self.sdr.clipped = clipped;
+    }
+
+    /// Lifetime `(samples, clipped components)`: see [`AdcTotals`].
+    fn adc_totals(&self) -> (u64, u64) {
+        (
+            self.adc.base_samples + self.sdr.samples,
+            self.adc.base_clipped + self.sdr.clipped,
+        )
     }
 
     /// Record channel `ch`'s events in the query history and last-heard list, and
@@ -951,6 +992,24 @@ impl Monitor {
                 self.sdr.clipped as f64 / (2 * self.sdr.samples) as f64,
             ));
         }
+        // Counters for windowed clip ratios: rate(clipped) / (2 * rate(samples)).
+        let (samples, clipped) = self.adc_totals();
+        m.push(Metric {
+            counter: true,
+            ..g(
+                "rfwatch_adc_samples",
+                "Complex IQ samples received from the ADC",
+                samples as f64,
+            )
+        });
+        m.push(Metric {
+            counter: true,
+            ..g(
+                "rfwatch_adc_clipped",
+                "I and Q components received at the ADC rails (two per sample at most)",
+                clipped as f64,
+            )
+        });
         for c in &self.channels {
             let lc = || vec![("channel", c.name.clone())];
             let cg = |name, help, value: f64| Metric {
@@ -972,6 +1031,13 @@ impl Monitor {
                     1.0,
                 )
             });
+            // Every channel: 1 where a DSD-neo child runs (digital mode, decoder on).
+            // RFWatchDecoderDown joins on it instead of guessing from history.
+            m.push(cg(
+                "rfwatch_decoder_enabled",
+                "1 when the channel runs a digital decoder (digital mode and decoder on)",
+                b(c.decoder_enabled),
+            ));
             // Only channels that run a decoder (docs/multichannel.md section 5), so an FM
             // channel next to a digital one never looks like a decoder that is down.
             if c.decoder_enabled {
@@ -1687,6 +1753,40 @@ mod tests {
     }
 
     #[test]
+    fn adc_counters_survive_receiver_restarts() {
+        let mut m = Monitor::new(&cfg("dmr", true), 0.0);
+        let p = m.prometheus(0.0);
+        // Present from the start (rate() needs the 0), the ratio gauge only once samples arrive.
+        assert!(
+            p.contains("rfwatch_adc_samples_total{station=\"t\",site=\"default\"} 0"),
+            "{p}"
+        );
+        assert!(p.contains("# TYPE rfwatch_adc_clipped_total counter"));
+        assert!(!p.contains("rfwatch_adc_clip_ratio"));
+        m.set_adc_counts(100.0, 1_000, 10);
+        m.set_adc_counts(100.0, 3_000, 30);
+        // The SDR reconnects: a new stream starts from zero.
+        m.set_adc_counts(200.0, 500, 1);
+        m.set_adc_counts(200.0, 1_000, 2);
+        let p = m.prometheus(0.0);
+        assert!(
+            p.contains("rfwatch_adc_samples_total{station=\"t\",site=\"default\"} 4000"),
+            "{p}"
+        );
+        assert!(
+            p.contains("rfwatch_adc_clipped_total{station=\"t\",site=\"default\"} 32"),
+            "{p}"
+        );
+        // The gauge keeps its meaning: since this stream started.
+        assert!(
+            p.contains("rfwatch_adc_clip_ratio{station=\"t\",site=\"default\"} 0.001"),
+            "{p}"
+        );
+        let st: Value = serde_json::from_str(&m.stats_event(0.0).json_line()).unwrap();
+        assert_eq!(st["samples"], 1_000);
+    }
+
+    #[test]
     fn per_channel_metrics_carry_a_channel_label() {
         let mut m = Monitor::new(&bed(), 0.0);
         m.sdr.samples = 1000;
@@ -1710,6 +1810,10 @@ mod tests {
             "rfwatch_channel_power_dbfs{station=\"ferro-bed\",site=\"default\",channel=\"ferro-2w\"} -61",
             "rfwatch_decoder_up{station=\"ferro-bed\",site=\"default\",channel=\"ferro-pi5\"} 0",
             "rfwatch_decoder_up{station=\"ferro-bed\",site=\"default\",channel=\"ferro-2w\"} 0",
+            "rfwatch_decoder_enabled{station=\"ferro-bed\",site=\"default\",channel=\"ferro-pi5\"} 1",
+            "rfwatch_decoder_enabled{station=\"ferro-bed\",site=\"default\",channel=\"ferro-2w\"} 1",
+            "rfwatch_adc_samples_total{station=\"ferro-bed\",site=\"default\"} 1000",
+            "rfwatch_adc_clipped_total{station=\"ferro-bed\",site=\"default\"} 0",
             "rfwatch_transmissions_total{station=\"ferro-bed\",site=\"default\",channel=\"ferro-2w\",kind=\"cw_id\"} 0",
             "rfwatch_id_last_timestamp_seconds{station=\"ferro-bed\",site=\"default\",channel=\"ferro-2w\",id_kind=\"cw\"} 5",
             "rfwatch_airtime_seconds_total{station=\"ferro-bed\",site=\"default\",channel=\"ferro-pi5\"} 0",
@@ -1729,13 +1833,31 @@ mod tests {
             p.matches("# TYPE rfwatch_channel_power_dbfs gauge").count(),
             1
         );
-        // A channel without a decoder has no decoder_up series.
+        // A channel without a decoder has no decoder_up series, and says so in
+        // rfwatch_decoder_enabled (every channel has one).
         let fm = Monitor::new(&cfg("fm", true), 0.0);
-        assert!(!fm.prometheus(0.0).contains("rfwatch_decoder_up"));
-        let dmr = Monitor::new(&cfg("dmr", true), 0.0);
+        let fm_p = fm.prometheus(0.0);
+        assert!(!fm_p.contains("rfwatch_decoder_up"));
         assert!(
-            dmr.prometheus(0.0)
-                .contains("rfwatch_decoder_up{station=\"t\",site=\"default\",channel=\"t\"} 0")
+            fm_p.contains(
+                "rfwatch_decoder_enabled{station=\"t\",site=\"default\",channel=\"t\"} 0"
+            )
+        );
+        let dmr = Monitor::new(&cfg("dmr", true), 0.0);
+        let dmr_p = dmr.prometheus(0.0);
+        assert!(
+            dmr_p.contains("rfwatch_decoder_up{station=\"t\",site=\"default\",channel=\"t\"} 0")
+        );
+        assert!(
+            dmr_p.contains(
+                "rfwatch_decoder_enabled{station=\"t\",site=\"default\",channel=\"t\"} 1"
+            )
+        );
+        // A digital mode with decoder.enabled = false: no decoder_up, enabled 0.
+        let off = Monitor::new(&cfg("dmr", false), 0.0).prometheus(0.0);
+        assert!(!off.contains("rfwatch_decoder_up"));
+        assert!(
+            off.contains("rfwatch_decoder_enabled{station=\"t\",site=\"default\",channel=\"t\"} 0")
         );
         // Stream metrics have no channel label.
         assert!(
