@@ -44,6 +44,11 @@ RUN set -e; \
 # no audio backend, no terminal UI, no SDR backends (RFWatch feeds it audio
 # over UDP), API on. mbelib-neo fetches pffft-neo at configure time; its CMake
 # pins that download by SHA-512, so the build stays verified.
+# Both projects tune Release builds for the *build* CPU by default
+# (-march=native / -mcpu=native). Under emulation that is QEMU's "max" CPU, so
+# the arm64 binary died with SIGILL on a Pi 5, and the amd64 one would on the
+# Wyse 5070 (no AVX). Native tuning stays off, and the cache check below fails the
+# build if an upstream bump turns it back on.
 FROM docker.io/library/debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS dsdneo
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential ca-certificates cmake ninja-build pkg-config \
@@ -52,14 +57,17 @@ RUN apt-get update \
 COPY upstream/mbelib-neo /src/mbelib-neo
 COPY upstream/dsd-neo /src/dsd-neo
 RUN set -e; \
-    cmake -S /src/mbelib-neo -B /build/mbe -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local; \
+    cmake -S /src/mbelib-neo -B /build/mbe -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+      -DMBELIB_ENABLE_NATIVE=OFF; \
+    grep -qx 'MBELIB_ENABLE_NATIVE:BOOL=OFF' /build/mbe/CMakeCache.txt; \
     cmake --build /build/mbe; \
     cmake --install /build/mbe; \
     DESTDIR=/out cmake --install /build/mbe; \
     cmake -S /src/dsd-neo -B /build/dsd -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
       -DCMAKE_PREFIX_PATH=/usr/local -DDSD_AUDIO_BACKEND=none -DDSD_ENABLE_TERMINAL_UI=OFF \
       -DDSD_ENABLE_RTLSDR=OFF -DDSD_ENABLE_AIRSPY=OFF -DDSD_ENABLE_SOAPYSDR=OFF \
-      -DDSD_WARNINGS_AS_ERRORS=OFF -DBUILD_TESTING=OFF; \
+      -DDSD_WARNINGS_AS_ERRORS=OFF -DBUILD_TESTING=OFF -DDSD_ENABLE_NATIVE=OFF; \
+    grep -qx 'DSD_ENABLE_NATIVE:BOOL=OFF' /build/dsd/CMakeCache.txt; \
     cmake --build /build/dsd; \
     DESTDIR=/out cmake --install /build/dsd; \
     rm -rf /out/usr/local/include /out/usr/local/lib/cmake /out/usr/local/lib/pkgconfig /out/usr/local/share/man; \

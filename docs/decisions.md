@@ -15,6 +15,7 @@
 | 11 | ID learning | Median of regular gaps (within ±20 % of the overall median), tolerance max(3×MAD, grace), confidence from the share of regular gaps and sample count; overdue only at confidence ≥ 0.6 | Robust to a missed ID or a duplicate report; no paging on a guess |
 | 12 | Tracking | GitHub issues with phase milestones; this file for decisions | Derek's standard for app repos |
 | 13 | AGENTS.md | Agent rules live in `docs/methodology.md` until AGENTS.md is written (that write needs Derek at the screen) | Protected-file write needs his click |
+| 14 | Portable DSD-neo build | `-DDSD_ENABLE_NATIVE=OFF -DMBELIB_ENABLE_NATIVE=OFF`, checked in CMakeCache at build time (Hermes, delegated by Derek, 2026-12-19) | Upstream defaults tune for the build CPU; the emulated arm64 build ran SIGILL on the Pi 5 and the amd64 build risks the Wyse 5070 (no AVX). The images must run on any CPU of their architecture |
 
 ## Open
 
