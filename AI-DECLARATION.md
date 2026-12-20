@@ -1,12 +1,12 @@
 ---
 version: "0.1.2"
-level: copilot
+level: auto
 processes:
-  design: copilot
+  design: auto
   implementation: auto
   testing: auto
   documentation: auto
-  review: hint
+  review: auto
   deployment: copilot
 ---
 
@@ -22,5 +22,9 @@ This format is based on [AI-DECLARATION.md](https://ai-declaration.md/en/0.1.2).
 - The people behind it are hams, not Rust or TypeScript experts, and they don't review every line. Guardrails are
   mostly automated: CI gates (fmt, clippy, tests, an end-to-end replay, lint, gitleaks, cargo-deny, image scan) and
   the rules for agents in [`AGENTS.md`](AGENTS.md).
+- Levels: design, implementation, testing, documentation and review are `auto`, because the agent decides,
+  builds, reviews (through CI and its own checks) and merges without asking. Deployment stays `copilot`: the
+  agent writes the CI/CD and deployment files, but changes to the observability stack and to station hosts
+  outside this repo are merged by the maintainer.
 - Bundled third-party programs (DSD-neo, mbelib-neo, rtl-sdr) are their authors' work; this declaration covers
   RFWatch's own code and docs.
