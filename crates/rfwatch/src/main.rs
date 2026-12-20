@@ -275,6 +275,13 @@ fn apply_stats(m: &mut Monitor, cfg: &Config, s: &rfwatch_dsp::RxStats, t0: f64,
 fn source_state(m: &mut Monitor, s: &SourceState, now: f64) -> Vec<Event> {
     let was = m.sdr.up;
     match s {
+        SourceState::Tuner(t) => {
+            m.sdr.tuner = Some(t.tuner.name().to_string());
+            m.sdr.gain_requested_db = t.requested_gain_db;
+            m.sdr.gain_db = t.gain_db();
+            m.sdr.bias_tee = t.bias_tee;
+            return Vec::new();
+        }
         SourceState::Up => {
             m.sdr.up = true;
             m.sdr.message = None;
@@ -445,4 +452,42 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let term = std::future::pending::<()>();
     tokio::select! { () = ctrl_c => {}, () = term => {} }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn tuner_state_reaches_status_and_metrics() {
+        let cfg = Config::from_parts(
+            "[sdr]\ngain_db = 10\n[channel]\nfreq_hz = 433650000\n",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let mut m = Monitor::new(&cfg, 0.0);
+        assert!(
+            m.metrics(1.0)
+                .iter()
+                .all(|x| x.name != "rfwatch_sdr_gain_db")
+        );
+        let info = source::TunerInfo::new(&cfg, 5, 29);
+        assert_eq!(
+            source_state(&mut m, &SourceState::Tuner(info), 1.0).len(),
+            0
+        );
+        assert!(!m.sdr.up, "tuner info alone is not sdr_up");
+        let st = m.status(1.0);
+        assert_eq!(st["sdr"]["tuner"], "R820T");
+        assert_eq!(st["sdr"]["gain_requested_db"], 10.0);
+        assert!((st["sdr"]["gain_db"].as_f64().unwrap() - 8.7).abs() < 1e-5);
+        assert_eq!(st["sdr"]["bias_tee"], false);
+        let g = m
+            .metrics(1.0)
+            .into_iter()
+            .find(|x| x.name == "rfwatch_sdr_gain_db")
+            .expect("gain gauge");
+        assert!((g.value - 8.7).abs() < 1e-5 && !g.counter);
+    }
 }

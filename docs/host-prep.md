@@ -32,7 +32,8 @@ SUBSYSTEM=="usb", ATTRS{idVendor}=="0bda", ATTRS{idProduct}=="2838", GROUP="plug
 
 ## 4. Placement near transmitters
 
-- **Overload:** a dongle in the same room as a repeater sees a very strong signal. Start with `gain_db = 0`, watch
+- **Overload:** a dongle in the same room as a repeater sees a very strong signal. Start with `gain_db = 0` (steps:
+  [Gain](#gain)), watch
   `rfwatch_adc_clip_ratio` (and the "Overload" pill), add an inline attenuator if it stays above 0. A VHF dongle next
   to UHF transmitters needs a band-pass filter.
 - **LO leakage:** the R820T's local oscillator runs about 3.6 MHz above the tuned frequency and leaks a little from
@@ -46,3 +47,107 @@ SUBSYSTEM=="usb", ATTRS{idVendor}=="0bda", ATTRS{idProduct}=="2838", GROUP="plug
 rtl_test -d RFW-A -t      # finds the dongle by serial
 docker compose up -d rfwatch-a && curl -s localhost:8090/api/v1/status | jq .sdr
 ```
+
+`.sdr.tuner` and `.sdr.gain_db` show what the dongle reported and the gain actually in use.
+
+## 6. Dongles
+
+Any RTL2832U dongle that librtlsdr drives works through `rtl_tcp`. The crystal matters: RFWatch measures each
+transmitter's frequency offset (CFO, decision 3), so the dongle's own error adds to every reading. With a TCXO
+(≤ 1 ppm, about ±440 Hz at 440 MHz) `sdr.ppm = 0` is usually fine; a plain crystal needs `sdr.ppm` measured
+against a known carrier and drifts with temperature.
+
+| Dongle | Tuner (greeting) | Reference | Bias tee | Status |
+|---|---|---|---|---|
+| Nooelec NESDR SMArt v5 | R820T2 (`R820T`, 5) | 0.5 ppm TCXO | no | **tested** (decision 3; test-bed dongles, 29 gain steps) |
+| Generic R820T/R820T2 clone | `R820T` (5) | plain 28.8 MHz crystal, typically tens of ppm, drifts while warming up | no | **tested** on ferro-pi5, 2026-12-19 (29 gain steps); set `sdr.ppm`, expect CFO readings to wander a little |
+| Nooelec NESDR SMArt v4 | R820T2 (`R820T`) | 0.5 ppm TCXO | no | expected to work (same tuner and table as v5) |
+| Nooelec NESDR Nano 3 | R820T2 (`R820T`) | 0.5 ppm TCXO | no | expected to work; small enclosure runs warm |
+| RTL-SDR Blog V3 | R820T2 (`R820T`) | 1 ppm TCXO | yes, 4.5 V (`sdr.bias_tee`) | expected to work |
+| RTL-SDR Blog V4 | R828D (`R828D`, 6) | 1 ppm TCXO | yes, 4.5 V 180 mA (`sdr.bias_tee`) | expected to work with the image's `rtl-sdr` 2.0.2, see below |
+| RTL-SDR Blog V4L ("V4 Lite") | R828S, reports as `R820T` | 1 ppm TCXO | yes | **not supported** by `rtl-sdr` 2.0.2 (#39), see below |
+| E4000 / FC0012 / FC0013 sticks | `E4000` / `FC0012` / `FC0013` | plain crystal | no | old; gain tables handled, otherwise untested |
+
+Sources: Nooelec product pages ([SMArt v5](https://www.nooelec.com/store/sdr/sdr-receivers/nesdr-smart-sdr.html),
+[Nano 3](https://www.nooelec.com/store/nesdr-nano-three.html)),
+[RTL-SDR Blog V3 datasheet](https://www.rtl-sdr.com/wp-content/uploads/2018/02/RTL-SDR-Blog-V3-Datasheet.pdf),
+[RTL-SDR Blog V4 datasheet](https://www.rtl-sdr.com/wp-content/uploads/2024/12/RTLSDR_V4_Datasheet_V_1_0.pdf).
+
+### Gain
+
+`sdr.gain_db` accepts -10 to 50 dB (every librtlsdr tuner table fits inside). The tuner only has discrete steps, so
+once `rtl_tcp` reports the tuner, RFWatch sends the nearest step (ties go to the lower one) and logs both values
+(`rtl_tcp connected ... requested_gain_db=10.0 gain_db=8.7`). A request more than 1 dB from any step (e.g. 50 dB on an
+E4000) logs a warning. Tables, in dB, from librtlsdr 2.0.2 `rtlsdr_get_tuner_gains`:
+
+| Tuner | Steps |
+|---|---|
+| R820T, R828D | 0.0 0.9 1.4 2.7 3.7 7.7 8.7 12.5 14.4 15.7 16.6 19.7 20.7 22.9 25.4 28.0 29.7 32.8 33.8 36.4 37.2 38.6 40.2 42.1 43.4 43.9 44.5 48.0 49.6 |
+| E4000 | -1.0 1.5 4.0 6.5 9.0 11.5 14.0 16.5 19.0 21.5 24.0 29.0 34.0 42.0 |
+| FC0012 | -9.9 -4.0 7.1 17.9 19.2 |
+| FC0013 | -9.9 -7.3 -6.5 -6.3 -6.0 -5.8 -5.4 5.8 6.1 6.3 6.5 6.7 6.8 7.0 7.1 17.9 18.1 18.2 18.4 18.6 18.8 19.1 19.7 |
+| FC2580, unknown | none: the configured value is sent unchanged (warning logged) |
+
+### Bias tee
+
+`sdr.bias_tee` (default `false`) powers the antenna port for an LNA or active antenna on dongles that have one
+(RTL-SDR Blog V3/V4). It is **off unless configured**: only with `bias_tee = true` does RFWatch add `-T` to the
+`rtl_tcp` it starts and send command 0x0e (bias tee on) after connecting. With `false` RFWatch sends nothing about the
+bias tee, so a remote `rtl_tcp` started with `-T` by its own host keeps it on. Never enable it with a plain antenna
+that is a DC short (a folded dipole, some loops) or through a filter or attenuator that doesn't pass DC.
+
+### RTL-SDR Blog V4 (R828D) and V4L
+
+The runtime image installs Debian trixie's `rtl-sdr` **2.0.2-2**. Finding (checked 2026-12-19):
+
+- **V4 is supported.** Upstream osmocom rtl-sdr added it in
+  [`1261fbb` "add rtl-sdr blog v4 support"](https://gitea.osmocom.org/sdr/rtl-sdr/commit/1261fbb285297da08f4620b18871b6d6d9ec2a7b)
+  (2023-08-23: R828D detection by EEPROM strings `RTLSDRBlog` / `Blog V4`, HF upconversion, band filter switching)
+  and [`138cd05` "add blog v4 upconverter gpio switch"](https://gitea.osmocom.org/sdr/rtl-sdr/commit/138cd052f5345990507de630001421dc49937b20)
+  (2023-11-02). Both are ancestors of tag `v2.0.2` (`git merge-base --is-ancestor`). Debian has carried V4 support
+  since 0.6.0-5 ([changelog](https://metadata.ftp-master.debian.org/changelogs/main/r/rtl-sdr/rtl-sdr_2.0.2-2_changelog):
+  "add-rtl-sdr-blog-v4-support (Closes: #1050345)"; [bug #1050345](https://bugs.debian.org/1050345)), and 2.0.2-2 is
+  the [trixie package](https://packages.debian.org/trixie/rtl-sdr). The greeting reports tuner 6 (`R828D`), which
+  uses the same gain table as the R820T. `rtl_tcp` 2.0.2 has `-T` and command 0x0e for the bias tee.
+- **V4L is not supported by 2.0.2.** The V4 Lite uses an R828S (the R828D is out of production) that presents itself
+  as an R820T; its input switching came in
+  [`0204c9c` "Add RTL-SDR Blog V4L Support"](https://gitea.osmocom.org/sdr/rtl-sdr/commit/0204c9cfb1c5ff7bd64f466ce5b8fe53b40a636a)
+  (2026-08-11), released in v2.0.3 and not in trixie. On 2.0.2 it would be driven as a plain R820T on the wrong
+  input. Options, tracked in [#39](https://github.com/WA0RC/rfwatch/issues/39) rather than done here: (a) wait for 2.0.3 in Debian (forky or a
+  trixie backport) and keep the distro package; (b) build `rtl_tcp`/librtlsdr from osmocom `v2.0.3`, or from
+  [rtl-sdr-blog](https://github.com/rtlsdrblog/rtl-sdr-blog), pinned as a git submodule under `upstream/` like
+  DSD-neo (decision 10), in a separate image stage. Prefer osmocom `v2.0.3`: it has both V4 and V4L and stays the
+  upstream Debian tracks.
+- The V4 has no hardware yet on the test bed: "expected to work" until someone runs it.
+
+## 7. Remote `rtl_tcp`: dongle near the antenna, RFWatch elsewhere
+
+RFWatch talks to the dongle only through `rtl_tcp`, so the dongle can sit on a small board (a Pi) next to the
+antenna and RFWatch can run on another host (useful for #5). On the dongle host, `rtl-sdr` from the distro is enough:
+
+```sh
+# Pi near the antenna (10.0.0.5): serve dongle RFW-A on the LAN.
+rtl_tcp -a 10.0.0.5 -p 1234 -d RFW-A -s 960000 -f 438550000
+```
+
+```toml
+# rfwatch.toml on the RFWatch host
+[sdr]
+run_rtl_tcp = false          # don't start a local rtl_tcp
+rtl_tcp = "10.0.0.5:1234"    # IP:port (a hostname is rejected)
+center_hz = 438_550_000
+gain_db = 0.0
+```
+
+- RFWatch sends sample rate, frequency, ppm and gain (snapped to the remote tuner) on every connection, so the
+  `rtl_tcp` arguments on the Pi only matter until it connects. RFWatch itself ignores `sdr.device` and
+  `sdr.rtl_tcp_path` here; with `sdr.device` set, `rfwatch rtl-tcp-args` prints a matching command line for the Pi.
+- Bandwidth: cu8 at 960 kS/s is 1.92 MB/s (about 15.4 Mbit/s) without compression. Fine on a LAN or wired
+  link; not over the WA0RC site's metered LTE. Wi-Fi drops show up as `rfwatch_stream_lag_seconds` and reconnects
+  (RFWatch reconnects after 5 s without IQ, backing off 1 s → 30 s).
+- `rtl_tcp` has no authentication: anyone who reaches the port can retune the dongle or switch the bias tee.
+  Bind it to a LAN or VPN address (not `0.0.0.0` on a routed network) and firewall the port to the RFWatch host.
+  It serves one client at a time.
+- Run `rtl_tcp` under systemd (`Restart=always`) on the Pi; RFWatch cannot restart a remote server.
+- Bias tee: set `sdr.bias_tee = true` in RFWatch (command 0x0e) or start the remote `rtl_tcp` with `-T`; RFWatch
+  never turns it off on a remote server.
