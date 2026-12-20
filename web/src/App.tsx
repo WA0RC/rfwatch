@@ -2,6 +2,9 @@ import { Fragment } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import {
   fetchJson,
+  withChannel,
+  type ChannelSummary,
+  type ChannelsResponse,
   type HeardPage,
   type IdEstimate,
   type IdSummary,
@@ -39,8 +42,49 @@ interface Sample {
   floor: number | null;
 }
 
-/** Status + last heard, pushed over SSE (`/api/v1/events`), with an initial fetch. */
-function useLive() {
+/** `?channel=` of the page URL, or null. */
+export function urlChannel(): string | null {
+  return new URLSearchParams(window.location.search).get("channel");
+}
+
+/**
+ * The channel list (`/api/v1/channels`; `[]` from a server without it) and the selected channel, which lives in
+ * the URL (`?channel=`) so a view can be bookmarked and back/forward switch channels.
+ */
+function useChannels() {
+  const [list, setList] = useState<ChannelSummary[] | null>(null);
+  const [wanted, setWanted] = useState<string | null>(urlChannel);
+  useEffect(() => {
+    let cancelled = false;
+    fetchJson<ChannelsResponse>("/api/v1/channels")
+      .then((r) => !cancelled && setList(Array.isArray(r.channels) ? r.channels : []))
+      .catch(() => !cancelled && setList([]));
+    const onPop = () => setWanted(urlChannel());
+    window.addEventListener("popstate", onPop);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("popstate", onPop);
+    };
+  }, []);
+  const select = (name: string) => {
+    const shown = wanted !== null && list?.some((c) => c.name === wanted) ? wanted : list?.[0]?.name;
+    if (name === shown) return;
+    const url = new URL(window.location.href);
+    if (list && list[0]?.name === name) url.searchParams.delete("channel");
+    else url.searchParams.set("channel", name);
+    window.history.pushState(null, "", url);
+    setWanted(name);
+  };
+  // Without `?channel=` the server's default (the first channel) is shown and nothing waits for the list. With
+  // one, the list must confirm the name first; an unknown name falls back to the default.
+  const known = wanted !== null && list !== null && list.some((c) => c.name === wanted);
+  const ready = wanted === null || list !== null;
+  const channel = known ? wanted : null;
+  return { list, channel, ready, select };
+}
+
+/** Status + last heard of one channel (null = the server's default), pushed over SSE (`/api/v1/events`), with an initial fetch. */
+function useLive(channel: string | null, ready: boolean) {
   const [status, setStatus] = useState<Status | null>(null);
   const [heard, setHeard] = useState<RfEvent[]>([]);
   const [connected, setConnected] = useState(false);
@@ -49,20 +93,28 @@ function useLive() {
   const [rf, setRf] = useState<RfSummary | null>(null);
 
   useEffect(() => {
+    if (!ready) return undefined;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const api = (path: string) => withChannel(path, channel);
+    // Another channel's rows must not linger; the status stays until the new one arrives so the page (and the
+    // keyboard focus on the switcher) doesn't flash back to "Connecting".
+    setHeard([]);
+    setSpark([]);
+    setIds(null);
+    setRf(null);
     // Servers without /ids and /rf answer 404: the cards then fall back to /status alone.
     const loadSummaries = () => {
-      fetchJson<IdsResponse>("/api/v1/ids").then((r) => !cancelled && setIds(r.ids)).catch(() => {});
-      fetchJson<RfSummary>("/api/v1/rf").then((r) => !cancelled && setRf(r)).catch(() => {});
+      fetchJson<IdsResponse>(api("/api/v1/ids")).then((r) => !cancelled && setIds(r.ids)).catch(() => {});
+      fetchJson<RfSummary>(api("/api/v1/rf")).then((r) => !cancelled && setRf(r)).catch(() => {});
     };
-    fetchJson<Status>("/api/v1/status").then((s) => !cancelled && setStatus(s)).catch(() => {});
-    fetchJson<HeardPage>("/api/v1/heard?limit=200").then((h) => !cancelled && setHeard(h.rows)).catch(() => {});
-    fetchJson<[number, number, number][]>("/api/v1/signal")
+    fetchJson<Status>(api("/api/v1/status")).then((s) => !cancelled && setStatus(s)).catch(() => {});
+    fetchJson<HeardPage>(api("/api/v1/heard?limit=200")).then((h) => !cancelled && setHeard(h.rows)).catch(() => {});
+    fetchJson<[number, number, number][]>(api("/api/v1/signal"))
       .then((rows) => !cancelled && setSpark(rows.map(([, power, floor]) => ({ power, floor }))))
       .catch(() => {});
     loadSummaries();
-    const es = new EventSource("/api/v1/events");
+    const es = new EventSource(api("/api/v1/events"));
     es.onopen = () => setConnected(true);
     es.onerror = () => setConnected(false);
     es.addEventListener("status", (m) => {
@@ -83,7 +135,7 @@ function useLive() {
       clearTimeout(timer);
       es.close();
     };
-  }, []);
+  }, [channel, ready]);
   return { status, heard, connected, spark, ids, rf };
 }
 
@@ -96,13 +148,14 @@ function Pill({ ok, label, title }: { ok: boolean | null; label: string; title?:
   );
 }
 
-function StatusBar({ s, connected }: { s: Status; connected: boolean }) {
+function StatusBar({ s, connected, multi }: { s: Status; connected: boolean; multi: boolean }) {
   const clip = s.sdr.samples > 0 ? s.sdr.clipped / (2 * s.sdr.samples) : 0;
   return (
     <header class="statusbar">
       <div class="title">
         <strong>{s.station}</strong>
         <span class="muted">
+          {multi && s.channel ? `${s.channel} · ` : ""}
           {fmtFreq(s.freq_hz)} · {s.mode.toUpperCase()}
           {s.callsign ? ` · ${s.callsign}` : ""}
         </span>
@@ -490,6 +543,61 @@ export function Heard({ rows }: { rows: RfEvent[] }) {
   );
 }
 
+const CHANNEL_STATE: Record<string, { mark: string; text: string }> = {
+  on_air: { mark: "●", text: "On air" },
+  idle: { mark: "○", text: "Idle" },
+  sdr_down: { mark: "✕", text: "SDR down" },
+};
+
+/**
+ * Channel switcher: one link per channel (`?channel=<name>`), so it works by keyboard, opens in a new tab and is
+ * bookmarkable. The selected one has `aria-current`; each says its state in words next to a glyph.
+ */
+export function ChannelSwitcher({
+  channels,
+  selected,
+  onSelect,
+}: {
+  channels: ChannelSummary[];
+  selected: string;
+  onSelect: (name: string) => void;
+}) {
+  return (
+    <nav class="channels" aria-label="Channels">
+      <ul>
+        {channels.map((c, i) => {
+          const current = c.name === selected;
+          const st = CHANNEL_STATE[c.state ?? (c.carrier ? "on_air" : "idle")] ?? CHANNEL_STATE.idle;
+          const href = i === 0 ? "?" : `?channel=${encodeURIComponent(c.name)}`;
+          return (
+            <li key={c.name}>
+              <a
+                href={href}
+                aria-current={current ? "true" : undefined}
+                class={`chan ${c.state ?? ""}`}
+                onClick={(e: MouseEvent) => {
+                  if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+                  e.preventDefault();
+                  onSelect(c.name);
+                }}
+              >
+                <span class="chan-name">{c.name}</span>
+                <span class="chan-meta">
+                  {fmtFreq(c.freq_hz)} · {c.mode.toUpperCase()}
+                </span>
+                <span class="chan-state">
+                  <span aria-hidden="true">{st.mark}</span> {st.text}
+                  {current && <span class="sr-only"> (shown)</span>}
+                </span>
+              </a>
+            </li>
+          );
+        })}
+      </ul>
+    </nav>
+  );
+}
+
 export const PAGE_NAMES = ["Overview", "Last heard", "Receiver"];
 
 /** Phone only: buttons for the swipe pages, so they also work by keyboard and screen reader. */
@@ -521,15 +629,22 @@ function PageNav({ pagesRef }: { pagesRef: { current: HTMLElement | null } }) {
 }
 
 export function App() {
-  const { status, heard, connected, spark, ids: idsExtra, rf } = useLive();
+  const chans = useChannels();
+  const { status, heard, connected, spark, ids: idsExtra, rf } = useLive(chans.channel, chans.ready);
   const pagesRef = useRef<HTMLElement>(null);
   if (!status) return <div class="loading">Connecting to RFWatch…</div>;
   const ids = Object.entries(status.ids);
+  // Live states come with every status message; the list endpoint gives the order and the first paint.
+  const channels = status.channels ?? chans.list ?? [];
+  const multi = (chans.list?.length ?? 0) > 1 && channels.length > 1;
+  const selected = chans.channel ?? chans.list?.[0]?.name ?? "";
+  const stale = multi && status.channel !== undefined && status.channel !== selected;
   return (
     <div class="app">
-      <StatusBar s={status} connected={connected} />
+      <StatusBar s={status} connected={connected} multi={multi} />
+      {multi && <ChannelSwitcher channels={channels} selected={selected} onSelect={chans.select} />}
       <PageNav pagesRef={pagesRef} />
-      <main class="pages" ref={pagesRef}>
+      <main class="pages" ref={pagesRef} aria-busy={stale ? "true" : undefined}>
         <div class="page" role="group" aria-label={PAGE_NAMES[0]}>
           <OnAir s={status} />
           {ids.map(([k, e]) => (

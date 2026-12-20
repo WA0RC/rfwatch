@@ -12,7 +12,8 @@ record, and the same rows in `/api/v1/heard` and the SSE `event` stream.
 Common fields: `ts` (RFC 3339 UTC), `event`, `app` = `rfwatch`, `station`, `channel`, `site`, `mode`, `source` = `rf-monitor`.
 
 `channel` is the configured channel name on every per-channel event (`rf_start`, `rf_end`, `call`, `cw_id`,
-`id_overdue`, `id_ok`; also `gt_missing`/`gt_unexpected`, which belong to the first channel). A single `[channel]`
+`id_overdue`, `id_ok`; also `gt_missing`/`gt_unexpected`, which belong to the channel whose ground-truth feed
+judged them, decision 30). A single `[channel]`
 table is named after `station.name` unless it sets `name`, so single-channel output gains this one field and loses
 none. Stream events (`stats`) have no `channel`, and their `mode` is the channels' common mode or `mixed`
 (decision 28).
@@ -60,9 +61,9 @@ configured name; single `[channel]` configs: `station.name`). Counters end in `_
 | `rfwatch_id_period_seconds` | gauge | `channel`, `id_kind` | period in force |
 | `rfwatch_id_last_timestamp_seconds` | gauge | `channel`, `id_kind` | last ID |
 | `rfwatch_id_expected_next_timestamp_seconds` | gauge | `channel`, `id_kind` | next ID due |
-| `rfwatch_groundtruth_up` | gauge | | 1 while the ground-truth stream is connected. This and the next two only exist when `groundtruth.source` is set |
-| `rfwatch_groundtruth_events_total` | counter | `result` (`matched` / `missing` / `unexpected`) | station TX reports heard on RF, station TX reports not heard (`gt_missing`), carriers no report explains (`gt_unexpected`) |
-| `rfwatch_groundtruth_clock_offset_seconds` | gauge | | station clock minus RFWatch's, from the last FerroSpot heartbeat (includes the network delay); absent until one arrived. Keep it well inside the tolerance |
+| `rfwatch_groundtruth_up` | gauge | `channel` | 1 while that channel's ground-truth stream is connected. This and the next two only exist for channels with a feed (`[channel.groundtruth]`, or `[groundtruth]` on a single channel; decision 30) |
+| `rfwatch_groundtruth_events_total` | counter | `channel`, `result` (`matched` / `missing` / `unexpected`) | station TX reports heard on RF, station TX reports not heard (`gt_missing`), carriers no report explains (`gt_unexpected`) |
+| `rfwatch_groundtruth_clock_offset_seconds` | gauge | `channel` | station clock minus RFWatch's, from the last FerroSpot heartbeat (includes the network delay); absent until one arrived. Keep it well inside the tolerance |
 
 **Migration (decision 28, issue #28).** No metric or event was renamed or removed. The `channel` label was added to
 the per-channel series above (`rfwatch_decoder_up`, `rfwatch_carrier_active`, `rfwatch_carrier_duration_seconds`,
@@ -76,10 +77,15 @@ keeps `on (station)`. `rfwatch_decoder_up` now only exists on channels that run 
 `channel` variable. Events gain the `channel` field; `stats` moves
 `decoder_up`, `floor_dbfs` and `transmissions` under `channels` (kept at the top level for single-channel configs).
 
-`/api/v1/status` has a `groundtruth` object (`null` when off): `source`, `url`, `up`, `up_since`, `message` (why
+**Migration (decision 30).** Ground truth is correlated per channel, so the three `rfwatch_groundtruth_*` series
+gain the `channel` label too (one more series identity break, same rules as above; the shipped alert rules join `on
+(station, site)` and keep working). Nothing else changed in the metrics.
+
+`/api/v1/status` has a `groundtruth` object for the selected channel (`null` when it has no feed): `source`, `url`, `up`, `up_since`, `message` (why
 the stream is down), `broker_connected` (FerroSpot's MQTT feed), `duplex`, `tolerance_s`, `clock_offset_s`,
 `active` (expected calls in progress), `pending` (expected, not yet matched), `matched`, `missing`, `unexpected`,
-`bad_events` (unreadable stream events).
+`bad_events` (unreadable stream events). Each entry of `status.channels` and `/api/v1/channels` carries a short
+`groundtruth` (`up`, `matched`, `missing`, `unexpected`, or `null`).
 
 ## Query API
 
@@ -87,6 +93,30 @@ Read-only JSON for checks that start after the fact (e.g. FerroSpot's test bed: 
 update?", "any carrier over 180 s with no decoded call?"). Times in requests are RFC 3339 (`2026-12-19T20:00:00Z`,
 `2026-12-19T14:00:00-06:00`) or Unix seconds (`1798200000.5`); times in responses are RFC 3339 UTC. A bad or unknown
 parameter returns HTTP 400 with `{"error": "..."}`.
+
+### Channels (`?channel=`)
+
+`/api/v1/status`, `/heard`, `/history`, `/ids`, `/rf`, `/signal` and the SSE `/events` take `channel=<name>` (a
+configured name, as in the `channel` label). Without it they answer for the **first** channel, so a single-channel
+client sees exactly what it saw before. `heard`, `history` and `events` also take `channel=*` for every channel
+(rows carry `channel`; `events` then sends the first channel's `status`). An unknown name, an empty value, or `*`
+on another route is a 400 `{"error": "unknown channel 'x' (channels: a, b)"}`. Events without a channel (none of
+the kept kinds today) pass every filter. `heard` and `history` answers add `channel` (the name, or `*`). Decision 29.
+
+### `GET /api/v1/channels`
+
+`{station, default, now, channels: [...]}`: `default` is the channel answered without `?channel=` (the first), and
+`channels` lists every channel in config order, the same objects as `status.channels`:
+
+| Field | Meaning |
+|---|---|
+| `name`, `freq_hz`, `offset_hz`, `mode` | configuration (`offset_hz` = `freq_hz − sdr.center_hz`) |
+| `state` | `on_air` (a carrier is open), `idle`, or `sdr_down` (the stream is down) |
+| `carrier`, `floor_dbfs`, `power_dbfs`, `cfo_hz` | the receiver's last readings |
+| `decoder` | `{enabled, up}` |
+| `last_heard`, `last_heard_ago_s` | last carrier or decode |
+| `transmissions`, `airtime_s` | counters since start |
+| `groundtruth` | `{up, matched, missing, unexpected}`, or `null` without a feed |
 
 ### `GET /api/v1/history`
 
@@ -103,6 +133,7 @@ Nothing survives a restart.
 | `min_dur_s` | only events with `dur >= min_dur_s` (`rf_end`, `cw_id`, `gt_missing`, `gt_unexpected`) |
 | `after` | cursor: events with `seq > after`; pass the previous page's `next` |
 | `limit` | rows per page, 1-5000, default 500 |
+| `channel` | a channel name (default: the first channel) or `*` for all; the cursor is global, so `next` works the same with a filter |
 
 `ts` of an `rf_end` is the end of the transmission (its `start` is a field). Rows are in arrival order, which is time
 order except that an `rf_end` can follow the `cw_id` decoded on it.
@@ -124,7 +155,8 @@ Unidentified carriers since T: `?since=T&kind=carrier&min_dur_s=180`. Ground-tru
 
 ### `GET /api/v1/ids`
 
-`{station, callsign, now, ids: {cw: {...}, beacon: {...}}}`. Both kinds are always present.
+`{station, channel, callsign, now, ids: {cw: {...}, beacon: {...}}}` for the selected channel (`?channel=`). Both
+kinds are always present.
 
 | Field | Meaning |
 |---|---|
@@ -143,8 +175,8 @@ Unidentified carriers since T: `?since=T&kind=carrier&min_dur_s=180`. Ground-tru
 
 ### `GET /api/v1/rf`
 
-Rolling summary of finished transmissions (the last 500 are kept). Parameters: `n` (1-500, default 20) and `kind`
-(as for history, without `id`).
+Rolling summary of one channel's finished transmissions (the last 500 are kept per channel). Parameters: `n` (1-500,
+default 20), `kind` (as for history, without `id`) and `channel`.
 
 | Field | Meaning |
 |---|---|
@@ -156,8 +188,9 @@ Rolling summary of finished transmissions (the last 500 are kept). Parameters: `
 ## Status `sdr` block
 
 `/api/v1/status` → `sdr` carries the receiver health fields (`up`, `since`, `last_data`, `samples`, `clipped`,
-`floor_dbfs`, `power_dbfs`, `carrier`, `cfo_hz`, `stream_lag_s`, `message`) and, from the `rtl_tcp` greeting or
-the SoapySDR helper's header (decision 24):
+`floor_dbfs`, `power_dbfs`, `carrier`, `cfo_hz`, `stream_lag_s`, `message`; `floor_dbfs`, `power_dbfs`, `carrier`
+and `cfo_hz` are the selected channel's, the rest the stream's) and, from the `rtl_tcp` greeting or the SoapySDR
+helper's header (decision 24):
 
 | Field | Meaning |
 |---|---|

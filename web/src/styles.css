@@ -320,6 +320,68 @@ button:focus-visible {
   stroke-dasharray: 3 3;
 }
 
+/* Channel switcher (several channels per dongle): one link per channel, the shown one marked by a border, weight
+   and aria-current; its state is a word plus a glyph, never colour alone. */
+.channels {
+  background: var(--card);
+  border-bottom: 1px solid var(--line);
+  padding: 0.4rem 1rem;
+}
+.channels ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.chan {
+  display: grid;
+  grid-template-columns: auto auto;
+  gap: 0 0.6rem;
+  align-items: baseline;
+  padding: 0.3rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--fg);
+  text-decoration: none;
+  font-size: 0.85rem;
+}
+.chan:hover {
+  border-color: var(--muted);
+}
+.chan:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.chan[aria-current="true"] {
+  border: 2px solid var(--accent);
+  padding: calc(0.3rem - 1px) calc(0.7rem - 1px);
+  font-weight: 600;
+}
+.chan-name {
+  font-weight: 600;
+}
+.chan-meta {
+  color: var(--muted);
+  grid-column: 1;
+  font-weight: 400;
+}
+.chan-state {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  align-self: center;
+  color: var(--muted);
+  font-weight: 400;
+  white-space: nowrap;
+}
+.chan.on_air .chan-state {
+  color: var(--ok);
+}
+.chan.sdr_down .chan-state {
+  color: var(--bad);
+}
+
 /* Wide desktop: overview | last heard (two columns) | signal, receiver, totals — everything above the fold. */
 @media (min-width: 1200px) {
   .pages {
@@ -349,6 +411,23 @@ button:focus-visible {
   }
   .statusbar {
     position: static;
+  }
+  .channels {
+    padding: 0.35rem 0.5rem;
+  }
+  /* Compact chips (name and state); the shown channel's frequency and mode are in the status bar. */
+  .chan {
+    font-size: 0.8rem;
+    padding: 0.25rem 0.5rem;
+  }
+  .chan-meta {
+    display: none;
+  }
+  .chan-state {
+    grid-row: 1;
+  }
+  .chan[aria-current="true"] {
+    padding: calc(0.25rem - 1px) calc(0.5rem - 1px);
   }
   .pagenav {
     display: flex;

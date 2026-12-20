@@ -4,6 +4,16 @@ One page per monitor; the several-monitors view is the Grafana board. Operate on
 (the TOML is the configuration).
 
 - **Status bar** (sticky): station, frequency, mode, callsign; pills for SDR, decoder, overload, live connection.
+  On a multi-channel monitor it also names the shown channel.
+- **Channel switcher** (several channels per dongle, decision 30): a row of links under the status bar, one per
+  channel, each with its name, frequency and mode and its state in words with a glyph (● On air, ○ Idle, ✕ SDR
+  down; updated by every `status` message). The shown channel has a thicker accent border, bold text,
+  `aria-current` and "(shown)" for screen readers, so selection never relies on colour. Every card (on air, IDs,
+  last heard, signal, receiver, totals) follows the selected channel. The selection is the URL's `?channel=` (the
+  first channel has none), so views can be bookmarked or opened in a new tab and back/forward switch channels; an
+  unknown name falls back to the first channel. Plain links: Tab and Enter work, modified clicks are left to the
+  browser. Hidden on single-channel monitors and on servers without `/api/v1/channels`. Phone: compact chips (name
+  and state; the shown channel's frequency is in the status bar) above the page tabs, wrapping instead of scrolling.
 - **Cards:**
   - On air (live highlight while a carrier is up).
   - Station ID per kind (CW ID, DMR beacon): countdown to the next expected ID or "overdue", a state line in words
@@ -23,10 +33,12 @@ One page per monitor; the several-monitors view is the Grafana board. Operate on
   phone = three horizontally swipeable pages (scroll-snap): 1 On air + ID, 2 Last heard, 3 Signal, Receiver,
   totals, with a tab row (Overview / Last heard / Receiver) above them so the pages work by keyboard and screen
   reader too. On the phone the offset moves under SNR and level. No page or card scrolls sideways.
-- **Live data:** SSE `status` every second and `event` per event; no polling. `/api/v1/ids` and `/api/v1/rf` are
+- **Live data:** SSE `status` every second and `event` per event, both for the selected channel
+  (`/api/v1/events?channel=`); no polling. Switching channel reopens the stream and refetches the cards. `/api/v1/ids` and `/api/v1/rf` are
   fetched at load and again 0.5 s after an event that changes them (`rf_end`, `call`, `cw_id`, `id_overdue`,
   `id_ok`); an older server without them (404) leaves those fields as "–".
 - **Accessibility:** every theme colour has ≥ 4.5:1 contrast on the card and page background in both themes (checked
   by `scripts/screenshots.cjs`); state is never colour alone (text and a glyph); icons are `aria-hidden` next to
   their text; no hover-only controls; smooth page scrolling only without `prefers-reduced-motion`.
-- Later: drag-zoom charts, command palette and card arrangement are not needed for a single-channel status page.
+- Later: drag-zoom charts, command palette and card arrangement are not needed for a status page. An overview
+  row of every channel's cards (multichannel.md section 6) waits until the bed runs more than two channels.

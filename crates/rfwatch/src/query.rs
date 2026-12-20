@@ -72,6 +72,10 @@ pub struct HistoryQuery {
     /// Cursor: only rows with `seq > after`.
     pub after: Option<u64>,
     pub limit: usize,
+    /// Only this channel's events (plus stream events without a channel); `None` =
+    /// every channel. `parse` leaves it `None`: the web layer resolves `channel=`
+    /// against the configured names (default: the first channel).
+    pub channel: Option<String>,
 }
 
 impl EventLog {
@@ -117,6 +121,9 @@ impl EventLog {
             };
         let mut matched = self.rows.iter().filter(|(seq, e)| {
             q.after.is_none_or(|a| *seq > a)
+                && q.channel
+                    .as_deref()
+                    .is_none_or(|c| e.channel.as_deref().is_none_or(|ec| ec == c))
                 && q.since.is_none_or(|s| e.ts_unix >= s)
                 && q.until.is_none_or(|u| e.ts_unix < u)
                 && (q.kinds.is_empty()
@@ -299,7 +306,15 @@ impl HistoryQuery {
     pub fn parse(params: &BTreeMap<String, String>) -> Result<Self, BadParam> {
         reject_unknown(
             params,
-            &["since", "until", "kind", "min_dur_s", "after", "limit"],
+            &[
+                "since",
+                "until",
+                "kind",
+                "min_dur_s",
+                "after",
+                "limit",
+                "channel",
+            ],
         )?;
         let time = |key: &str| -> Result<Option<f64>, BadParam> {
             params
@@ -344,6 +359,7 @@ impl HistoryQuery {
                 1..=HISTORY_LIMIT_MAX,
                 HISTORY_LIMIT_DEFAULT,
             )?,
+            channel: None,
         })
     }
 }
@@ -357,7 +373,7 @@ pub struct RfQuery {
 
 impl RfQuery {
     pub fn parse(params: &BTreeMap<String, String>) -> Result<Self, BadParam> {
-        reject_unknown(params, &["n", "kind"])?;
+        reject_unknown(params, &["n", "kind", "channel"])?;
         let kinds = kinds_param(params)?;
         if let Some(k) = kinds
             .iter()
@@ -512,6 +528,37 @@ mod tests {
         );
         assert_eq!(seqs(&l.query(&q(&[("kind", "carrier")]))), [1, 7]);
         assert!(RfQuery::parse(&params(&[("kind", "gt_missing")])).is_err());
+    }
+
+    #[test]
+    fn filters_by_channel_keeping_stream_events() {
+        let lab = |c: Option<&str>| Labels {
+            channel: c.map(str::to_string),
+            ..labels()
+        };
+        let mut l = EventLog::new(100);
+        l.record(&Event::new(&lab(Some("a")), "rf_end", 1.0).with("kind", "carrier")); // 1
+        l.record(&Event::new(&lab(Some("b")), "rf_end", 2.0).with("kind", "carrier")); // 2
+        l.record(&Event::new(&lab(None), "call", 3.0)); // 3, no channel
+        l.record(&Event::new(&lab(Some("b")), "gt_missing", 4.0)); // 4
+        let on = |c: Option<&str>| HistoryQuery {
+            channel: c.map(str::to_string),
+            ..q(&[])
+        };
+        assert_eq!(seqs(&l.query(&on(None))), [1, 2, 3, 4]);
+        assert_eq!(seqs(&l.query(&on(Some("a")))), [1, 3]);
+        assert_eq!(seqs(&l.query(&on(Some("b")))), [2, 3, 4]);
+        // The cursor stays the global sequence number.
+        let p = l.query(&HistoryQuery {
+            limit: 1,
+            ..on(Some("b"))
+        });
+        assert_eq!((seqs(&p), p["next"].as_u64()), (vec![2], Some(2)));
+        assert_eq!(
+            q(&[("channel", "b")]).channel,
+            None,
+            "resolved by the web layer"
+        );
     }
 
     #[test]

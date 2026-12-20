@@ -1,7 +1,9 @@
 // API responses recorded from the home test bed (DMR hotspot on 438.650 MHz, YSF on 438.750 MHz), trimmed and
-// re-timed to one fixed instant. Used by the tests and by scripts/fixture-server.ts for the screenshots.
+// re-timed to one fixed instant. Used by the tests and by scripts/fixture-server.mts for the screenshots.
 // Event rows keep the real field set of each kind (DMR call, YSF call, DMR beacon, CW ID, carrier).
-import type { HeardPage, IdsResponse, RfEvent, RfSummary, Status } from "../api";
+// `bed` is the same two hotspots seen by one multi-channel monitor (one dongle, decision 28) plus an idle M17
+// channel; its keys carry `?channel=` like the requests do.
+import type { ChannelSummary, ChannelsResponse, HeardPage, IdsResponse, RfEvent, RfSummary, Status } from "../api";
 
 export const NOW = "2026-12-19T21:30:00.000Z";
 
@@ -290,9 +292,97 @@ export const ysfRf: RfSummary = {
 
 export const ysfHeardPage: HeardPage = { total: ysfHeard.length, offset: 0, limit: 200, rows: ysfHeard };
 
-/** URL path (without query) -> body, per instance. */
+function summary(st: Status, name: string, offset: number, state: ChannelSummary["state"]): ChannelSummary {
+  return {
+    name,
+    freq_hz: st.freq_hz,
+    offset_hz: offset,
+    mode: st.mode,
+    state,
+    carrier: state === "on_air",
+    decoder: { enabled: st.decoder.enabled, up: st.decoder.up },
+    last_heard: st.last_heard,
+    last_heard_ago_s: st.last_heard_ago_s,
+    groundtruth: null,
+  };
+}
+
+const single = (st: Status): ChannelsResponse => ({
+  station: st.station,
+  default: st.station,
+  channels: [summary(st, st.station, 100_000, "idle")],
+});
+
+/** The multi-channel monitor: ferro-pi5 and ferro-2w on one dongle (centre 438.550 MHz), plus an idle M17 channel. */
+const BED = "ferro-bed";
+const onBed = (rows: RfEvent[], channel: string): RfEvent[] => rows.map((r) => ({ ...r, station: BED, channel }));
+const bedHeardPi5 = onBed(dmrHeard, "ferro-pi5");
+const bedHeard2w = onBed(ysfHeard, "ferro-2w");
+const bedPi5: Status = { ...dmrStatus, station: BED, channel: "ferro-pi5" };
+const bed2w: Status = {
+  ...ysfStatus,
+  station: BED,
+  channel: "ferro-2w",
+  sdr: { ...dmrStatus.sdr, floor_dbfs: -66.4, power_dbfs: -28.9, carrier: true, cfo_hz: -78.5 },
+  on_air: { start: at(3.2), dur: 3.2, rssi_dbfs: -28.9, decoded: { src: "W0CES", dst: "**********" }, cw: null },
+  last_heard: NOW,
+  last_heard_ago_s: 0,
+};
+const bedM17: Status = {
+  ...dmrStatus,
+  station: BED,
+  channel: "m17-a",
+  mode: "m17",
+  freq_hz: 438_700_000,
+  sdr: { ...dmrStatus.sdr, floor_dbfs: -67.4, power_dbfs: -66.8 },
+  last_heard: null,
+  last_heard_ago_s: null,
+  ids: {
+    cw: {
+      mode: "learning",
+      period_s: null,
+      learned_period_s: null,
+      tolerance_s: 60,
+      confidence: 0,
+      samples: 0,
+      last: null,
+      expected_next: null,
+      expected_in_s: null,
+      overdue: false,
+      late_s: 0,
+      count: 0,
+    },
+  },
+  transmissions: {},
+  airtime_s: 0,
+};
+export const bedChannels: ChannelsResponse = {
+  station: BED,
+  default: "ferro-pi5",
+  channels: [
+    summary(bedPi5, "ferro-pi5", 100_000, "idle"),
+    summary(bed2w, "ferro-2w", 200_000, "on_air"),
+    summary(bedM17, "m17-a", 150_000, "idle"),
+  ],
+};
+for (const st of [bedPi5, bed2w, bedM17]) st.channels = bedChannels.channels;
+const page = (rows: RfEvent[]): HeardPage => ({ total: rows.length, offset: 0, limit: 200, rows });
+const quiet: RfSummary = { ...dmrRf, freq_hz: 438_700_000, count: 0, first: null, last: null, cfo_hz: { count: 0, last: null, median: null, p95: null }, rssi_dbfs: { count: 0, last: null, median: null, p95: null }, snr_db: { count: 0, last: null, median: null, p95: null } };
+const m17Ids: IdsResponse = {
+  station: BED,
+  channel: "m17-a",
+  callsign: "NZ0P",
+  now: NOW,
+  ids: {
+    cw: { ...dmrIds.ids.cw, count: 0, last: null, last_ago_s: null, period_s: null, learned_period_s: null, configured_period_s: null, id_mode: "learning", confidence: 0, expected_next: null, expected_in_s: null, last_decode: null },
+    beacon: { ...dmrIds.ids.beacon, enabled: false, count: 0, last: null, last_ago_s: null },
+  },
+};
+
+/** URL path (with `?channel=` where the bed needs it) -> body, per instance. */
 export const instances = {
   dmr: {
+    "/api/v1/channels": single(dmrStatus),
     "/api/v1/status": dmrStatus,
     "/api/v1/heard": dmrHeardPage,
     "/api/v1/ids": dmrIds,
@@ -300,10 +390,47 @@ export const instances = {
     "/api/v1/signal": signal,
   },
   ysf: {
+    "/api/v1/channels": single(ysfStatus),
     "/api/v1/status": ysfStatus,
     "/api/v1/heard": ysfHeardPage,
     "/api/v1/ids": ysfIds,
     "/api/v1/rf": ysfRf,
     "/api/v1/signal": signal,
   },
+  bed: {
+    "/api/v1/channels": bedChannels,
+    "/api/v1/status": bedPi5,
+    "/api/v1/heard": page(bedHeardPi5),
+    "/api/v1/ids": { ...dmrIds, station: BED, channel: "ferro-pi5" },
+    "/api/v1/rf": dmrRf,
+    "/api/v1/signal": signal,
+    "/api/v1/status?channel=ferro-pi5": bedPi5,
+    "/api/v1/heard?channel=ferro-pi5": page(bedHeardPi5),
+    "/api/v1/ids?channel=ferro-pi5": { ...dmrIds, station: BED, channel: "ferro-pi5" },
+    "/api/v1/rf?channel=ferro-pi5": dmrRf,
+    "/api/v1/signal?channel=ferro-pi5": signal,
+    "/api/v1/status?channel=ferro-2w": bed2w,
+    "/api/v1/heard?channel=ferro-2w": page(bedHeard2w),
+    "/api/v1/ids?channel=ferro-2w": { ...ysfIds, station: BED, channel: "ferro-2w" },
+    "/api/v1/rf?channel=ferro-2w": ysfRf,
+    "/api/v1/signal?channel=ferro-2w": signal,
+    "/api/v1/status?channel=m17-a": bedM17,
+    "/api/v1/heard?channel=m17-a": page([]),
+    "/api/v1/ids?channel=m17-a": m17Ids,
+    "/api/v1/rf?channel=m17-a": quiet,
+    "/api/v1/signal?channel=m17-a": signal.map(([t, , f]): [number, number, number] => [t, f + 0.6, f]),
+  },
 } as const;
+
+/** The fixture body for a request URL: the path plus `?channel=` if given; `undefined` = 404, `null` = 400. */
+export function lookup(instance: Record<string, unknown>, url: string): unknown {
+  const u = new URL(url, "http://x");
+  const channel = u.searchParams.get("channel");
+  if (channel === null || u.pathname === "/api/v1/channels") return instance[u.pathname];
+  const key = `${u.pathname}?channel=${channel}`;
+  if (key in instance) return instance[key];
+  // A single-channel instance: its one channel by name, anything else is an unknown channel.
+  const list = instance["/api/v1/channels"] as ChannelsResponse | undefined;
+  if (list?.channels.length === 1 && list.channels[0].name === channel) return instance[u.pathname];
+  return u.pathname in instance ? null : undefined;
+}
