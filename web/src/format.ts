@@ -108,6 +108,13 @@ export function fmtGain(requested: number | null | undefined, effective: number 
   return `${fmtDb(effective)} (set ${fmtDb(requested)})`;
 }
 
+/** `sdr.ppm` (whole, in the tuner) plus `sdr.ppm_fine` (software, decision 33). */
+export function fmtPpm(ppm: number, fine: number | null | undefined): string {
+  if (!fine) return String(ppm);
+  const signed = (x: number) => `${x < 0 ? "−" : "+"}${Math.abs(x).toFixed(4)}`;
+  return `${signed(ppm + fine)} ppm (tuner ${ppm}, software ${signed(fine)})`;
+}
+
 export const KIND_LABEL: Record<string, string> = {
   call: "call",
   carrier: "carrier",

@@ -59,7 +59,7 @@ enum Cmd {
     SoapyArgs,
     /// Measure the dongle's frequency error on a reference carrier of known frequency
     /// (NOAA weather radio, a GPSDO-locked generator, a trusted transmitter) and print
-    /// the `sdr.ppm` to set. Uses the configured source; stop a running instance on
+    /// the `sdr.ppm` and `sdr.ppm_fine` to set. Uses the configured source; stop a running instance on
     /// the same dongle first. Offset sign = CFO sign: negative = heard low = crystal fast.
     Calibrate {
         /// Reference frequency in Hz (e.g. 162550000).
@@ -77,6 +77,9 @@ enum Cmd {
         /// Measure with this `sdr.ppm` instead of the configured one (e.g. to check a suggestion).
         #[arg(long, allow_hyphen_values = true)]
         ppm: Option<i32>,
+        /// Measure with this `sdr.ppm_fine` (software, -1..1) instead of the configured one.
+        #[arg(long, allow_hyphen_values = true)]
+        ppm_fine: Option<f64>,
         /// Tuner gain for the measurement, dB (default: `sdr.gain_db`).
         #[arg(long)]
         gain_db: Option<f32>,
@@ -163,6 +166,7 @@ fn main() -> anyhow::Result<()> {
             search_hz,
             tune_offset_hz,
             ppm,
+            ppm_fine,
             gain_db,
             min_snr_db,
             max_spread_hz,
@@ -175,6 +179,7 @@ fn main() -> anyhow::Result<()> {
                 search_hz,
                 tune_offset_hz,
                 ppm,
+                ppm_fine,
                 gain_db,
                 min_snr_db,
                 max_spread_hz,
@@ -308,7 +313,9 @@ fn receiver_configs(cfg: &Config) -> Vec<ReceiverConfig> {
             let id = cfg.channel_id(i);
             ReceiverConfig {
                 sample_rate: cfg.sdr.sample_rate,
-                offset_hz: c.freq_hz as f64 - cfg.sdr.center_hz as f64,
+                // Includes the software fine correction (decision 33); exactly
+                // `freq_hz - center_hz` when `sdr.ppm_fine` is 0.
+                offset_hz: cfg.mixer_offset_hz(c.freq_hz),
                 bandwidth_hz: c.bandwidth_hz,
                 squelch_db: c.squelch_db,
                 hang_ms: c.hang_ms,
@@ -651,6 +658,26 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    /// `sdr.ppm_fine` moves every channel's mixer by `-ppm_fine × freq / 10⁶`;
+    /// unset, the offsets are bit-for-bit the uncorrected ones, so the DSP
+    /// output (golden hashes in rfwatch-dsp) can't change.
+    #[test]
+    fn receiver_offsets_carry_the_fine_correction() {
+        let toml = "[sdr]\ncenter_hz = 438500000\n\
+                    [[channel]]\nname = \"a\"\nfreq_hz = 438650000\n\
+                    [[channel]]\nname = \"b\"\nfreq_hz = 438400000\n";
+        let mut cfg = Config::from_parts(toml, &BTreeMap::new()).unwrap();
+        let off: Vec<u64> = receiver_configs(&cfg)
+            .iter()
+            .map(|r| r.offset_hz.to_bits())
+            .collect();
+        assert_eq!(off, [150_000f64.to_bits(), (-100_000f64).to_bits()]);
+        cfg.sdr.ppm_fine = 0.37;
+        let rx = receiver_configs(&cfg);
+        assert!((rx[0].offset_hz - (150_000.0 - 162.3005)).abs() < 1e-6);
+        assert!((rx[1].offset_hz - (-100_000.0 - 162.208)).abs() < 1e-6);
+    }
 
     #[test]
     fn tuner_state_reaches_status_and_metrics() {

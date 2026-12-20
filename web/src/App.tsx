@@ -27,6 +27,7 @@ import {
   fmtFreq,
   fmtGain,
   fmtPeriod,
+  fmtPpm,
   kindOf,
   target,
   who,
@@ -405,7 +406,7 @@ export function Receiver({ s, rf }: { s: Status; rf: RfSummary | null }) {
         {rf && (
           <>
             <dt>PPM corr.</dt>
-            <dd>{rf.ppm}</dd>
+            <dd>{fmtPpm(rf.ppm, rf.ppm_fine)}</dd>
           </>
         )}
       </dl>

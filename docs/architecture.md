@@ -69,7 +69,14 @@ decisions 17 and 28).
   `sdr.center_hz` set `--tune-offset-hz` below the reference (files keep their centre). Chunks go straight to
   `rfwatch_dsp::calibrate::CarrierMeter` (no `Monitor`, decoder, web server or exporters): mixer and
   `DecimationChain` to 48 kHz, then a coarse averaged spectrum and per-second zero-padded spectra at 1 kHz. The
-  result (offset, `suggested_ppm`, residual per channel, spread, confidence) is printed as text or `--json`.
+  result (offset, `suggested_ppm` and `suggested_ppm_fine`, residual per channel, spread, confidence) is printed as
+  text or `--json`.
+- **Fine frequency correction** (`sdr.ppm_fine`, decision 33): the tuner only takes whole ppm (`sdr.ppm`), so the
+  sub-ppm remainder is applied in software. `Config::mixer_offset_hz` adds `-ppm_fine × freq_hz / 10⁶` to each
+  channel's mixer offset (and to `calibrate`'s meter), so the channel filter, CFO and decoder audio all sit in the
+  corrected frame; using the channel's RF frequency also covers the sample-clock share of the error to first order.
+  It is the same for every source (`rtl_tcp`, `soapy`, `file`); only `sdr.ppm` goes to the hardware. With
+  `ppm_fine = 0` the offset is bit-for-bit `freq_hz - center_hz`, so the DSP output is unchanged.
 - **Source limits** (`SourceKind::limits`, decision 24): `Config::validate` checks `sdr.sample_rate`,
   `channel.freq_hz` and `sdr.gain_db` against the configured source. `rtl_tcp`: the RTL2832U rate ranges
   (225-300 kS/s, 0.9-3.2 MS/s), 24-1766 MHz, -10..50 dB. `soapy`: 48 kS/s-61.44 MS/s, 1 MHz-6 GHz,

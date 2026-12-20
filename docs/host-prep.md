@@ -244,7 +244,7 @@ the 1.536 MHz IF filter.
 RFWatch's CFO readings are the transmitter's error plus the dongle's own. A 0.5 ppm TCXO alone can put ±220 Hz on
 every reading at 438 MHz (the home test bed reads -95 to -240 Hz on 438.6-438.75 MHz, mostly dongle). `rfwatch
 calibrate` tunes the configured source to a reference whose frequency you trust, measures its carrier for
-`--seconds`, and prints the `sdr.ppm` to set (decision 32).
+`--seconds`, and prints the `sdr.ppm` and `sdr.ppm_fine` to set (decisions 32 and 33).
 
 **References.** Anything steady whose frequency is known better than the error you want to remove:
 
@@ -266,14 +266,19 @@ docker compose stop rfwatch-a
 docker compose run --rm rfwatch-a calibrate --freq 162550000 --seconds 30 --gain-db 30
 #   offset       -103.610 Hz (-0.6374 ppm)   measured - reference, same sign as CFO
 #   dongle       +0.6374 ppm with no correction (crystal fast, hears signals low; ...)
-#   suggested    sdr.ppm = 1   (residual +0.3626 ppm: +58.9 Hz here)
-#                residual at a (438600000 Hz): +159.0 Hz
-# Set sdr.ppm = 1 in config/a.toml, then check: the offset should now be about the residual.
+#   suggested    sdr.ppm = 1, sdr.ppm_fine = -0.3626   (total +0.6374 ppm)
+#                without ppm_fine the residual is +0.3626 ppm: +58.9 Hz here
+#                residual at a (438600000 Hz): +159.0 Hz, which ppm_fine removes
+#   config       paste into [sdr]:
+#                  ppm = 1
+#                  ppm_fine = -0.3626
+# Paste both lines into [sdr] in config/a.toml, then check: the offset should now be about 0.
 docker compose run --rm rfwatch-a calibrate --freq 162550000 --seconds 30 --gain-db 30
 docker compose start rfwatch-a
 ```
 
-`--ppm N` measures with another correction without editing the file. `--json` prints the result for scripts
+`--ppm N` and `--ppm-fine X` measure with another correction without editing the file (`--ppm 0 --ppm-fine 0`
+measures the dongle uncorrected). `--json` prints the result for scripts
 ([data-format.md](data-format.md#rfwatch-calibrate---json)). The exit status is 1 when the measurement is rejected:
 no carrier above `--min-snr-db` (15 dB over the noise in 11.7 Hz bins), the carrier in fewer than half of the
 one-second segments, a second line within 6 dB (a strongly modulated reference, or another signal; narrow
@@ -282,18 +287,25 @@ millihertz; NOAA voice to a few tenths of a hertz.
 
 **Signs.** `offset_hz = measured - reference`, the same sign as CFO. A crystal running fast tunes high and hears
 everything low: negative offset, positive ppm (librtlsdr models the crystal as `nominal × (1 + ppm/10⁶)`). The
-suggestion is `sdr.ppm` minus the measured offset in ppm, rounded.
+total correction in force is `sdr.ppm + sdr.ppm_fine`; the suggestion is that total minus the measured offset in
+ppm, split into the rounded whole part (`sdr.ppm`) and the remainder (`sdr.ppm_fine`, the same sign convention).
 
-**Whole ppm only.** `rtl_tcp` takes an integer, so one step is 438 Hz at 438 MHz; a TCXO dongle usually needs 0 or
-±1 and keeps a residual of up to ±0.5 ppm (±219 Hz at 438 MHz). `calibrate` prints that residual for each
-configured channel: it is the dongle's remaining share of every CFO reading there. Subtract it when comparing CFO
-against a transmitter tolerance (FerroSpot's ±1.5 kHz warning has room for it), and record it with the dongle.
+**Whole ppm in the tuner, the rest in software.** `rtl_tcp` takes an integer, so one step is 438 Hz at 438 MHz; a
+TCXO dongle usually needs 0 or ±1 and would keep a residual of up to ±0.5 ppm (±219 Hz at 438 MHz). `sdr.ppm_fine`
+(-1..1, default 0, decision 33) removes it: RFWatch moves each channel's mixer by `-ppm_fine × freq_hz / 10⁶` Hz
+(+162.3 Hz at 438.65 MHz for `ppm_fine = -0.37`), so CFO, the channel filter and the decoder audio are all in the
+corrected frame. It works the same for `rtl_tcp`, `soapy` and `file` (only `sdr.ppm` goes to the hardware, also for
+Soapy drivers that would take a fractional ppm, so one convention covers every source). `calibrate` still prints
+the whole-ppm residual per channel: it is what CFO keeps if you leave `ppm_fine` at 0. `/api/v1/status` (`sdr.ppm`,
+`sdr.ppm_fine`, `fine_correction_hz`), `/api/v1/rf` and `rfwatch_sdr_ppm_correction` show the correction in force.
+Record both values with the dongle.
 
 **Temperature.** Calibrate at the dongle's working temperature: let it stream 15-20 minutes first, in its
 enclosure. A TCXO stays within its 0.5-1 ppm over its range, but a plain crystal moves several ppm while it warms
 up and with the seasons; re-check it after moving the dongle or when CFO readings of every station shift together.
 
 **Files and other sources.** With `sdr.source = "file"`, `calibrate` measures the recording as it is
-(`sdr.center_hz` must be the recording's centre, `sdr.ppm` the correction that was in force when it was recorded);
+(`sdr.center_hz` must be the recording's centre, `sdr.ppm` the correction that was in force when it was recorded;
+`sdr.ppm_fine` is applied in software on replay, like live);
 CI tests it this way on synthetic recordings. For `soapy`, `sdr.ppm` only takes effect when the driver supports
 frequency correction; re-run with `--ppm` to check that it moves the offset.

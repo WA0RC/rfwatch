@@ -104,6 +104,8 @@ struct Channel {
     mode: Mode,
     freq_hz: u64,
     offset_hz: i64,
+    /// Software mixer shift from `sdr.ppm_fine` at this channel, Hz (decision 33).
+    fine_correction_hz: f64,
     callsign: String,
     decoder_enabled: bool,
     beacon: bool,
@@ -153,6 +155,8 @@ pub struct Monitor {
     /// Bounded event history behind `/api/v1/history`.
     log: EventLog,
     ppm: i32,
+    /// `sdr.ppm_fine`, applied in the mixers (decision 33).
+    ppm_fine: f64,
     adc: AdcTotals,
 }
 
@@ -208,6 +212,7 @@ impl Channel {
             mode: c.mode,
             freq_hz: c.freq_hz,
             offset_hz: c.freq_hz as i64 - cfg.sdr.center_hz as i64,
+            fine_correction_hz: cfg.fine_correction_hz(c.freq_hz) + 0.0,
             callsign: cfg.channel_callsign(i),
             decoder_enabled: cfg.decoder_on(i),
             beacon: id.beacon && c.mode == Mode::Dmr,
@@ -483,6 +488,7 @@ impl Channel {
             "name": self.name,
             "freq_hz": self.freq_hz,
             "offset_hz": self.offset_hz,
+            "fine_correction_hz": round3(self.fine_correction_hz),
             "mode": self.mode.as_str(),
             "state": self.state(sdr_up),
             "carrier": self.rx.carrier,
@@ -529,6 +535,7 @@ impl Monitor {
             started: now,
             log: EventLog::new(cfg.web.query_history),
             ppm: cfg.sdr.ppm,
+            ppm_fine: cfg.sdr.ppm_fine,
             adc: AdcTotals::default(),
         }
     }
@@ -813,6 +820,8 @@ impl Monitor {
     pub fn rf_summary(&self, ch: usize, q: &RfQuery, now: f64) -> Value {
         let c = &self.channels[ch.min(self.channels.len() - 1)];
         let mut v = crate::query::rf_summary(&c.rf, q, c.freq_hz, self.ppm);
+        v["ppm_fine"] = json!(self.ppm_fine);
+        v["fine_correction_hz"] = json!(round3(c.fine_correction_hz));
         v["channel"] = json!(c.name);
         v["now"] = json!(rfc3339(now));
         v
@@ -896,6 +905,14 @@ impl Monitor {
             o.insert("power_dbfs".into(), json!(c.rx.power_dbfs));
             o.insert("carrier".into(), json!(c.rx.carrier));
             o.insert("cfo_hz".into(), json!(c.rx.cfo_hz));
+            // Frequency correction in force (decision 33): whole ppm in the tuner,
+            // the fine part in software, and that part's shift at this channel.
+            o.insert("ppm".into(), json!(self.ppm));
+            o.insert("ppm_fine".into(), json!(self.ppm_fine));
+            o.insert(
+                "fine_correction_hz".into(),
+                json!(round3(c.fine_correction_hz)),
+            );
         }
         let on_air = c.open.as_ref().map(|t| {
             json!({
@@ -978,6 +995,11 @@ impl Monitor {
                 self.sdr.stream_lag_s,
             ),
         ];
+        m.push(g(
+            "rfwatch_sdr_ppm_correction",
+            "Frequency correction in force, ppm: sdr.ppm (tuner) plus sdr.ppm_fine (software mixer)",
+            f64::from(self.ppm) + self.ppm_fine,
+        ));
         if let Some(db) = self.sdr.gain_db {
             m.push(g(
                 "rfwatch_sdr_gain_db",
@@ -1271,6 +1293,11 @@ fn decoded_json(mode: Mode, d: &Decoded) -> Value {
     v[src_key] = json!(d.src);
     v[dst_key] = json!(d.dst);
     v
+}
+
+/// Millihertz rounding for the correction fields (no `-0`).
+fn round3(x: f64) -> f64 {
+    (x * 1e3).round() / 1e3 + 0.0
 }
 
 #[cfg(test)]
@@ -2079,5 +2106,50 @@ mod tests {
         assert_eq!(c["channels"][1]["decoder"]["enabled"], true);
         m.sdr.up = false;
         assert_eq!(m.channels(9.0)["channels"][1]["state"], "sdr_down");
+    }
+
+    #[test]
+    fn fine_ppm_reaches_status_rf_and_metrics() {
+        let toml = "[sdr]\ncenter_hz = 438500000\nppm = 1\nppm_fine = -0.37\n\
+                    [[channel]]\nname = \"a\"\nfreq_hz = 438650000\n\
+                    [[channel]]\nname = \"b\"\nfreq_hz = 438750000\n";
+        let cfg = Config::from_parts(toml, &Map::new()).unwrap();
+        let m = Monitor::new(&cfg, 0.0);
+        let st = m.status_for(1, 1.0);
+        assert_eq!(st["sdr"]["ppm"], 1);
+        assert_eq!(st["sdr"]["ppm_fine"], -0.37);
+        // -(-0.37) × 438.75 MHz / 10⁶
+        assert_eq!(st["sdr"]["fine_correction_hz"], 162.338);
+        assert_eq!(st["channels"][0]["fine_correction_hz"], 162.301);
+        let q = RfQuery {
+            n: 20,
+            kinds: Vec::new(),
+        };
+        let rf = m.rf_summary(0, &q, 1.0);
+        assert_eq!((&rf["ppm"], &rf["ppm_fine"]), (&json!(1), &json!(-0.37)));
+        assert_eq!(rf["fine_correction_hz"], 162.301);
+        let g = m
+            .metrics(1.0)
+            .into_iter()
+            .find(|x| x.name == "rfwatch_sdr_ppm_correction")
+            .expect("correction gauge");
+        assert!((g.value - 0.63).abs() < 1e-12 && g.labels.is_empty() && !g.counter);
+
+        // Off: zeros, and the gauge is the whole-ppm value.
+        let cfg = Config::from_parts(
+            "[sdr]\ncenter_hz = 438500000\n[channel]\nfreq_hz = 438650000\n",
+            &Map::new(),
+        )
+        .unwrap();
+        let m = Monitor::new(&cfg, 0.0);
+        let st = m.status(1.0);
+        assert_eq!(st["sdr"]["ppm_fine"], 0.0);
+        assert_eq!(st["sdr"]["fine_correction_hz"], 0.0);
+        assert!(
+            !st["sdr"]["fine_correction_hz"]
+                .as_f64()
+                .unwrap()
+                .is_sign_negative()
+        );
     }
 }
