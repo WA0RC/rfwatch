@@ -57,7 +57,7 @@ configured name; single `[channel]` configs: `station.name`). Counters end in `_
 | `rfwatch_adc_clipped_total` | counter | | I/Q components received at the rails (up to two per sample), same thresholds and scope as `rfwatch_adc_clip_ratio`. Clipped share over a window: `rate(rfwatch_adc_clipped_total[15m]) / (2 * rate(rfwatch_adc_samples_total[15m]))` (issue #44, decision 31) |
 | `rfwatch_stream_lag_seconds` | gauge | | wall minus stream time (sample loss) |
 | `rfwatch_sdr_ppm_correction` | gauge | | frequency correction in force, ppm: `sdr.ppm` (sent to the tuner) plus `sdr.ppm_fine` (applied in the channel mixers, decision 33) |
-| `rfwatch_sdr_gain_db` | gauge | | tuner gain in use: `sdr.gain_db` snapped to the nearest step the tuner supports; for `soapy`, the overall gain the driver reports (absent with AGC, file sources, or before the source first connects) |
+| `rfwatch_sdr_gain_db` | gauge | | tuner gain in use: `sdr.gain_db` snapped to the nearest step the tuner supports; for `soapy`, the overall gain the driver reports (SDRplay: IFGR + RFGR, two reductions added, not a gain; absent with AGC, file sources, or before the source first connects) |
 | `rfwatch_last_heard_timestamp_seconds` | gauge | `channel` | Unix time of the last carrier |
 | `rfwatch_airtime_seconds_total` | counter | `channel` | carrier seconds heard |
 | `rfwatch_transmissions_total` | counter | `channel`, `kind` | transmissions by kind |
@@ -212,7 +212,7 @@ helper's header (decision 24):
 | `antenna` | `soapy` only: RX antenna in use; otherwise `null` |
 | `iq_format` | `soapy` only: `cu8`, `cs8`, `cs16` or `cf32` as streamed; otherwise `null` |
 | `gain_requested_db` | `sdr.gain_db` as configured (`null` = AGC, or `soapy` with per-element `sdr.gains`) |
-| `gain_db` | `rtl_tcp`: gain sent to the tuner, the nearest supported step. `soapy`: overall gain the driver reports. `null` = AGC or not connected |
+| `gain_db` | `rtl_tcp`: gain sent to the tuner, the nearest supported step. `soapy`: overall gain the driver reports (SDRplay: the sum of the `IFGR` and `RFGR` reductions, not a gain; read `sdr.gains`). `null` = AGC or not connected |
 | `bias_tee` | `true` only when `sdr.bias_tee` is set and RFWatch switched it on |
 | `ppm`, `ppm_fine` | frequency correction in force (decision 33): `sdr.ppm` (tuner) and `sdr.ppm_fine` (software); the total is their sum |
 | `fine_correction_hz` | the selected channel's software mixer shift, `-ppm_fine × freq_hz / 10⁶` Hz |

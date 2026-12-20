@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rfwatch_config::{Config, FileFormat};
+use rfwatch_config::{Config, FileFormat, sdrplay};
 use rfwatch_dsp::IqFormat;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -471,7 +471,10 @@ async fn soapy_once(
             anyhow::bail!("rfwatch-soapy-rx exited before streaming");
         }
         let mut info = parse_soapy_header(String::from_utf8_lossy(&line).trim_end())?;
-        info.requested_gain_db = cfg.sdr.gain_db.filter(|_| cfg.sdr.gains.is_empty());
+        info.requested_gain_db = cfg
+            .sdr
+            .gain_db
+            .filter(|_| cfg.sdr.effective_gains().is_empty());
         check_device(cfg, &info)?;
         tracing::info!(
             driver = %info.driver,
@@ -540,6 +543,45 @@ fn check_device(cfg: &Config, info: &DeviceInfo) -> anyhow::Result<()> {
             "helper streams {}, sdr.stream_format asks for {}",
             info.format,
             iq_format(f)
+        );
+    }
+    check_sdrplay(cfg, info)
+}
+
+/// SDRplay (decision 36): the SDRplay rules need `driver=sdrplay` in `sdr.args`,
+/// and the LNA state must exist on this model and band (the module takes any
+/// state up to 27 for an RSPdx, whatever the band).
+fn check_sdrplay(cfg: &Config, info: &DeviceInfo) -> anyhow::Result<()> {
+    if info.driver != sdrplay::DRIVER {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        cfg.sdr.is_sdrplay(),
+        "the device is an SDRplay {}; put driver=sdrplay in sdr.args so RFWatch sets IFGR/RFGR and keeps the AGC off",
+        info.hardware
+    );
+    let Some(&rfgr) = cfg.sdr.effective_gains().get("RFGR") else {
+        return Ok(());
+    };
+    let freq = info.freq_hz.max(0.0) as u64;
+    let hdr = cfg.sdr.sdrplay_hdr();
+    if let Some(n) = sdrplay::lna_states(&info.hardware, freq, &info.antenna, hdr) {
+        anyhow::ensure!(
+            (rfgr as u32) < u32::from(n),
+            "{} has LNA states 0..{} at {:.3} MHz on {}; sdr.gains RFGR is {rfgr}",
+            info.hardware,
+            n - 1,
+            freq as f64 / 1e6,
+            info.antenna
+        );
+    }
+    if let Some(db) = sdrplay::rspdx_lna_gr_db(&info.hardware, freq, rfgr as u8, hdr) {
+        tracing::info!(
+            hardware = %info.hardware,
+            rfgr,
+            lna_reduction_db = db,
+            ifgr = ?cfg.sdr.effective_gains().get("IFGR"),
+            "sdrplay gain reduction"
         );
     }
     Ok(())
@@ -828,6 +870,99 @@ mod tests {
         assert!(parse_soapy_header("RTL0junk").is_err());
         assert!(parse_soapy_header(&h.replace("cs16", "cs12")).is_err());
         assert!(parse_soapy_header(&h.replace("rate=2016000", "rate=x")).is_err());
+    }
+
+    #[test]
+    fn sdrplay_lna_state_is_checked_per_model_and_band() {
+        let cfg = |gains: &str, center: u64| {
+            Config::from_parts(
+                &format!(
+                    "[sdr]\nsource = \"soapy\"\nargs = \"driver=sdrplay\"\nsample_rate = 2_016_000\ncenter_hz = {center}\n{gains}\n[channel]\nfreq_hz = {}\n",
+                    center + 100_000
+                ),
+                &BTreeMap::new(),
+            )
+            .unwrap()
+        };
+        let dev = |hw: &str, freq: u64| {
+            parse_soapy_header(&format!(
+                "RFWSOAPY1\tformat=cs16\tfull_scale=32768\tdriver=sdrplay\thardware={hw}\trate=2016000\tfreq={freq}\tgain=44.0\tantenna=Antenna A\tbandwidth=1536000"
+            ))
+            .unwrap()
+        };
+        let uhf = 438_550_000;
+        let vhf = 145_130_000;
+        // Defaults (RFGR 4) and the band's top state pass; one more fails.
+        assert!(check_device(&cfg("", uhf), &dev("RSPdx", uhf)).is_ok());
+        assert!(
+            check_device(
+                &cfg("gains = { IFGR = 40, RFGR = 20 }", uhf),
+                &dev("RSPdx-R2", uhf)
+            )
+            .is_ok()
+        );
+        let e = check_device(
+            &cfg("gains = { IFGR = 40, RFGR = 21 }", uhf),
+            &dev("RSPdx", uhf),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("RSPdx has LNA states 0..20 at 438.550 MHz"),
+            "{e}"
+        );
+        assert!(
+            check_device(
+                &cfg("gains = { IFGR = 40, RFGR = 26 }", vhf),
+                &dev("RSPdx", vhf)
+            )
+            .is_ok()
+        );
+        assert!(
+            check_device(
+                &cfg("gains = { IFGR = 40, RFGR = 27 }", vhf),
+                &dev("RSPdx", vhf)
+            )
+            .is_err()
+        );
+        // Smaller models: the RSP1A tops out at 9, the RSP1 at 3 (so the default fails).
+        assert!(
+            check_device(
+                &cfg("gains = { IFGR = 40, RFGR = 10 }", uhf),
+                &dev("RSP1A", uhf)
+            )
+            .is_err()
+        );
+        assert!(check_device(&cfg("", uhf), &dev("RSP1", uhf)).is_err());
+        assert!(
+            check_device(
+                &cfg("gains = { IFGR = 40, RFGR = 3 }", uhf),
+                &dev("RSP1", uhf)
+            )
+            .is_ok()
+        );
+        // An unknown model is left to the driver.
+        assert!(
+            check_device(
+                &cfg("gains = { IFGR = 40, RFGR = 27 }", uhf),
+                &dev("UNKNOWN", uhf)
+            )
+            .is_ok()
+        );
+        // An SDRplay found without driver=sdrplay would run on the AGC: refuse.
+        let plain = Config::from_parts(
+            "[sdr]\nsource = \"soapy\"\nsample_rate = 2_016_000\ncenter_hz = 438_550_000\n[channel]\nfreq_hz = 438_650_000\n",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let e = check_device(&plain, &dev("RSPdx", uhf))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("driver=sdrplay"), "{e}");
+        // Other drivers are untouched.
+        let mut hackrf = dev("HackRF One", uhf);
+        hackrf.driver = "hackrf".into();
+        assert!(check_device(&plain, &hackrf).is_ok());
     }
 
     /// A fake `rfwatch-soapy-rx` (shell script) so CI covers the streaming path

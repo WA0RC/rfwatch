@@ -164,7 +164,7 @@ from Debian trixie:
 | `soapysdr0.8-module-hackrf` | HackRF One | `driver=hackrf,serial=...` | cs8 |
 | `soapysdr0.8-module-airspy` | Airspy R2, Mini | `driver=airspy,serial=...` | cs16 / cf32 |
 
-Not bundled: SDRplay (closed API, see below), PlutoSDR (trixie has no SoapyPlutoSDR package), LimeSDR and bladeRF
+Not bundled: SDRplay (closed API; the host provides it, see below), PlutoSDR (trixie has no SoapyPlutoSDR package), LimeSDR and bladeRF
 (their modules pull large libraries; ask if you need them). All of this is **untested on hardware** so far.
 
 Each device needs a udev rule like the RTL one in [step 3](#3-let-the-container-user-open-the-dongle), with the
@@ -212,32 +212,172 @@ Settings:
 
 ### SDRplay (RSPdx and family, #22)
 
-The SDRplay API 3.x is closed source, and whether its licence allows shipping it in this GPL image is open (#22).
-Until that's settled, neither the API nor the SoapySDRPlay3 module is bundled. #22 also has to decide where the
-service runs (in the container, or on the host with its IPC shared). Meanwhile, a user who wants to try it provides
-both:
+An RSP is driven by SDRplay's closed API 3.x, which comes in two halves: `sdrplay_apiService`, a root daemon that
+owns the USB device, and `libsdrplay_api.so.3`, which applications load and which talks to the daemon through
+POSIX shared memory in `/dev/shm`. The SoapySDRPlay3 module (MIT) sits on top of the library. The API licence only
+grants use; it has no right to redistribute, so **neither the API nor the module is in the image, and there is no
+`-sdrplay` image tag** (decision 36). The service runs on the host, and the container gets three read-only pieces
+from the host: the API library, a module built by `scripts/build-sdrplay-module.sh`, and `/dev/shm`. The container
+needs no USB device for an RSP.
 
-1. On the host, install the SDRplay API (it installs `sdrplay_apiService` and starts it as a systemd service) and
-   build [SoapySDRPlay3](https://github.com/pothosware/SoapySDRPlay3) against SoapySDR 0.8 for the same Debian
-   release and architecture as the image (trixie, amd64 or arm64).
-2. Mount the library and the module read-only, and point SoapySDR at them:
+Status: the config checks, the gain model, the module build and the mounts are tested (the module loads in the
+image as the non-root user with a read-only root filesystem and calls `shm_open` on `/dev/shm`). Streaming from an
+RSPdx is not tested yet; the hardware checklist is on #22.
 
-   ```yaml
-   volumes:
-     - /usr/local/lib/libsdrplay_api.so.3.15:/opt/sdrplay/lib/libsdrplay_api.so.3:ro
-     - /usr/local/lib/SoapySDR/modules0.8/libsdrPlaySupport.so:/opt/sdrplay/modules/libsdrPlaySupport.so:ro
-   environment:
-     LD_LIBRARY_PATH: /opt/sdrplay/lib
-     SOAPY_SDR_PLUGIN_PATH: /opt/sdrplay/modules
-   ```
+**1. Install the API (3.15) on the host.** Download "Hardware API Linux" from
+<https://www.sdrplay.com/hardware-api/> (`SDRplay_RSP_API-Linux-3.15.2.run`, one installer for amd64, arm64 and
+armhf). Reading and accepting its licence is part of the install. It puts the library in `/usr/local/lib`, the
+headers in `/usr/local/include`, the daemon in `/opt/sdrplay_api/` with a `sdrplay` systemd unit, and a udev rule
+(`66-sdrplay.rules`, mode 0666 for vendor `1df7`).
 
-3. The module talks to `sdrplay_apiService`. Whether it reaches the host's service from inside the container (it
-   may need `ipc: host`) is the open question in #22. That needs checking on the RSPdx before this path counts as
-   supported.
+- **Debian 12/13, Raspberry Pi OS (64-bit, arm64), Ubuntu:**
 
-[`examples/soapy-rspdx.toml`](../examples/soapy-rspdx.toml) is an untested starting point. It sets
-`args = "driver=sdrplay"`, `antenna = "Antenna A"`, the `IFGR`/`RFGR` gain-reduction elements, and 2.016 MS/s with
-the 1.536 MHz IF filter.
+  ```sh
+  sudo apt install libusb-1.0-0
+  chmod +x SDRplay_RSP_API-Linux-3.15.2.run
+  ./SDRplay_RSP_API-Linux-3.15.2.run      # shows the licence, asks for sudo
+  systemctl status sdrplay                # active (running)
+  ```
+
+  The installer picks the binaries with `dpkg --print-architecture`. On a Pi it must say `arm64`: the RFWatch
+  image is arm64-only, so a 32-bit (`armhf`) Raspberry Pi OS can't run it.
+
+- **Fedora** (no `dpkg`, so the installer stops with "does not support the architecture"): unpack it and install the
+  same files by hand.
+
+  ```sh
+  sudo dnf install libusb1
+  sh SDRplay_RSP_API-Linux-3.15.2.run --noexec --target sdrplay-api
+  cd sdrplay-api && less sdrplay_license.txt          # the licence you accept by installing
+  arch=amd64                                          # or arm64
+  sudo install -m 0644 $arch/libsdrplay_api.so.3.15 /usr/local/lib/
+  sudo ln -sf libsdrplay_api.so.3.15 /usr/local/lib/libsdrplay_api.so.3
+  sudo install -m 0644 inc/sdrplay_api*.h /usr/local/include/
+  sudo install -D -m 0755 $arch/sdrplay_apiService /opt/sdrplay_api/sdrplay_apiService
+  sudo tee /etc/systemd/system/sdrplay.service >/dev/null <<'EOF'
+  [Unit]
+  Description=SDRplay API Service
+  After=network.target
+  [Service]
+  ExecStart=/opt/sdrplay_api/sdrplay_apiService
+  Restart=on-failure
+  RestartSec=1
+  [Install]
+  WantedBy=multi-user.target
+  EOF
+  sudo ldconfig && sudo systemctl daemon-reload && sudo systemctl enable --now sdrplay
+  ```
+
+  Add the `1df7` udev rule from the rules above (or the installer's `66-sdrplay.rules`), then
+  `sudo udevadm control --reload && sudo udevadm trigger`.
+
+The library needs glibc 2.14 (amd64) or 2.17 (arm64) and libstdc++, all in the image. Upgrading the API on the host
+later is fine: the library is mounted from the host, so it always matches the daemon (SDRplay: "If the dll half is a
+different version from the service half, the API will not function correctly"). Restart the container after an
+upgrade so it mounts the new file.
+
+**2. Build the module** (once per host and after an API upgrade; needs podman or docker and network access):
+
+```sh
+scripts/build-sdrplay-module.sh            # → /opt/rfwatch-sdrplay/modules/libsdrPlaySupport.so
+```
+
+It compiles SoapySDRPlay3 0.5.3 (pinned by commit) in the image's Debian trixie base against trixie's SoapySDR 0.8
+and the host's API headers and library, and refuses to run if the API isn't installed. `SDRPLAY_INCLUDE`,
+`SDRPLAY_LIB` and `ENGINE` override the defaults.
+
+**3. Mount it.** Compose service (podman flags in the comments):
+
+```yaml
+  rfwatch-rsp:
+    image: ghcr.io/wa0rc/rfwatch:main
+    restart: unless-stopped
+    environment:
+      RFWATCH_CONFIG: /config/rfwatch.toml
+      LD_LIBRARY_PATH: /opt/sdrplay/lib              # -e LD_LIBRARY_PATH=/opt/sdrplay/lib
+      SOAPY_SDR_PLUGIN_PATH: /opt/sdrplay/modules    # -e SOAPY_SDR_PLUGIN_PATH=/opt/sdrplay/modules
+    volumes:
+      - ./config/rsp.toml:/config/rfwatch.toml:ro
+      - /usr/local/lib/libsdrplay_api.so.3:/opt/sdrplay/lib/libsdrplay_api.so.3:ro
+      - /opt/rfwatch-sdrplay/modules:/opt/sdrplay/modules:ro
+      - /dev/shm:/dev/shm                            # -v /dev/shm:/dev/shm (the API's IPC)
+    # no devices: and no group_add: the host's sdrplay_apiService owns the USB device
+    ports: ["127.0.0.1:8092:8090"]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # SELinux hosts (Fedora) only, if the helper logs "shm_open: Permission denied"
+    # with an AVC denial: add "label=disable" here (podman: --security-opt label=disable).
+    # Never put :z/:Z on /dev/shm, it would relabel the host's shared memory.
+    mem_limit: 256m
+```
+
+- `/dev/shm`: the API's only IPC is POSIX shared memory (`shm_open`) between the library and the daemon, and the
+  daemon creates the objects, so the container needs the host's `/dev/shm`. A bind mount is enough and works with
+  `read_only: true` (it's a separate mount). `ipc: host` (podman `--ipc=host`) also works but shares System V IPC
+  too, which isn't needed. Either way the container can read every process's shared memory on the host, so only
+  run trusted images this way. The daemon (root) creates the objects and normal-user desktop apps open them, so
+  the non-root container user (uid 1000) should get in as well; the first hardware run confirms it (#22).
+- The library path on the left is the `.so.3` symlink: the bind mount follows it to the current
+  `libsdrplay_api.so.3.15`.
+- Check from the container (header on stderr, IQ to `/dev/null`; Ctrl-C stops it):
+
+  ```sh
+  docker compose run --rm --entrypoint sh rfwatch-rsp -c \
+    'rfwatch-soapy-rx --args driver=sdrplay --rate 2016000 --freq 438550000 --gain-element IFGR=40 --gain-element RFGR=4 >/dev/null'
+  ```
+
+  Without the daemon, or without `/dev/shm`, it prints `shm_open: No such file or directory` and
+  `sdrplay_api_Open() Error`; RFWatch then retries with backoff.
+
+Rejected: the daemon inside the container as a third supervised child. It would put the closed binary in the image
+(which the licence doesn't allow for a published image), run as root with the USB device, and break on the RSP's
+USB re-enumeration after the daemon loads its firmware, which a container's `/dev/bus/usb` doesn't follow
+(OpenWebRX and SoapySDRPlay3 maintainers' notes).
+
+**4. Configure.** `args = "driver=sdrplay"` (add `serial=...` for one of several RSPs) turns on the SDRplay rules in
+`check-config` (decision 36):
+
+| Key | SDRplay meaning |
+|---|---|
+| `sdr.gains` | `{ IFGR = <20-59>, RFGR = <LNA state> }`, both or neither, whole numbers. Both are gain **reductions**: higher = less gain. Unset = `IFGR 40, RFGR 4`. Other element names are rejected. |
+| `sdr.gain_db` | Ignored: there is no overall gain. RFWatch never sends `--gain`, and always sends both elements, so the AGC stays off (`calibrate --gain` is refused too). |
+| `sdr.antenna` | `Antenna A` (default), `Antenna B`, `Antenna C` (RSPdx, below 200 MHz), `Hi-Z` (RSP2, below 60 MHz), `RX` (RSP1/1A/1B, which ignore the name), `Tuner 1 50 ohm`, `Tuner 2 50 ohm`, `Tuner 1 Hi-Z` (RSPduo, Hi-Z below 60 MHz). |
+| `sdr.sample_rate` | 2 000 000-10 660 000 S/s, or exactly 62 500, 96 000, 125 000, 192 000, 250 000, 384 000, 500 000, 768 000 or 1 000 000. Use 2 016 000. |
+| `sdr.bandwidth_hz` | 0 (picked from the rate: 1.536 MHz at 2.016 MS/s) or 200 000, 300 000, 600 000, 1 536 000, 5 000 000, 6 000 000, 7 000 000, 8 000 000, not wider than the rate. |
+| `sdr.stream_format` | `cs16` (native, 14-bit ADC) or `cf32`. |
+| `sdr.settings` | `"true"`/`"false"` for `rfnotch_ctrl` (FM broadcast notch; MW too on the RSPdx), `dabnotch_ctrl` (DAB, 174-240 MHz), `biasT_ctrl` (antenna power, only for an LNA), `iqcorr_ctrl`, `extref_ctrl` (RSP2, RSPduo), `hdr_ctrl` (RSPdx HDR mode, below 2 MHz only, so rejected at VHF/UHF). `agc_setpoint` is rejected: the AGC stays off. Leave the notches off unless a broadcaster is the problem. |
+
+When the device opens, RFWatch also checks `RFGR` against the model and band the module reports (the module itself
+accepts 0-27 on an RSPdx whatever the band) and stays down with, e.g., "RSPdx has LNA states 0..20 at 438.550 MHz";
+an RSP found without `driver=sdrplay` in `sdr.args` is refused for the same reason (it would run on the AGC). The
+"sdrplay gain reduction" log line gives the LNA reduction in dB for the RSPdx.
+
+RSPdx / RSPdx-R2 LNA states at VHF/UHF (dB of LNA gain reduction, SDRplay API 3.15 §5):
+
+| Band | States | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | ... | top |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 60-250 MHz (2 m: 145.230) | 0-26 | 0 | 3 | 6 | 9 | 12 | 15 | 24 | 27 | 30 | 33 | 36 | 3 dB/step | 84 |
+| 250-420 MHz | 0-27 | 0 | 3 | 6 | 9 | 12 | 15 | 18 | 24 | 27 | 30 | 33 | 3 dB/step | 84 |
+| 420-1000 MHz (70 cm: 438.650) | 0-20 | 0 | 7 | 10 | 13 | 16 | 19 | 22 | 25 | 31 | 34 | 37 | 3 dB/step | 67 |
+
+Other models have fewer states at 70 cm and 2 m: RSP1A/1B and RSPduo 0-9, RSP2 0-8 (below 420 MHz) / 0-5 (above),
+RSP1 0-3 (so the default `RFGR = 4` is refused on an RSP1).
+
+Starting points near transmitters: `IFGR = 40` with `RFGR = 4` (UHF: 16 dB) for the 10 mW hotspot a few metres
+away, `RFGR = 6` (VHF: 24 dB) at the repeater site. If `rfwatch_adc_clip_ratio` is above 0, raise `RFGR` first (the
+LNA overloads before the ADC), then `IFGR`. If the floor (`floor_dbfs`) sits well below -60 dBFS with no clipping,
+lower `IFGR` for more SNR. The status `gain_db` for an RSP is what SoapySDR reports, the sum of IFGR and RFGR,
+which is not a gain; read `sdr.gains` instead. Leave `ppm`/`ppm_fine` at 0 until `rfwatch calibrate` has measured
+the RSP.
+
+[`examples/soapy-rspdx.toml`](../examples/soapy-rspdx.toml) (438.650, the home DMR hotspot) and
+[`examples/soapy-rspdx-vhf.toml`](../examples/soapy-rspdx-vhf.toml) (145.230, KD0JWD) carry these settings with
+comments. Both pass `check-config`; neither has run on an RSPdx yet.
+
+RSPduo: single tuner only (`Tuner 1 50 ohm` or `Tuner 2 50 ohm`); dual-tuner mode feeding two channels is out of
+scope (one SDR per instance, FR-1).
 
 ## 9. Calibrate `sdr.ppm` against a known carrier
 
