@@ -146,36 +146,39 @@ impl GroundTruth {
         }
     }
 
-    /// Path-addressed problems (part of `Config::validate`).
+    /// Path-addressed problems of the top-level `[groundtruth]` (part of `Config::validate`).
     #[must_use]
     pub fn problems(&self) -> Vec<Problem> {
+        self.problems_at("groundtruth")
+    }
+
+    /// Problems with paths under `prefix` (`groundtruth`, `channel[1].groundtruth`).
+    #[must_use]
+    pub fn problems_at(&self, prefix: &str) -> Vec<Problem> {
         let mut p = Vec::new();
-        let mut bad = |path: &str, message: String| {
+        let mut bad = |key: &str, message: String| {
             p.push(Problem {
-                path: path.into(),
+                path: format!("{prefix}.{key}"),
                 message,
             });
         };
         if !(250..=30_000).contains(&self.tolerance_ms) {
-            bad("groundtruth.tolerance_ms", "must be 250-30000".into());
+            bad("tolerance_ms", "must be 250-30000".into());
         }
         if self.ca_file.chars().any(char::is_control) {
-            bad(
-                "groundtruth.ca_file",
-                "must not contain control characters".into(),
-            );
+            bad("ca_file", "must not contain control characters".into());
         }
         match self.source {
             GroundTruthSource::None => {}
             GroundTruthSource::FerrospotSse => {
                 if self.url.is_empty() {
                     bad(
-                        "groundtruth.url",
+                        "url",
                         "required when groundtruth.source = \"ferrospot-sse\" (e.g. https://pi5.example.net)"
                             .into(),
                     );
                 } else if let Err(e) = self.stream_url() {
-                    bad("groundtruth.url", format!("'{}': {e}", self.url));
+                    bad("url", format!("'{}': {e}", self.url));
                 }
             }
         }

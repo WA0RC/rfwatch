@@ -1,9 +1,9 @@
 # Several channels per dongle (design)
 
-Status: **runtime phases 1-2 done** (decisions 17 and 28): `[[channel]]` config and plan validation, DSP fan-out
-with a phasor NCO, one DSD-neo per digital channel, per-channel events, learners and metric labels, and
-`scripts/e2e-multich.sh` in CI. Still open: `?channel=` API routes and the UI switcher, overload flags, Pi
-measurements and the real-RF check (section 10). Example: `examples/home-testbed-multichannel.toml`. Tracking: #28.
+Status: **runtime phases 1-3 done** (decisions 17, 28 and 30): `[[channel]]` config and plan validation, DSP fan-out
+with a phasor NCO, one DSD-neo per digital channel, per-channel events, learners and metric labels,
+`scripts/e2e-multich.sh` in CI, `?channel=` on every API route, `/api/v1/channels`, the UI channel switcher and
+ground truth per channel. Still open: overload flags, Pi measurements and the real-RF check (section 10). Example: `examples/home-testbed-multichannel.toml`. Tracking: #28.
 
 **Goal:** one RTL-SDR, one RFWatch instance, several fixed channels inside the dongle's span. The first user is
 the FerroSpot test bed: ferro-pi5 (DMR duplex, TX 438.650 MHz), ferro-2w (YSF simplex, TX 438.750 MHz) and later
@@ -220,6 +220,40 @@ for one or many channels. `docs/data-format.md` gets this table and a migration 
 
 ## 6. API and UI
 
+**Implemented** (decision 30) with two changes to the design below: without `?channel=` every route answers for
+the **first** channel (not a merge), so a single-channel client never sees a different shape, and `heard`,
+`history` and `events` take `channel=*` for the merged view; an unknown channel is a **400** with `{"error"}` like
+every other bad parameter (the query API's convention, decision 20), not a 404. The overview row of channel cards
+is not built yet: the switcher shows each channel's state, and the focused channel drives every card. Fields:
+[data-format.md](data-format.md#channels-channel), UI: [ux.md](ux.md).
+
+Ground truth per channel: a channel declares its own `[channel.groundtruth]` (any `[groundtruth]` key), or, in a
+single `[channel]` config only, inherits the top-level `[groundtruth]` (setting both is an error). A `[[channel]]`
+list with a top-level `source` is an error: one FerroSpot stream describes one hotspot, and pinning it to "the first
+channel" would silently move its reports when the list is reordered. Each feed gets its own client and correlator;
+`gt_*` events and `rfwatch_groundtruth_*` series carry that channel's `channel` label.
+
+```toml
+[[channel]]
+name = "ferro-pi5"
+freq_hz = 438_650_000
+mode = "dmr"
+[channel.groundtruth]
+source = "ferrospot-sse"
+url = "https://pi5.ferro.example"
+
+[[channel]]
+name = "ferro-2w"
+freq_hz = 438_750_000
+mode = "ysf"
+[channel.groundtruth]
+source = "ferrospot-sse"
+url = "https://2w.ferro.example"
+tolerance_ms = 2000
+```
+
+Original design:
+
 - `GET /api/v1/channels` (new): names, frequencies, modes, offsets.
 - `?channel=<name>` on `/api/v1/status`, `/heard`, `/events` (SSE) and `/signal`. With it, the response has
   today's shape for that channel. Without it: `heard` and `events` merge all channels (rows carry `channel`),
@@ -268,7 +302,8 @@ Tests:
 - Config: both shapes, every plan rule with its path, env overrides, port allocation.
 - Pipeline/monitor: per-channel events, decode matching per channel, learners per channel.
 - E2E: `scripts/e2e-multich.sh`: three channels via `synth --channel`, replay, per-channel event counts and CFO.
-- API/UI: `?channel=` on every route, merged defaults, 404 on unknown, switcher tests.
+- API/UI: `?channel=` on every route, first-channel defaults (`*` merges heard/history/events), 400 on unknown,
+  SSE filter, single-channel backward compatibility, switcher tests (done, decision 30).
 - Performance: section 3 on Pi 5, Pi 4, Wyse 5070.
 - Real RF: FerroSpot bed after the maintainer approves the frequency change (ferro-pi5 TX 438.650, ferro-2w TX
   438.750), dongle 00001090 or 00000978 on ferro-pi5.
@@ -283,7 +318,8 @@ Tests:
 - [x] Decoder supervisor per digital channel; port allocation
 - [x] Monitor: per-channel state, learners, history; `channel` on events; `stats` reshaped
 - [x] Exporters: `channel` label, `rfwatch_channel_info`, docs/data-format.md table and migration note
-- [ ] API `?channel=`, `/api/v1/channels`; UI overview and switcher (today: first channel, plus `status.channels`)
+- [x] API `?channel=`, `/api/v1/channels`; UI switcher; ground truth per channel (decision 30)
+- [ ] UI overview row of channel cards (section 6; the switcher covers two or three channels)
 - [x] `scripts/e2e-multich.sh` in CI
 - [ ] Measure CPU (Pi 5, Pi 4, Wyse); shared front end only if over budget (toolbox x86 measured, section 3)
 - [ ] Overload: `clipped` flag per transmission, desense detection

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/preact";
 import { App, PAGE_NAMES } from "./App";
 import type { Status } from "./api";
-import { instances } from "./fixtures/real-rf";
+import { instances, lookup } from "./fixtures/real-rf";
 
 const status: Status = {
   station: "ferro-pi5",
@@ -51,6 +51,10 @@ const status: Status = {
 };
 
 class FakeEventSource {
+  static urls: string[] = [];
+  constructor(url: string) {
+    FakeEventSource.urls.push(url);
+  }
   onopen: (() => void) | null = null;
   onerror: (() => void) | null = null;
   addEventListener() {}
@@ -97,6 +101,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  FakeEventSource.urls = [];
+  window.history.replaceState(null, "", "/");
 });
 
 describe("App", () => {
@@ -145,6 +151,15 @@ describe("App with the recorded test-bed fixture", () => {
     );
   });
 
+  it("hides the channel switcher on a single-channel monitor and sends no channel parameter", async () => {
+    render(<App />);
+    await waitFor(() => expect(screen.getAllByText("3131177").length).toBeGreaterThan(0));
+    expect(screen.queryByRole("navigation", { name: "Channels" })).toBeNull();
+    const urls = (fetch as unknown as { mock: { calls: string[][] } }).mock.calls.map((c) => c[0]);
+    expect(urls.some((u) => u.includes("channel="))).toBe(false);
+    expect(FakeEventSource.urls).toEqual(["/api/v1/events"]);
+  });
+
   it("shows decoded calls, the beacon, both ID cards with the CW decode, and the tuner", async () => {
     render(<App />);
     await waitFor(() => expect(screen.getAllByText("3131177").length).toBeGreaterThan(0));
@@ -155,5 +170,94 @@ describe("App with the recorded test-bed fixture", () => {
     expect(screen.getByText("R828D")).toBeTruthy();
     expect(screen.getByText("29.7 dB (set 30 dB)")).toBeTruthy();
     expect(screen.getByText("Last 10 transmissions")).toBeTruthy();
+  });
+});
+
+describe("App on a multi-channel monitor", () => {
+  const fetched = () => (fetch as unknown as { mock: { calls: string[][] } }).mock.calls.map((c) => c[0]);
+  beforeEach(() => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        const body = lookup(instances.bed, url);
+        return { ok: body !== undefined && body !== null, status: body === null ? 400 : 200, json: async () => body };
+      }),
+    );
+  });
+
+  const switcher = async () => {
+    const nav = await screen.findByRole("navigation", { name: "Channels" });
+    return { nav, links: within(nav).getAllByRole("link") };
+  };
+
+  it("lists every channel with its state in words; the first is shown by default", async () => {
+    render(<App />);
+    const { links } = await switcher();
+    expect(links.map((l) => l.querySelector(".chan-name")?.textContent)).toEqual(["ferro-pi5", "ferro-2w", "m17-a"]);
+    expect(links[0].getAttribute("aria-current")).toBe("true");
+    expect(links[1].getAttribute("aria-current")).toBeNull();
+    // State is text next to a decorative glyph, not colour alone.
+    expect(links[1].textContent).toContain("On air");
+    expect(links[0].textContent).toContain("Idle");
+    expect(links[1].querySelector(".chan-state [aria-hidden=true]")?.textContent).toBe("●");
+    expect(links[0].textContent).toContain("(shown)");
+    // Real links: keyboard-focusable and URL-addressable.
+    expect(links[1].getAttribute("href")).toBe("?channel=ferro-2w");
+    expect(links[0].getAttribute("href")).toBe("?");
+    await waitFor(() => expect(screen.getAllByText("3131177").length).toBeGreaterThan(0));
+    expect(fetched().some((u) => u.includes("channel="))).toBe(false);
+  });
+
+  it("switches every card to the chosen channel and puts it in the URL", async () => {
+    render(<App />);
+    const { links } = await switcher();
+    await waitFor(() => expect(screen.getAllByText("3131177").length).toBeGreaterThan(0));
+    fireEvent.click(links[1]);
+    expect(window.location.search).toBe("?channel=ferro-2w");
+    await waitFor(() => expect(screen.getAllByText("W0CES").length).toBeGreaterThan(0));
+    // Status bar, on-air card, last heard, ID cards and receiver all follow.
+    expect(screen.getByText(/ferro-2w · 438\.7500 MHz · YSF/)).toBeTruthy();
+    expect(screen.queryByText("3131177")).toBeNull();
+    expect(screen.queryByRole("region", { name: "DMR beacon" })).toBeNull();
+    for (const path of ["status", "heard", "ids", "rf", "signal"]) {
+      expect(fetched().some((u) => u.startsWith(`/api/v1/${path}`) && u.includes("channel=ferro-2w"))).toBe(true);
+    }
+    expect(FakeEventSource.urls.at(-1)).toBe("/api/v1/events?channel=ferro-2w");
+    await waitFor(() => expect(screen.getByText("Last 3 transmissions")).toBeTruthy());
+    const nav = screen.getByRole("navigation", { name: "Channels" });
+    expect(within(nav).getAllByRole("link")[1].getAttribute("aria-current")).toBe("true");
+    // Back to the first channel: the parameter goes away again.
+    fireEvent.click(within(nav).getAllByRole("link")[0]);
+    expect(window.location.search).toBe("");
+    await waitFor(() => expect(screen.getAllByText("3131177").length).toBeGreaterThan(0));
+  });
+
+  it("opens the channel named in the URL, and follows back/forward", async () => {
+    window.history.replaceState(null, "", "/?channel=m17-a");
+    render(<App />);
+    await waitFor(() => expect(screen.getByText(/m17-a · 438\.7000 MHz · M17/)).toBeTruthy());
+    const { links } = await switcher();
+    expect(links[2].getAttribute("aria-current")).toBe("true");
+    expect(fetched().filter((u) => u.startsWith("/api/v1/status"))).toEqual(["/api/v1/status?channel=m17-a"]);
+    await waitFor(() => expect(screen.getAllByText("Nothing heard yet.").length).toBe(2));
+    window.history.pushState(null, "", "/?channel=ferro-2w");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    await waitFor(() => expect(screen.getAllByText("W0CES").length).toBeGreaterThan(0));
+  });
+
+  it("falls back to the first channel for an unknown name in the URL", async () => {
+    window.history.replaceState(null, "", "/?channel=nope");
+    render(<App />);
+    const { links } = await switcher();
+    expect(links[0].getAttribute("aria-current")).toBe("true");
+    await waitFor(() => expect(screen.getAllByText("3131177").length).toBeGreaterThan(0));
+    expect(fetched().some((u) => u.includes("channel=nope"))).toBe(false);
+  });
+
+  it("leaves new-tab clicks to the browser", async () => {
+    render(<App />);
+    const { links } = await switcher();
+    fireEvent.click(links[1], { ctrlKey: true });
+    expect(window.location.search).toBe("");
   });
 });

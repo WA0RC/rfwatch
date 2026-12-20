@@ -441,6 +441,11 @@ pub struct Channel {
     /// Per-channel `[id]` keys (`[channel.id]`); unset keys come from `[id]`.
     #[serde(skip_serializing_if = "IdOverride::is_empty")]
     pub id: IdOverride,
+    /// `[channel.groundtruth]`: this channel's own ground-truth feed (a full
+    /// `[groundtruth]` table). A single `[channel]` may instead use the top-level
+    /// `[groundtruth]`; a `[[channel]]` list must use this (decision 30).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub groundtruth: Option<GroundTruth>,
 }
 
 impl Default for Channel {
@@ -457,6 +462,7 @@ impl Default for Channel {
             decoder_pcm_port: None,
             decoder_api_port: None,
             id: IdOverride::default(),
+            groundtruth: None,
         }
     }
 }
@@ -746,6 +752,21 @@ impl Config {
             .to_ascii_uppercase()
     }
 
+    /// The ground-truth feed of channel `i`, if it has one: its own
+    /// `[channel.groundtruth]`, or for a single `[channel]` the top-level
+    /// `[groundtruth]`. A `[[channel]]` list never inherits the top-level table
+    /// (validation rejects a source there), so reordering the list can't move a
+    /// station's reports onto another channel.
+    #[must_use]
+    pub fn channel_groundtruth(&self, i: usize) -> Option<&GroundTruth> {
+        let own = self.channels.get(i)?.groundtruth.as_ref();
+        if let Some(g) = own.filter(|g| g.source != GroundTruthSource::None) {
+            return Some(g);
+        }
+        (!self.channel_list && i == 0 && self.groundtruth.source != GroundTruthSource::None)
+            .then_some(&self.groundtruth)
+    }
+
     /// Channel `i` runs a DSD-neo child.
     #[must_use]
     pub fn decoder_on(&self, i: usize) -> bool {
@@ -1017,6 +1038,33 @@ impl Config {
             bad("web.query_history", "must be 100-200000".into());
         }
         p.extend(self.groundtruth.problems());
+        p.extend(self.groundtruth_channel_problems());
+        p
+    }
+
+    /// `[channel.groundtruth]` tables and where the top-level `[groundtruth]` may be used.
+    fn groundtruth_channel_problems(&self) -> Vec<Problem> {
+        let mut p = Vec::new();
+        let top_on = self.groundtruth.source != GroundTruthSource::None;
+        if self.channel_list && top_on {
+            p.push(Problem {
+                path: "groundtruth.source".into(),
+                message: "with a [[channel]] list, set ground truth per channel in [channel.groundtruth] \
+                          (one station's reports describe one channel)"
+                    .into(),
+            });
+        }
+        for (i, c) in self.channels.iter().enumerate() {
+            let Some(g) = &c.groundtruth else { continue };
+            let path = format!("{}.groundtruth", self.channel_path(i));
+            p.extend(g.problems_at(&path));
+            if !self.channel_list && top_on && g.source != GroundTruthSource::None {
+                p.push(Problem {
+                    path: format!("{path}.source"),
+                    message: "set either [groundtruth] or [channel.groundtruth], not both".into(),
+                });
+            }
+        }
         p
     }
 
@@ -1992,5 +2040,64 @@ decoder = false
             e.to_string().contains("RFWATCH_CHANNEL_<NAME>_<KEY>"),
             "{e}"
         );
+    }
+    #[test]
+    fn groundtruth_per_channel_or_inherited_by_a_single_channel() {
+        let gt = "source = \"ferrospot-sse\"\nurl = \"https://pi5.example\"\n";
+        // Single [channel]: the top-level table applies to it, as before.
+        let one = format!(
+            "[station]\nname = \"ferro-pi5\"\n[channel]\nfreq_hz = 438_650_000\n[groundtruth]\n{gt}"
+        );
+        let c = Config::from_parts(&one, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            c.channel_groundtruth(0).map(|g| g.url.as_str()),
+            Some("https://pi5.example")
+        );
+        // ... or its own [channel.groundtruth].
+        let own = format!(
+            "[station]\nname = \"ferro-pi5\"\n[channel]\nfreq_hz = 438_650_000\n[channel.groundtruth]\n{gt}"
+        );
+        let c = Config::from_parts(&own, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            c.channel_groundtruth(0).map(|g| g.url.as_str()),
+            Some("https://pi5.example")
+        );
+        // Not both.
+        let both = format!("{one}[channel.groundtruth]\n{gt}");
+        let e = Config::from_parts(&both, &BTreeMap::new())
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("channel.groundtruth.source: set either"), "{e}");
+        // No ground truth: none.
+        let off =
+            Config::from_parts("[channel]\nfreq_hz = 438_650_000\n", &BTreeMap::new()).unwrap();
+        assert!(off.channel_groundtruth(0).is_none());
+
+        // A list: per channel only, validated under the channel's path.
+        let list = format!(
+            "[sdr]\ncenter_hz = 438_550_000\nsample_rate = 2_400_000\n\
+             [[channel]]\nname = \"a\"\nfreq_hz = 438_650_000\n\
+             [[channel]]\nname = \"b\"\nfreq_hz = 438_750_000\n[channel.groundtruth]\n{gt}tolerance_ms = 2000\n"
+        );
+        let c = Config::from_parts(&list, &BTreeMap::new()).unwrap();
+        assert!(c.channel_groundtruth(0).is_none());
+        assert_eq!(c.channel_groundtruth(1).map(|g| g.tolerance_ms), Some(2000));
+        let e = Config::from_parts(&format!("{list}[groundtruth]\n{gt}"), &BTreeMap::new())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("groundtruth.source: with a [[channel]] list"),
+            "{e}"
+        );
+        let e = Config::from_parts(
+            &list.replace("https://pi5.example", "pi5"),
+            &BTreeMap::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("channel[1].groundtruth.url"), "{e}");
+        // A top-level table without a source stays allowed with a list.
+        let ok = format!("{list}[groundtruth]\ntolerance_ms = 1000\n");
+        assert!(Config::from_parts(&ok, &BTreeMap::new()).is_ok());
     }
 }

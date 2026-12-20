@@ -47,8 +47,34 @@ export interface Decoded {
   cc?: number;
 }
 
+/** One entry of `/api/v1/channels` and of `status.channels`. */
+export interface ChannelSummary {
+  name: string;
+  freq_hz: number;
+  offset_hz: number;
+  mode: string;
+  /** `on_air` during a carrier, `idle`, or `sdr_down` while the stream is down. */
+  state?: "on_air" | "idle" | "sdr_down";
+  carrier: boolean;
+  decoder: { enabled: boolean; up: boolean };
+  last_heard: string | null;
+  last_heard_ago_s: number | null;
+  groundtruth?: { up: boolean; matched: number; missing: number; unexpected: number } | null;
+}
+
+/** `/api/v1/channels`. */
+export interface ChannelsResponse {
+  station: string;
+  default: string;
+  channels: ChannelSummary[];
+}
+
 export interface Status {
   station: string;
+  /** The channel this snapshot is about (servers from #48 on). */
+  channel?: string;
+  /** Every channel's summary (servers from #48 on). */
+  channels?: ChannelSummary[];
   site: string;
   mode: string;
   freq_hz: number;
@@ -124,6 +150,7 @@ export interface CwDecode {
 
 export interface IdsResponse {
   station: string;
+  channel?: string;
   callsign: string;
   now: string;
   ids: Record<string, IdSummary>;
@@ -156,6 +183,12 @@ export interface HeardPage {
   offset: number;
   limit: number;
   rows: RfEvent[];
+}
+
+/** `path` with `?channel=` (or `&channel=`) appended; unchanged when `channel` is null. */
+export function withChannel(path: string, channel: string | null): string {
+  if (channel === null) return path;
+  return `${path}${path.includes("?") ? "&" : "?"}channel=${encodeURIComponent(channel)}`;
 }
 
 export async function fetchJson<T>(url: string): Promise<T> {

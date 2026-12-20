@@ -2,7 +2,8 @@
 # Capture the web UI at desktop (1280x800, dark and light) and phone (390x844, all three swipe pages) size into
 # img/screenshots/. Two data sources, neither needs a radio:
 #   scripts/screenshots.sh --fixture   recorded test-bed API responses (web/src/fixtures/real-rf.ts): decoded DMR
-#                                      and YSF calls, DMR beacons, CW decode, tuner and gain. No image needed.
+#                                      and YSF calls, DMR beacons, CW decode, tuner and gain, and the same two
+#                                      hotspots on one multi-channel monitor (channel switcher). No image needed.
 #   scripts/screenshots.sh <image>     a running image fed a synthetic recording (`rfwatch synth`; no decoder, so
 #                                      only carriers and CW IDs).
 # Playwright runs as the calling user (rootless podman: --userns=keep-id) without --shm-size, which fails where the
@@ -19,7 +20,7 @@ node_img=${NODE_IMAGE:-docker.io/library/node:26.15.0-trixie-slim}
 name=rfwatch-shots-$$
 out="$PWD/img/screenshots"
 mkdir -p "$out"
-cleanup() { "$engine" rm -f "$name" "$name-ysf" >/dev/null 2>&1 || true; }
+cleanup() { "$engine" rm -f "$name" "$name-ysf" "$name-bed" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
 wait_up() {
@@ -32,18 +33,21 @@ if [ "$src" = --fixture ]; then
   # Build the UI (node_modules in a volume: the Unraid share loses files under npm), then serve it with the fixture.
   "$engine" run --rm -v "$PWD:/src:Z" -v "${NODE_MODULES_VOLUME:-rfwatch-node-modules}:/src/web/node_modules" \
     -w /src/web "$node_img" sh -c 'npm ci --no-fund --no-audit >/dev/null && npm run build >/dev/null'
-  for inst in dmr ysf; do
+  for inst in dmr ysf bed; do
     p=$port
     n=$name
     if [ "$inst" = ysf ]; then
       p=$((port + 1))
       n=$name-ysf
+    elif [ "$inst" = bed ]; then
+      p=$((port + 2))
+      n=$name-bed
     fi
     "$engine" run -d --name "$n" --network host -v "$PWD:/src:ro,Z" -w /src "$node_img" \
       node scripts/fixture-server.mts "$p" "$inst" >/dev/null
     wait_up "$p"
   done
-  urls="http://127.0.0.1:$port/ http://127.0.0.1:$((port + 1))/"
+  urls="http://127.0.0.1:$port/ http://127.0.0.1:$((port + 1))/ http://127.0.0.1:$((port + 2))/"
   data="recorded test-bed API responses (\`web/src/fixtures/real-rf.ts\`, served by \`scripts/fixture-server.mts\`)"
   what="fixture"
 else
@@ -89,6 +93,12 @@ cat > "$out/README.md" <<'EOF'
 | Phone: overview | Phone: last heard (DMR) | Phone: receiver | Phone: last heard (YSF) |
 |---|---|---|---|
 | ![Phone, overview](dashboard-mobile.png) | ![Phone, last heard](dashboard-mobile-heard.png) | ![Phone, receiver](dashboard-mobile-receiver.png) | ![Phone, YSF](dashboard-mobile-heard-ysf.png) |
+
+Several channels on one dongle (`?channel=ferro-2w` selected; the switcher only appears with more than one channel):
+
+| Desktop, dark | Desktop, light | Phone: overview | Phone: last heard |
+|---|---|---|---|
+| ![Multi-channel desktop, dark](dashboard-desktop-multichannel.png) | ![Multi-channel desktop, light](dashboard-desktop-multichannel-light.png) | ![Multi-channel phone](dashboard-mobile-multichannel.png) | ![Multi-channel phone, last heard](dashboard-mobile-multichannel-heard.png) |
 
 Regenerate with `ENGINE=podman scripts/screenshots.sh --fixture` (recorded test-bed data) or
 `scripts/screenshots.sh <image>` (synthetic recording); see CAPTURED.md for when and from what.

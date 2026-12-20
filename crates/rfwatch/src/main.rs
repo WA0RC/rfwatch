@@ -467,13 +467,27 @@ async fn run(cfg: Config, exit_at_eof: bool) -> anyhow::Result<()> {
         ));
     }
 
-    let (gt_tx, mut gt_rx) = mpsc::channel::<groundtruth::GtMsg>(256);
-    let mut gt_open = cfg.groundtruth.source != rfwatch_config::GroundTruthSource::None;
-    if gt_open {
-        tokio::spawn(groundtruth::client::run(cfg.groundtruth.clone(), gt_tx));
-    } else {
-        drop(gt_tx);
+    // One ground-truth stream per channel that has a feed (decision 30); messages
+    // reach the monitor tagged with the channel index.
+    let (gt_tx, mut gt_rx) = mpsc::channel::<(usize, groundtruth::GtMsg)>(256);
+    let mut gt_open = false;
+    for i in 0..cfg.channels.len() {
+        let Some(g) = cfg.channel_groundtruth(i) else {
+            continue;
+        };
+        gt_open = true;
+        let (tx, mut rx) = mpsc::channel::<groundtruth::GtMsg>(256);
+        tokio::spawn(groundtruth::client::run(g.clone(), tx));
+        let fwd = gt_tx.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                if fwd.send((i, msg)).await.is_err() {
+                    break;
+                }
+            }
+        });
     }
+    drop(gt_tx);
 
     let app = web::App::new(
         Arc::clone(&monitor),
@@ -536,7 +550,7 @@ async fn run(cfg: Config, exit_at_eof: bool) -> anyhow::Result<()> {
             }
             msg = gt_rx.recv(), if gt_open => {
                 match msg {
-                    Some(msg) => lock()?.on_groundtruth(msg, now_unix()),
+                    Some((ch, msg)) => lock()?.on_groundtruth(ch, msg, now_unix()),
                     None => gt_open = false,
                 }
             }

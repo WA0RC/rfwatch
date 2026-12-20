@@ -138,25 +138,31 @@ decisions 17 and 28).
   either source overlaps is `gt_unexpected` (only if the stream was up since before it; `cw_id` and `beacon` are
   exempt, since FerroSpot reports neither). Snapshots open windows for active calls and close known ones, but
   ended calls in them are not judged (they may predate RFWatch). Windows without an end are dropped after 15 min.
-  With several channels, the correlator sees the first channel only (one FerroSpot station per stream).
+  One correlator per channel with a feed (decision 30): a channel's `[channel.groundtruth]`, or for a single
+  `[channel]` the top-level `[groundtruth]` (a `[[channel]]` list rejects a top-level source, so reordering the list
+  can't move one station's reports onto another channel). Each gets its own stream client; a correlator only sees
+  its channel's carriers and decodes, and its `gt_*` events and metrics carry that `channel`.
 
 ## HTTP API (read-only)
 
 | Route | Content |
 |---|---|
-| `GET /api/v1/status` | Snapshot (see `Monitor::status`) of the first channel, plus `channel` and `channels` (one summary per channel: name, frequency, offset, mode, carrier, floor, power, CFO, decoder, last heard, transmissions, airtime); `groundtruth` is `null` when off. `?channel=` routes are not there yet (#28) |
-| `GET /api/v1/heard?offset=&limit=` | Last-heard rows (rf_end/call events), newest first, limit ≤ 500 |
-| `GET /api/v1/signal` | Channel power and noise floor, 1 s samples, last 5 minutes (sparkline) |
-| `GET /api/v1/history?since=&until=&kind=&min_dur_s=&after=&limit=` | Kept events (`rf_end`, `cw_id`, `call`, `id_overdue`, `id_ok`, `gt_missing`, `gt_unexpected`), oldest first, cursor pages; `oldest` and `truncated` report retention. Ring of `web.query_history` events (default 20 000, ≥ 24 h of a busy hotspot), memory only. Limit 1-5000, default 500 |
-| `GET /api/v1/ids` | Per ID kind (`cw`, `beacon`): last, count, period (in force / learned / configured), next expected, overdue; for CW the last decode (text, wpm, pitch, match) |
-| `GET /api/v1/rf?n=&kind=` | Last, median and p95 of `cfo_hz`, `rssi_dbfs` and `snr_db` over the last `n` transmissions (1-500, default 20), plus the configured `ppm` |
-| `GET /api/v1/events` | SSE: `status` immediately and every second; `event` for each event; max 16 subscribers |
+| `GET /api/v1/channels` | Every channel in config order: name, frequency, offset, mode, `state` (`on_air` / `idle` / `sdr_down`), decoder, last heard, counters, ground-truth counts; plus `default` (the first channel) |
+| `GET /api/v1/status?channel=` | Snapshot (see `Monitor::status_for`) of one channel: its frequency, mode, on air, IDs, counters, decoder, `groundtruth` (`null` without a feed) and its readings in `sdr`; the rest of `sdr` is the stream's. Plus `channel` and `channels` (every channel's summary, as in `/channels`) |
+| `GET /api/v1/heard?offset=&limit=&channel=` | Last-heard rows (rf_end/call events) of one channel or `*` (all), newest first, limit ≤ 500 |
+| `GET /api/v1/signal?channel=` | One channel's power and noise floor, 1 s samples, last 5 minutes (sparkline) |
+| `GET /api/v1/history?since=&until=&kind=&min_dur_s=&after=&limit=&channel=` | Kept events (`rf_end`, `cw_id`, `call`, `id_overdue`, `id_ok`, `gt_missing`, `gt_unexpected`) of one channel or `*`, oldest first, cursor pages (`seq` is global); `oldest` and `truncated` report retention. Ring of `web.query_history` events across all channels (default 20 000, ≥ 24 h of a busy hotspot), memory only. Limit 1-5000, default 500 |
+| `GET /api/v1/ids?channel=` | Per ID kind (`cw`, `beacon`) of one channel: last, count, period (in force / learned / configured), next expected, overdue; for CW the last decode (text, wpm, pitch, match) |
+| `GET /api/v1/rf?n=&kind=&channel=` | Last, median and p95 of `cfo_hz`, `rssi_dbfs` and `snr_db` over one channel's last `n` transmissions (1-500, default 20), plus the configured `ppm` |
+| `GET /api/v1/events?channel=` | SSE: `status` of the channel immediately and every second; `event` for each of its events (`*`: every channel's events, the first channel's status); max 16 subscribers |
 | `GET /metrics` | Prometheus text (`export.prometheus`) |
 | `GET /healthz` | `ok` |
 | anything else | Embedded web UI (SPA fallback to `index.html`) |
 
-Query parameters are validated: a bad or unknown parameter is HTTP 400 with `{"error": "..."}`. Field docs for the
-query endpoints are in [data-format.md](data-format.md#query-api).
+`?channel=` takes a configured channel name; without it every route answers for the first channel, so single-channel
+clients see no change (decision 30). `channel=*` is accepted by `heard`, `history` and `events` only. An unknown
+channel, like any bad parameter, is HTTP 400 with `{"error": "..."}`; `history` and `rf` also reject unknown
+parameters. Field docs for the query endpoints are in [data-format.md](data-format.md#query-api).
 
 ## Processes and supervision
 
