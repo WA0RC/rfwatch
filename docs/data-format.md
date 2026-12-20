@@ -34,6 +34,7 @@ Labels on every series: `station`, `site` (OTLP: resource attributes). Counters 
 | `rfwatch_sdr_up` | gauge | | 1 while IQ arrives |
 | `rfwatch_decoder_up` | gauge | | 1 while DSD-neo runs and its API is connected |
 | `rfwatch_carrier_active` | gauge | | 1 during a carrier |
+| `rfwatch_carrier_duration_seconds` | gauge | | seconds the current carrier has been on, 0 when idle (stuck-carrier alerts fire during the TX) |
 | `rfwatch_noise_floor_dbfs` | gauge | | channel noise floor |
 | `rfwatch_channel_power_dbfs` | gauge | | channel power, last 10 ms |
 | `rfwatch_cfo_hz` | gauge | | frequency offset of the current carrier |
@@ -47,6 +48,76 @@ Labels on every series: `station`, `site` (OTLP: resource attributes). Counters 
 | `rfwatch_id_period_seconds` | gauge | `id_kind` | period in force |
 | `rfwatch_id_last_timestamp_seconds` | gauge | `id_kind` | last ID |
 | `rfwatch_id_expected_next_timestamp_seconds` | gauge | `id_kind` | next ID due |
+
+## Query API
+
+Read-only JSON for checks that start after the fact (e.g. FerroSpot's test bed: "was the ID heard since the image
+update?", "any carrier over 180 s with no decoded call?"). Times in requests are RFC 3339 (`2026-12-19T20:00:00Z`,
+`2026-12-19T14:00:00-06:00`) or Unix seconds (`1798200000.5`); times in responses are RFC 3339 UTC. A bad or unknown
+parameter returns HTTP 400 with `{"error": "..."}`.
+
+### `GET /api/v1/history`
+
+The events above, kept in memory: `rf_end`, `cw_id`, `call`, `id_overdue`, `id_ok` (not `rf_start` or `stats`). The
+ring holds `web.query_history` events (default 20 000, 100-200 000; about 1 KB each), so retention depends on traffic.
+Nothing survives a restart.
+
+| Parameter | Meaning |
+|---|---|
+| `since` | events with `ts >= since` |
+| `until` | events with `ts < until` (must not be before `since`) |
+| `kind` | comma list of `call`, `cw_id`, `beacon`, `carrier`, `id`. `rf_end` matches its `kind`; the `cw_id` and `call` events match their own name; `id_overdue` / `id_ok` match `id` |
+| `min_dur_s` | only events with `dur >= min_dur_s` (`rf_end`, `cw_id`) |
+| `after` | cursor: events with `seq > after`; pass the previous page's `next` |
+| `limit` | rows per page, 1-5000, default 500 |
+
+`ts` of an `rf_end` is the end of the transmission (its `start` is a field). Rows are in arrival order, which is time
+order except that an `rf_end` can follow the `cw_id` decoded on it.
+
+| Field | Meaning |
+|---|---|
+| `rows` | matching events, oldest first: the event object as on stdout plus `seq` |
+| `count` | rows in this page |
+| `next` | `seq` to pass as `after` for the next page; `null` when this is the last page |
+| `oldest` | `ts` of the oldest event still kept (`null` if none) |
+| `oldest_seq` | its `seq` |
+| `retained`, `capacity` | events kept now, ring size |
+| `dropped` | events evicted since start |
+| `truncated` | `true` when events were evicted and the window reaches before `oldest` (no `since`, or `since < oldest`), or the cursor's next event was evicted. The answer is then incomplete |
+| `now` | server time |
+
+Unidentified carriers since T: `?since=T&kind=carrier&min_dur_s=180`.
+
+### `GET /api/v1/ids`
+
+`{station, callsign, now, ids: {cw: {...}, beacon: {...}}}`. Both kinds are always present.
+
+| Field | Meaning |
+|---|---|
+| `enabled` | the kind is detected on this channel (`id.cw`; `id.beacon` on DMR) |
+| `count` | IDs heard since start (CW: matched only) |
+| `last`, `last_ago_s` | last ID |
+| `period_s` | period in force (configured, else learned) |
+| `learned_period_s` | learned period, also when a configured one is in force |
+| `configured_period_s` | `id.expected_interval_s`, `null` when 0 (learn) |
+| `id_mode` | `learning` / `periodic` / `activity_triggered` / `configured` (as `mode` in `/status`) |
+| `confidence` | 0-1 |
+| `expected_next`, `expected_in_s` | next ID due (`null` when none is due) |
+| `tolerance_s` | allowed lateness from the spread of gaps |
+| `overdue`, `late_s` | as `rfwatch_id_overdue`; seconds past `expected_next + tolerance` |
+| `last_decode` (`cw` only) | last plausible CW decode, matched or not: `ts`, `text`, `wpm`, `pitch_hz`, `match`; `null` if none |
+
+### `GET /api/v1/rf`
+
+Rolling summary of finished transmissions (the last 500 are kept). Parameters: `n` (1-500, default 20) and `kind`
+(as for history, without `id`).
+
+| Field | Meaning |
+|---|---|
+| `freq_hz`, `ppm` | channel frequency and configured `sdr.ppm` correction |
+| `n`, `count` | requested and used transmissions |
+| `first`, `last` | end time of the oldest and newest used |
+| `cfo_hz`, `rssi_dbfs`, `snr_db` | each `{count, last, median, p95}` (nearest-rank p95 of the signed value, 0.1 rounding). `cfo_hz.count` can be lower when no offset was measured |
 
 ## Query examples
 
@@ -65,4 +136,6 @@ rfwatch_carrier_active{station="WA0RC-B"} == 0
 max by (station, id_kind) (rfwatch_id_overdue) == 1 and on (station) rfwatch_sdr_up == 1
 # Time until the next ID
 rfwatch_id_expected_next_timestamp_seconds - time()
+# Carrier stuck on (fires during the TX)
+rfwatch_carrier_duration_seconds > 180
 ```

@@ -5,6 +5,7 @@ mod event;
 mod export;
 mod monitor;
 mod pipeline;
+mod query;
 mod source;
 mod timefmt;
 mod web;
