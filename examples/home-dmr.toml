@@ -1,6 +1,7 @@
 # Home test bed: ferro-pi5, MMDVM duplex DMR hotspot (BrandMeister).
-# The hotspot transmits on 433.650 MHz (base-station framing, CC1), sends a
-# CW ID every 10 min and a DMR roaming beacon every 600 s.
+# The hotspot transmits on 438.650 MHz (base-station framing, CC1) and receives
+# on 433.650 MHz; RFWatch listens to the TX side. It sends a CW ID every 10 min
+# and a DMR roaming beacon every 600 s.
 
 [station]
 name = "ferro-pi5"
@@ -8,13 +9,13 @@ site = "home"
 callsign = "NZ0P"
 
 [sdr]
-device = "RFW-A"            # serial written with `rtl_eeprom -s RFW-A`
-center_hz = 433_550_000     # 100 kHz below the channel
+device = "00001090"         # dongle serial (`rtl_test` lists them; set one with `rtl_eeprom -s`)
+center_hz = 438_550_000     # 100 kHz below the channel
 gain_db = 0.0               # 10 mW a few metres away: start at minimum gain
 ppm = 0
 
 [channel]
-freq_hz = 433_650_000
+freq_hz = 438_650_000
 mode = "dmr"
 
 [id]
