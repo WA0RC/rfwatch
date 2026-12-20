@@ -45,12 +45,15 @@ configured name; single `[channel]` configs: `station.name`). Counters end in `_
 | `rfwatch_sdr_up` | gauge | | 1 while IQ arrives |
 | `rfwatch_channel_info` | gauge | `channel`, `freq_hz`, `mode` | 1 per configured channel |
 | `rfwatch_decoder_up` | gauge | `channel` | 1 while that channel's DSD-neo runs and its API is connected; only on channels that run a decoder (digital mode, decoder on) |
+| `rfwatch_decoder_enabled` | gauge | `channel` | 1 on a channel that runs a decoder (digital mode and decoder on), 0 otherwise; on every channel, fixed by the config. Join on it (`on (station, site, channel)`) to tell "decoder down" from "no decoder here" (issue #44, decision 31) |
 | `rfwatch_carrier_active` | gauge | `channel` | 1 during a carrier |
 | `rfwatch_carrier_duration_seconds` | gauge | `channel` | seconds the current carrier has been on, 0 when idle (stuck-carrier alerts fire during the TX) |
 | `rfwatch_noise_floor_dbfs` | gauge | `channel` | channel noise floor |
 | `rfwatch_channel_power_dbfs` | gauge | `channel` | channel power, last 10 ms |
 | `rfwatch_cfo_hz` | gauge | `channel` | frequency offset of the current carrier |
-| `rfwatch_adc_clip_ratio` | gauge | | share of ADC samples at the rails (overload): clipped I/Q components / (2 × samples); per-format thresholds in [architecture](architecture.md#data-flow-details). Per stream: all channels share the ADC |
+| `rfwatch_adc_clip_ratio` | gauge | | share of ADC samples at the rails (overload): clipped I/Q components / (2 × samples); per-format thresholds in [architecture](architecture.md#data-flow-details). Per stream: all channels share the ADC. Cumulative since the stream started (each SDR (re)connect), so it reacts slowly; alert and graph on the counters below |
+| `rfwatch_adc_samples_total` | counter | | complex IQ samples received from the ADC, since RFWatch started (survives SDR reconnects). Per stream, present from start-up (0 before the first sample) |
+| `rfwatch_adc_clipped_total` | counter | | I/Q components received at the rails (up to two per sample), same thresholds and scope as `rfwatch_adc_clip_ratio`. Clipped share over a window: `rate(rfwatch_adc_clipped_total[15m]) / (2 * rate(rfwatch_adc_samples_total[15m]))` (issue #44, decision 31) |
 | `rfwatch_stream_lag_seconds` | gauge | | wall minus stream time (sample loss) |
 | `rfwatch_sdr_gain_db` | gauge | | tuner gain in use: `sdr.gain_db` snapped to the nearest step the tuner supports; for `soapy`, the overall gain the driver reports (absent with AGC, file sources, or before the source first connects) |
 | `rfwatch_last_heard_timestamp_seconds` | gauge | `channel` | Unix time of the last carrier |
@@ -80,6 +83,12 @@ keeps `on (station)`. `rfwatch_decoder_up` now only exists on channels that run 
 **Migration (decision 30).** Ground truth is correlated per channel, so the three `rfwatch_groundtruth_*` series
 gain the `channel` label too (one more series identity break, same rules as above; the shipped alert rules join `on
 (station, site)` and keep working). Nothing else changed in the metrics.
+
+**Additions (decision 31, issue #44).** `rfwatch_decoder_enabled`, `rfwatch_adc_samples_total` and
+`rfwatch_adc_clipped_total` are new; nothing was renamed, relabelled or changed in meaning (`rfwatch_channel_info`
+keeps its labels and `rfwatch_adc_clip_ratio` stays cumulative per stream). The shipped `RFWatchDecoderDown` and
+`RFWatchADCClipping` rules use the new series, so they need an image with them: on an older image those two rules
+stay silent.
 
 `/api/v1/status` has a `groundtruth` object for the selected channel (`null` when it has no feed): `source`, `url`, `up`, `up_since`, `message` (why
 the stream is down), `broker_connected` (FerroSpot's MQTT feed), `duplex`, `tolerance_s`, `clock_offset_s`,
