@@ -82,7 +82,15 @@ One channel per instance today; several channels per dongle are designed in [mul
 - **Times**: event time = stream-start wall time + stream seconds. `rfwatch_stream_lag_seconds` (wall minus stream
   time) grows if samples are lost.
 - **Decoder**: DSD-neo runs as a child with `-i udp:127.0.0.1:<pcm_port> -s 48000 -o null --api <api_port> -f<mode>`
-  and gets our discriminator audio in 20 ms datagrams. RFWatch subscribes to the API's `event` topic. A decoded row
+  and gets our discriminator audio in 20 ms datagrams: s16 at 8 kHz full scale (`AUDIO_FULL_SCALE_HZ`), limited
+  to ±6.5 kHz (`AUDIO_LIMIT_HZ`, -1.8 dBFS; decision 27). The audio is not squelched: between carriers it is
+  discriminator noise, which in a 12.5 kHz channel goes past 8 kHz on 5-10 % of samples. Clamped at the s16 rail,
+  that made DSD-neo warn `Input Level CLIP` (it counts samples at +32767/-32768 per 20 ms block and warns at 0.1 %;
+  `HOT` at a peak of -1 dBFS). The limit is below both thresholds and above every digital voice signal (4FSK peaks
+  1.8-2.4 kHz plus CFO; on real RF 99.9 % of in-carrier samples stay under 3.2 kHz on DMR and 4.0 kHz on YSF), so
+  only noise and clicks at carrier edges are cut.
+  DSD-neo's level warnings therefore never fire on RFWatch audio; RF overload shows as `rfwatch_adc_clip_ratio`.
+  RFWatch subscribes to the API's `event` topic. A decoded row
   arriving during a carrier is attached to it; a carrier that ends without one waits `DECODE_WAIT_S` (2.5 s) for a
   late row, then is reported without it. A decode without a carrier we saw becomes a standalone `call` event.
 - **Kinds** (`rf_end.kind`): `call` (decoded), `cw_id` (a plausible CW message decoded on it; also when the text

@@ -446,6 +446,49 @@ mod tests {
         }
     }
 
+    /// Decoder audio from real-RF-like input: the noise between carriers must
+    /// never reach DSD-neo's clip (s16 rail) or hot (-1 dBFS) level, and a DMR
+    /// burst must pass unlimited.
+    #[test]
+    fn decoder_audio_never_clips_and_4fsk_is_not_limited() {
+        use crate::fm::{AUDIO_FULL_SCALE_HZ, AUDIO_LIMIT_HZ};
+        use crate::synth::{Burst, Fsk4, Synth};
+        let s = Synth {
+            sample_rate: RATE,
+            offset_hz: OFFSET,
+            total_s: 6.0,
+            noise: 0.02,
+            seed: 11,
+            bursts: vec![Burst {
+                start_s: 2.0,
+                dur_s: 2.0,
+                cw: None,
+                cfo_hz: -240.0,
+                amplitude: 0.4,
+                fsk4: Some(Fsk4::DMR),
+            }],
+        };
+        let mut rx = Receiver::new(&cfg());
+        let mut audio: Vec<i16> = Vec::new();
+        s.render(|b| audio.extend(rx.process(IqFormat::Cu8, b).audio));
+        let limit = (AUDIO_LIMIT_HZ / AUDIO_FULL_SCALE_HZ * 32_767.0) as u16;
+        let hot = (10f32.powf(-1.0 / 20.0) * 32_768.0) as u16;
+        assert!(limit < hot);
+        let at = |t: f64| (t * f64::from(CHANNEL_RATE)) as usize;
+        let noise = audio[..at(1.9)].iter().chain(&audio[at(4.1)..]);
+        let limited = noise.clone().filter(|s| s.unsigned_abs() >= limit).count();
+        // Noise does reach the limit (so this test sees the case), but never past it.
+        assert!(limited > 1_000, "{limited}");
+        assert!(noise.clone().all(|s| s.unsigned_abs() <= limit));
+        let burst = &audio[at(2.1)..at(3.9)];
+        let peak = burst.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(
+            u32::from(peak) < u32::from(limit) * 3 / 4,
+            "4FSK peak {peak}"
+        );
+        assert!(peak > 6_000, "4FSK peak {peak}");
+    }
+
     #[test]
     fn noise_only_is_quiet() {
         let iq = synth("", 0.0, 3.0, 0.0);
