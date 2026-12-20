@@ -43,8 +43,8 @@ pub fn run(
                 let _ = out.send(PipeMsg::Stats(receiver.stats(), t0));
                 let _ = out.send(PipeMsg::Eof);
             }
-            Chunk::Data(bytes) => {
-                let o = receiver.process(&bytes);
+            Chunk::Data { format, bytes } => {
+                let o = receiver.process(format, &bytes);
                 if let (Some(sock), Some(port)) = (&udp, pcm_port) {
                     pcm.extend_from_slice(&o.audio);
                     let whole = pcm.len() / DATAGRAM_SAMPLES * DATAGRAM_SAMPLES;

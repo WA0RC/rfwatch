@@ -23,7 +23,7 @@ Status is against `main`: **done** (implemented and tested), **partial**, **plan
 | FR-12 | Prometheus text on `/metrics` | 1 | done |
 | FR-13 | Web UI: status bar, on air, last heard (paginated), ID countdown, signal, totals; live via SSE; phone layout as swipeable pages | 1 | done |
 | FR-14 | Read-only JSON API: `/api/v1/status`, `/api/v1/heard`, `/api/v1/events` (SSE) | 1 | done |
-| FR-15 | Replay `.cu8` IQ recordings (fixtures, demos) and synthesize test recordings | 1 | done |
+| FR-15 | Replay IQ recordings in cu8, cs8, cs16 or cf32 (`.cu8`/`.cs8`/`.cs16`/`.cf32`, or `sdr.file_format`) for fixtures and demos, and synthesize test recordings in each format | 1 | done |
 | FR-16 | Correlate with ground truth ("station should be on air"): FerroSpot feed, Loki query (dstar-mon), BrandMeister | 3 | planned |
 | FR-17 | Grafana board for several monitors side by side; alert rules | 3 | planned (lives in the observability repos) |
 

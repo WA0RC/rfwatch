@@ -1,6 +1,7 @@
-//! Synthetic cu8 IQ for tests, demos and the screenshot fixture: FM carriers
+//! Synthetic IQ for tests, demos and the screenshot fixture: FM carriers
 //! with optional CW ID keying, or 4FSK digital-voice-like bursts (DMR, YSF), on a
-//! noise floor. Deterministic (seeded LCG).
+//! noise floor, in any [`IqFormat`]. Deterministic (seeded LCG); every format
+//! carries the same signal.
 //!
 //! [`Synth`] is one channel; [`MultiSynth`] sums several independent channels
 //! (own offset, bursts, CW IDs and CFO) into one IQ stream, as one dongle would
@@ -8,6 +9,7 @@
 
 use std::f64::consts::TAU;
 
+use crate::IqFormat;
 use crate::cw::keying;
 
 /// One transmission in a synthetic recording.
@@ -70,6 +72,12 @@ impl Burst {
 impl Synth {
     /// Write the recording as cu8 bytes through `sink` in chunks (keeps memory flat).
     pub fn render(&self, sink: impl FnMut(&[u8])) {
+        self.render_as(IqFormat::Cu8, sink);
+    }
+
+    /// Write the recording in `format` through `sink`, in chunks of whole samples.
+    /// Integer formats saturate at their rails like an ADC; cf32 keeps overdrive.
+    pub fn render_as(&self, format: IqFormat, sink: impl FnMut(&[u8])) {
         MultiSynth {
             sample_rate: self.sample_rate,
             total_s: self.total_s,
@@ -80,7 +88,7 @@ impl Synth {
                 bursts: self.bursts.clone(),
             }],
         }
-        .render(sink);
+        .render_as(format, sink);
     }
 
     /// A hotspot-like recording: CW ID every `id_every_s`, a few carriers in between.
@@ -215,7 +223,13 @@ impl std::str::FromStr for ChannelSpec {
 
 impl MultiSynth {
     /// Write the recording as cu8 bytes through `sink` in chunks (keeps memory flat).
-    pub fn render(&self, mut sink: impl FnMut(&[u8])) {
+    pub fn render(&self, sink: impl FnMut(&[u8])) {
+        self.render_as(IqFormat::Cu8, sink);
+    }
+
+    /// Write the recording in `format` through `sink`, in chunks of whole samples
+    /// (integer formats saturate at their rails like an ADC; cf32 keeps overdrive).
+    pub fn render_as(&self, format: IqFormat, mut sink: impl FnMut(&[u8])) {
         struct Osc<'a> {
             ch: &'a SynthChannel,
             keys: Vec<Vec<bool>>,
@@ -296,7 +310,7 @@ impl MultiSynth {
                 x.1 += b.amplitude * o.phase.sin();
             }
             for v in [x.0 + self.noise * rnd(), x.1 + self.noise * rnd()] {
-                buf.push((v * 127.5 + 127.5).round().clamp(0.0, 255.0) as u8);
+                format.encode(v, &mut buf);
             }
             if buf.len() >= 65_536 {
                 sink(&buf);
@@ -322,6 +336,86 @@ mod tests {
         let mut b = Vec::new();
         s.render(|c| b.extend_from_slice(c));
         assert_eq!(a, b);
+        for f in IqFormat::ALL {
+            let mut n = 0;
+            s.render_as(f, |c| {
+                assert_eq!(c.len() % f.bytes_per_sample(), 0);
+                n += c.len();
+            });
+            assert_eq!(n, 240_000 * f.bytes_per_sample(), "{f}");
+        }
+    }
+
+    /// The same synthetic signal in every format gives the same events (CW text,
+    /// carriers, CFO) and comparable clip counts.
+    #[test]
+    fn every_format_gives_the_same_events() {
+        let burst = |start_s, dur_s, cw: Option<&str>, amplitude| Burst {
+            start_s,
+            dur_s,
+            cw: cw.map(str::to_string),
+            fsk4: None,
+            cfo_hz: 180.0,
+            amplitude,
+        };
+        let s = Synth {
+            sample_rate: 240_000,
+            offset_hz: 50_000.0,
+            total_s: 11.0,
+            noise: 0.02,
+            seed: 3,
+            bursts: vec![
+                // CW ID: 1.0-5.5 s.
+                burst(1.0, 0.0, Some("NZ0P"), 0.4),
+                burst(6.0, 1.5, None, 0.4),
+                // Overdriven: exercises each format's clip threshold.
+                burst(8.5, 1.0, None, 1.2),
+            ],
+        };
+        let cfg = crate::ReceiverConfig {
+            sample_rate: 240_000,
+            offset_hz: 50_000.0,
+            bandwidth_hz: 12_500,
+            squelch_db: 10.0,
+            hang_ms: 300,
+            cw: true,
+            cw_pitch_hz: None,
+        };
+        let mut results = Vec::new();
+        for f in IqFormat::ALL {
+            let mut rx = crate::Receiver::new(&cfg);
+            let mut events = Vec::new();
+            s.render_as(f, |c| events.extend(rx.process(f, c).events));
+            let cw: Vec<String> = events
+                .iter()
+                .filter_map(|e| match e {
+                    crate::RxEvent::CwId { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            let cfos: Vec<f32> = events
+                .iter()
+                .filter_map(|e| match e {
+                    crate::RxEvent::CarrierEnd { cfo_hz, .. } => Some(cfo_hz.unwrap_or(f32::NAN)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(cw, ["NZ0P"], "{f}: {events:?}");
+            assert_eq!(cfos.len(), 3, "{f}: {events:?}");
+            for c in &cfos {
+                assert!((c - 180.0).abs() < 5.0, "{f}: cfo {c}");
+            }
+            let st = rx.stats();
+            assert_eq!(st.samples, 11 * 240_000, "{f}");
+            results.push((f, st.clipped));
+        }
+        // Clipping only in the 1 s overdriven burst (480k components); every format
+        // counts about the same share (|cos| >= ~0.83 of a 1.2 amplitude carrier).
+        let base = results[0].1 as f64;
+        assert!(base > 100_000.0 && base < 300_000.0, "{results:?}");
+        for (f, c) in &results {
+            assert!((*c as f64 / base - 1.0).abs() < 0.05, "{f}: {results:?}");
+        }
     }
 
     #[test]
@@ -411,7 +505,8 @@ mod tests {
         m.render(|b| bytes.extend_from_slice(b));
         let n = 1usize << 16;
         let skip = (from_s * f64::from(RATE)) as usize;
-        let iq = crate::cu8_to_iq(&bytes[2 * skip..2 * (skip + n)]);
+        let mut iq = Vec::new();
+        IqFormat::Cu8.to_iq(&bytes[2 * skip..2 * (skip + n)], &mut iq);
         let mut x: Vec<num_complex::Complex<f64>> = iq
             .iter()
             .enumerate()
@@ -545,7 +640,7 @@ mod tests {
             });
             let mut events = Vec::new();
             for c in bytes.chunks(32_768) {
-                events.extend(rx.process(c).events);
+                events.extend(rx.process(IqFormat::Cu8, c).events);
             }
             let ends: Vec<f32> = events
                 .iter()

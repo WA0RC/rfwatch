@@ -39,6 +39,11 @@ RFWATCH_SDR_SOURCE=file RFWATCH_SDR_FILE=/tmp/demo.cu8 RFWATCH_DECODER_ENABLED=f
   rfwatch --config examples/home-dmr.toml run
 ```
 
+Replay also reads `.cs8`, `.cs16` (little-endian) and `.cf32` (little-endian) captures, e.g. from a HackRF,
+SDRplay or Airspy; the format comes from the extension, or set it with `sdr.file_format` /
+`RFWATCH_SDR_FILE_FORMAT` (`cu8`, `cs8`, `cs16`, `cf32`). `synth --format cs16` (or `--out demo.cs16`) writes the
+synthetic recording in another format. Sample rates are still limited to the RTL2832U ranges for now.
+
 ## Configuration
 
 A TOML file (`/config/rfwatch.toml`), and every key can be overridden with

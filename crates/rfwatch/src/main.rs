@@ -55,6 +55,9 @@ enum Cmd {
     Synth {
         #[arg(long)]
         out: PathBuf,
+        /// Sample format: cu8, cs8, cs16 or cf32 (default: from the `--out` extension, else cu8).
+        #[arg(long)]
+        format: Option<rfwatch_dsp::IqFormat>,
         #[arg(long, default_value_t = 120.0)]
         seconds: f64,
         #[arg(long, default_value_t = 30.0)]
@@ -94,10 +97,19 @@ fn main() -> anyhow::Result<()> {
         }
         Cmd::Synth {
             out,
+            format,
             seconds,
             id_every,
             channels,
-        } => write_synth(&cfg, &out, seconds, id_every, &channels),
+        } => {
+            let format = format
+                .or_else(|| {
+                    rfwatch_config::FileFormat::from_path(&out.to_string_lossy())
+                        .map(source::iq_format)
+                })
+                .unwrap_or_default();
+            write_synth(&cfg, &out, format, seconds, id_every, &channels)
+        }
         Cmd::Run { exit_at_eof } => {
             if path.is_none() {
                 tracing::warn!(config = %cli.config.display(), "config file not found; using defaults + environment");
@@ -114,6 +126,7 @@ fn main() -> anyhow::Result<()> {
 fn write_synth(
     cfg: &Config,
     out: &std::path::Path,
+    format: rfwatch_dsp::IqFormat,
     seconds: f64,
     id_every: f64,
     channels: &[rfwatch_dsp::synth::ChannelSpec],
@@ -178,7 +191,7 @@ fn write_synth(
     };
     let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
     let mut err = None;
-    synth.render(|b| {
+    synth.render_as(format, |b| {
         if err.is_none() {
             err = w.write_all(b).err();
         }
@@ -189,7 +202,7 @@ fn write_synth(
     w.flush()?;
     let bursts: usize = synth.channels.iter().map(|c| c.bursts.len()).sum();
     eprintln!(
-        "wrote {} ({} channel(s), {bursts} bursts)",
+        "wrote {} ({format}, {} channel(s), {bursts} bursts)",
         out.display(),
         synth.channels.len()
     );
