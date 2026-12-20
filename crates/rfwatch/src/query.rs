@@ -21,6 +21,8 @@ pub const LOGGED: &[&str] = &[
     "id_ok",
     "gt_missing",
     "gt_unexpected",
+    "id_gap",
+    "id_gap_end",
 ];
 /// Values accepted by `kind=`.
 pub const KINDS: &[&str] = &[
@@ -31,6 +33,7 @@ pub const KINDS: &[&str] = &[
     "id",
     "gt_missing",
     "gt_unexpected",
+    "id_gap",
 ];
 /// Ground-truth mismatch events (FR-16): their own `kind=`, no RF measurements.
 pub const GROUNDTRUTH_KINDS: &[&str] = &["gt_missing", "gt_unexpected"];
@@ -42,12 +45,13 @@ pub const RF_KEEP: usize = 500;
 pub const RF_N_DEFAULT: usize = 20;
 
 /// The query kind of a logged event: `rf_end` → its `kind`, `id_overdue`/`id_ok` → `id`,
-/// `cw_id` and `call` → themselves.
+/// `id_gap`/`id_gap_end` → `id_gap`, `cw_id` and `call` → themselves.
 #[must_use]
 pub fn kind_of(e: &Event) -> Option<&str> {
     match e.event.as_str() {
         "rf_end" => e.fields.get("kind").and_then(Value::as_str),
         "id_overdue" | "id_ok" => Some("id"),
+        "id_gap_end" => Some("id_gap"),
         other => Some(other),
     }
 }
@@ -377,7 +381,7 @@ impl RfQuery {
         let kinds = kinds_param(params)?;
         if let Some(k) = kinds
             .iter()
-            .find(|k| *k == "id" || GROUNDTRUTH_KINDS.contains(&k.as_str()))
+            .find(|k| *k == "id" || *k == "id_gap" || GROUNDTRUTH_KINDS.contains(&k.as_str()))
         {
             return Err(bad(format!("kind={k} has no RF measurements")));
         }

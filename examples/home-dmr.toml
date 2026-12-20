@@ -21,6 +21,9 @@ mode = "dmr"
 
 [id]
 expected_interval_s = 0     # learn it (should come out at 600 s)
+max_tx_without_id_s = 600   # id_gap when a TX ends 10 min after the last ID (Part 97.119(a)); 0 = off
+id_gap_idle_s = 600         # this much silence ends a communication
+id_gap_beacon = false       # a DMR beacon carries a DMR ID, not the callsign: not an ID here
 
 [export]
 otlp_endpoint = ""          # e.g. "http://10.10.10.90:4318"

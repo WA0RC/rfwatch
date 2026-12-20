@@ -6,6 +6,7 @@ mod decoder;
 mod event;
 mod export;
 mod groundtruth;
+mod idgap;
 mod monitor;
 mod pipeline;
 mod query;

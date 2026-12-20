@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use crate::decoder::Decoded;
 use crate::event::{Event, Labels};
 use crate::groundtruth::{Correlator, GtMsg};
+use crate::idgap::{GapReport, IdGap, IdGapConfig, disabled_summary};
 use crate::query::{BadParam, EventLog, HistoryQuery, RF_KEEP, RfQuery, RfSample};
 use crate::timefmt::rfc3339;
 
@@ -131,6 +132,8 @@ struct Channel {
     /// Ground-truth correlator (FR-16) for this channel's station, when it has a
     /// feed (`[channel.groundtruth]`, or `[groundtruth]` for a single channel).
     gt: Option<Correlator>,
+    /// "Transmitting without an ID" tracker (decision 37); `None` when off.
+    idgap: Option<IdGap>,
 }
 
 /// Which channel(s) an API request is about (`?channel=`).
@@ -202,6 +205,26 @@ impl Channel {
         if id.cw {
             learners.insert("cw", IdLearner::new(learner_cfg.clone()));
         }
+        let beacon = id.beacon && c.mode == Mode::Dmr;
+        let gap_beacon = id.id_gap_beacon && beacon;
+        let gap_unmatched_cw = id.id_gap_unmatched_cw && id.cw;
+        let id_kinds: Vec<&'static str> = [
+            (id.cw, "cw"),
+            (gap_unmatched_cw, "cw_unmatched"),
+            (gap_beacon, "beacon"),
+        ]
+        .into_iter()
+        .filter_map(|(on, k)| on.then_some(k))
+        .collect();
+        // Off with 0, and when nothing could reset the clock (no CW, no beacon):
+        // every busy run would be a gap.
+        let idgap = (id.max_tx_without_id_s > 0 && !id_kinds.is_empty()).then(|| {
+            IdGap::new(IdGapConfig {
+                limit_s: f64::from(id.max_tx_without_id_s),
+                idle_s: f64::from(id.id_gap_idle_s),
+                id_kinds,
+            })
+        });
         Self {
             labels: Labels {
                 channel: Some(c.name.clone()),
@@ -215,7 +238,7 @@ impl Channel {
             fine_correction_hz: cfg.fine_correction_hz(c.freq_hz) + 0.0,
             callsign: cfg.channel_callsign(i),
             decoder_enabled: cfg.decoder_on(i),
-            beacon: id.beacon && c.mode == Mode::Dmr,
+            beacon,
             learner_cfg,
             open: None,
             closing: None,
@@ -233,7 +256,21 @@ impl Channel {
             rf: VecDeque::new(),
             last_cw: None,
             gt: None,
+            idgap,
         }
+    }
+
+    /// Tracker reports as this channel's events (`null` fields left out).
+    fn gap_events(&self, reports: impl IntoIterator<Item = GapReport>) -> Vec<Event> {
+        reports
+            .into_iter()
+            .map(|r| {
+                let mut e = self.ev(r.name, r.t);
+                e.fields
+                    .extend(r.fields.into_iter().filter(|(_, v)| !v.is_null()));
+                e
+            })
+            .collect()
     }
 
     fn ev(&self, name: &str, t: f64) -> Event {
@@ -246,7 +283,7 @@ impl Channel {
             RxEvent::CarrierStart { t_s, rssi_dbfs } => {
                 // A start while another carrier is still waiting for its decode: report that one first.
                 if let Some((tx, _)) = self.closing.take() {
-                    out.push(self.finalize(&tx));
+                    out.extend(self.finalize(&tx));
                 }
                 let start = t0 + t_s;
                 self.open = Some(Tx {
@@ -287,6 +324,16 @@ impl Channel {
                         .with("pitch_hz", pitch_hz)
                         .with("dur", dur_s),
                 );
+                if matched
+                    || self
+                        .idgap
+                        .as_ref()
+                        .is_some_and(|g| g.counts("cw_unmatched"))
+                {
+                    let kind = if matched { "cw" } else { "cw_unmatched" };
+                    let r = self.idgap.as_mut().and_then(|g| g.on_id(t, kind));
+                    out.extend(self.gap_events(r));
+                }
             }
             RxEvent::CwRejected {
                 t_s,
@@ -319,7 +366,7 @@ impl Channel {
                 if self.decoder_enabled && tx.decoded.is_none() && tx.cw.is_none() {
                     self.closing = Some((tx, now + DECODE_WAIT_S));
                 } else {
-                    out.push(self.finalize(&tx));
+                    out.extend(self.finalize(&tx));
                 }
             }
         }
@@ -333,7 +380,7 @@ impl Channel {
         }
         if let Some((mut tx, _)) = self.closing.take() {
             merge(&mut tx.decoded, d);
-            return vec![self.finalize(&tx)];
+            return self.finalize(&tx);
         }
         if d.update {
             return Vec::new(); // a late revision of a call already reported
@@ -343,7 +390,13 @@ impl Channel {
         e = decoded_fields(e, self.mode, &d);
         self.last_heard = Some(now);
         *self.transmissions.entry("call").or_default() += 1;
-        vec![e]
+        let mut out = vec![e];
+        let r = self
+            .idgap
+            .as_mut()
+            .map_or_else(Vec::new, |g| g.on_tx(now, now, 0.0));
+        out.extend(self.gap_events(r));
+        out
     }
 
     fn tick(&mut self, now: f64) -> Vec<Event> {
@@ -354,8 +407,10 @@ impl Channel {
             .is_some_and(|(_, deadline)| now >= *deadline)
             && let Some((tx, _)) = self.closing.take()
         {
-            out.push(self.finalize(&tx));
+            out.extend(self.finalize(&tx));
         }
+        let r = self.idgap.as_mut().and_then(|g| g.tick(now));
+        out.extend(self.gap_events(r));
         let kinds: Vec<&'static str> = self.learners.keys().copied().collect();
         for kind in kinds {
             let est = self.learners[kind].estimate(now);
@@ -394,7 +449,9 @@ impl Channel {
         *self.ids.entry(kind).or_default() += 1;
     }
 
-    fn finalize(&mut self, tx: &Tx) -> Event {
+    /// The `rf_end` of a finished transmission, followed by any `id_gap` /
+    /// `id_gap_end` it causes.
+    fn finalize(&mut self, tx: &Tx) -> Vec<Event> {
         let end = tx.end.unwrap_or(tx.start);
         let dur = (end - tx.start).max(0.0);
         let kind: &'static str = if tx.decoded.is_some() {
@@ -444,7 +501,21 @@ impl Channel {
         if let Some((text, matched)) = &tx.cw {
             e = e.with("cw_text", text.clone()).with("cw_match", *matched);
         }
-        e
+        // The carrier of a counted CW ID already reset the clock when the ID was decoded.
+        let counts = |k| self.idgap.as_ref().is_some_and(|g| g.counts(k));
+        let carried_id = tx
+            .cw
+            .as_ref()
+            .is_some_and(|(_, m)| *m || counts("cw_unmatched"));
+        let gap_beacon = kind == "beacon" && counts("beacon");
+        let reports = match &mut self.idgap {
+            Some(g) if gap_beacon => g.on_id(end, "beacon").into_iter().collect(),
+            Some(g) if !carried_id => g.on_tx(tx.start, end, dur),
+            _ => Vec::new(),
+        };
+        let mut out = vec![e];
+        out.extend(self.gap_events(reports));
+        out
     }
 
     fn estimates(&self, now: f64) -> BTreeMap<&'static str, Estimate> {
@@ -881,6 +952,7 @@ impl Monitor {
             "callsign": c.callsign,
             "now": rfc3339(now),
             "ids": out,
+            "tx_since_id": c.idgap.as_ref().map_or_else(disabled_summary, |g| g.summary(now)),
         })
     }
 
@@ -1114,6 +1186,22 @@ impl Monitor {
                     "Unix time of the last carrier",
                     t,
                 ));
+            }
+            // Only where the detector is on (decision 37).
+            if let Some(gap) = &c.idgap {
+                m.push(cg(
+                    "rfwatch_tx_since_id_seconds",
+                    "Seconds from the last ID to the end of the latest transmission of the current communication, 0 when none is open",
+                    gap.since_s(),
+                ));
+                m.push(Metric {
+                    counter: true,
+                    ..cg(
+                        "rfwatch_id_gap",
+                        "Communications in which a transmission ended more than id.max_tx_without_id_s after the last ID",
+                        gap.gaps() as f64,
+                    )
+                });
             }
             for kind in ["call", "carrier", "cw_id", "beacon"] {
                 m.push(Metric {
@@ -1632,6 +1720,8 @@ mod tests {
         assert_eq!(cw["last_decode"]["wpm"], 18.0);
         assert_eq!(cw["last_decode"]["match"], true);
         // History: 3 beacons, the cw_id event and its rf_end; rf_start is not kept.
+        // Beacons aren't IDs for id_gap (decision 37), so the second, ending 603 s
+        // into the run, adds an id_gap, and the CW ID its id_gap_end.
         let all = m.history_query(
             &HistoryQuery {
                 limit: 100,
@@ -1639,8 +1729,11 @@ mod tests {
             },
             1310.0,
         );
-        assert_eq!(all["count"], 5);
-        assert_eq!(all["rows"][3]["event"], "cw_id");
+        assert_eq!(all["count"], 7);
+        assert_eq!(all["rows"][1]["event"], "rf_end");
+        assert_eq!(all["rows"][2]["event"], "id_gap");
+        assert_eq!(all["rows"][4]["event"], "cw_id");
+        assert_eq!(all["rows"][5]["event"], "id_gap_end");
         let rf = m.rf_summary(
             0,
             &RfQuery {
@@ -1678,6 +1771,290 @@ mod tests {
             6.0,
         );
         assert_eq!(upd, Vec::<Event>::new());
+    }
+
+    /// The test bed's night of 2026-12-19/20 (decision 37): seconds after this.
+    const NIGHT_T0: f64 = 1_797_746_400.0; // 2026-12-20T06:00:00Z
+    const OVERNIGHT: &str = include_str!("testdata/id-gap-overnight.txt");
+
+    fn cfg_with(mode: &str, id: &str) -> Config {
+        let text = format!(
+            "[station]\nname = \"t\"\ncallsign = \"NZ0P\"\n[channel]\nfreq_hz = 438650000\nmode = \"{mode}\"\n\
+             [decoder]\nenabled = true\n[id]\n{id}\n"
+        );
+        Config::from_parts(&text, &Map::new()).unwrap()
+    }
+
+    /// Replay one hotspot's night through the monitor as receiver and decoder
+    /// events, ticking once a second; returns every event it emitted.
+    fn replay_night(mon: &mut Monitor, channel: &str) -> Vec<Event> {
+        // (time, order within the line, action)
+        enum Act {
+            Start,
+            Decode,
+            End(f64),
+            Cw(String),
+            Call,
+        }
+        let mut acts: Vec<(f64, usize, Act)> = Vec::new();
+        for line in OVERNIGHT.lines().filter(|l| !l.starts_with('#')) {
+            let col: Vec<&str> = line.split_whitespace().collect();
+            if col[0] != channel {
+                continue;
+            }
+            let num = |i: usize| col[i].parse::<f64>().unwrap();
+            let seq = 3 * acts.len();
+            match col[1] {
+                "rf" => {
+                    let (t_on, t_off) = (num(3), num(4));
+                    acts.push((t_on, seq, Act::Start));
+                    if col[2] == "call" {
+                        acts.push(((t_on + 0.1).min(t_off), seq + 1, Act::Decode));
+                    }
+                    acts.push((t_off, seq + 2, Act::End(t_on)));
+                }
+                "cw" => acts.push((num(2), seq, Act::Cw(col[4..].join(" ")))),
+                "call" => acts.push((num(2), seq, Act::Call)),
+                other => panic!("bad fixture line {other}"),
+            }
+        }
+        acts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let decode = || Decoded {
+            src_id: Some(1),
+            dst_id: Some(9),
+            ..Decoded::default()
+        };
+        let mut out = Vec::new();
+        let mut next_tick = 0.0;
+        let last = acts.last().map_or(0.0, |a| a.0) + 1_500.0;
+        for (t, _, act) in acts.into_iter().chain([(last, usize::MAX, Act::Call)]) {
+            while next_tick <= t {
+                out.extend(mon.tick(NIGHT_T0 + next_tick));
+                next_tick += 1.0;
+            }
+            if t >= last {
+                break;
+            }
+            let now = NIGHT_T0 + t;
+            out.extend(match act {
+                Act::Start => mon.on_rx(0, start(t), NIGHT_T0, now),
+                Act::Decode | Act::Call => mon.on_decoded(0, decode(), now),
+                Act::End(t_on) => mon.on_rx(0, end(t_on, t), NIGHT_T0, now),
+                Act::Cw(text) => mon.on_rx(0, cw(t, &text), NIGHT_T0, now),
+            });
+        }
+        out
+    }
+
+    fn gaps(out: &[Event], name: &str) -> Vec<Event> {
+        out.iter().filter(|e| e.event == name).cloned().collect()
+    }
+
+    #[test]
+    fn overnight_replay_reports_each_busy_run_once() {
+        // ferro-2w (YSF): CW is its only ID. Five runs past 10 min, 41 transmissions over.
+        let mut m = Monitor::new(&cfg_with("ysf", ""), NIGHT_T0);
+        let out = replay_night(&mut m, "2w");
+        let ids = out.iter().filter(|e| e.event == "cw_id").count();
+        assert_eq!(ids, 34);
+        let g = gaps(&out, "id_gap");
+        let ts: Vec<&str> = g.iter().map(|e| e.ts.as_str()).collect();
+        assert_eq!(
+            ts,
+            [
+                "2026-12-20T06:32:50.373Z",
+                "2026-12-20T06:56:07.293Z",
+                "2026-12-20T07:49:37.973Z",
+                "2026-12-20T08:47:52.143Z",
+                "2026-12-20T09:17:43.003Z",
+            ]
+        );
+        let first = &g[0].fields;
+        assert_eq!(first["since_id_s"], 604.5);
+        assert_eq!(first["transmissions"], 14);
+        assert_eq!(first["airtime_s"], 331.3);
+        assert_eq!(first["run_start"], "2026-12-20T06:23:42.813Z");
+        assert_eq!(first["clock_from"], "id");
+        assert_eq!(first["last_id_kind"], "cw");
+        assert_eq!(g[0].channel.as_deref(), Some("t"));
+        let e = gaps(&out, "id_gap_end");
+        assert_eq!(e.len(), 5);
+        assert!(e.iter().all(|x| x.fields["reason"] == "id"));
+        assert_eq!(e[0].ts, "2026-12-20T06:45:48.693Z");
+        assert_eq!(e[0].fields["since_id_s"], 1382.8);
+        assert_eq!(e[0].fields["max_since_id_s"], 1230.0);
+        let over: u64 = e
+            .iter()
+            .map(|x| x.fields["over_limit_transmissions"].as_u64().unwrap())
+            .sum();
+        assert_eq!(over, 41);
+        let now = NIGHT_T0 + 20_000.0;
+        assert!(
+            m.prometheus(now)
+                .contains("rfwatch_id_gap_total{station=\"t\",site=\"default\",channel=\"t\"} 5")
+        );
+        // Every run closed by the end: the gauge is back to 0.
+        assert!(m.prometheus(now).contains(
+            "rfwatch_tx_since_id_seconds{station=\"t\",site=\"default\",channel=\"t\"} 0\n"
+        ));
+        let hist = m.history_query(
+            &HistoryQuery::parse(
+                &[("kind", "id_gap")]
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+            )
+            .unwrap(),
+            now,
+        );
+        assert_eq!(hist["count"], 10, "kind=id_gap returns both edges");
+        // export.otlp_events accepts them (decision 35).
+        assert!(
+            ["id_gap", "id_gap_end"]
+                .iter()
+                .all(|n| rfwatch_config::EVENT_NAMES.contains(n))
+        );
+        assert_eq!(hist["rows"][0]["event"], "id_gap");
+        assert_eq!(hist["rows"][1]["event"], "id_gap_end");
+    }
+
+    #[test]
+    fn overnight_replay_with_and_without_beacons_as_ids() {
+        // ferro-pi5 (DMR). Beacons don't count (default): 5 gaps, the worst 1859 s
+        // between CW IDs. The first run starts with the window (no ID seen yet) and
+        // only an unmatched "NZ0" falls inside it.
+        let mut m = Monitor::new(&cfg_with("dmr", ""), NIGHT_T0);
+        let out = replay_night(&mut m, "pi5");
+        assert_eq!(
+            out.iter()
+                .filter(|e| e.event == "rf_end" && e.fields["kind"] == "beacon")
+                .count(),
+            28
+        );
+        let g = gaps(&out, "id_gap");
+        assert_eq!(g.len(), 5);
+        assert_eq!(g[0].ts, "2026-12-20T06:12:22.935Z");
+        assert_eq!(g[0].fields["clock_from"], "run_start");
+        assert!(!g[0].fields.contains_key("last_id"), "no ID seen yet");
+        assert_eq!(g[1].ts, "2026-12-20T06:25:06.675Z");
+        assert_eq!(g[1].fields["since_id_s"], 613.4);
+        let e = gaps(&out, "id_gap_end");
+        let worst = e
+            .iter()
+            .map(|x| x.fields["since_id_s"].as_f64().unwrap())
+            .fold(0.0, f64::max);
+        assert!((worst - 1859.1).abs() < 1e-9, "{worst}");
+        let over: u64 = e
+            .iter()
+            .map(|x| x.fields["over_limit_transmissions"].as_u64().unwrap())
+            .sum();
+        assert_eq!(over, 34);
+
+        // Unmatched plausible CW counts too: the first run's "NZ0" resets the clock.
+        let mut m = Monitor::new(&cfg_with("dmr", "id_gap_unmatched_cw = true"), NIGHT_T0);
+        let g = gaps(&replay_night(&mut m, "pi5"), "id_gap");
+        assert_eq!(g.len(), 4);
+        assert_eq!(g[0].ts, "2026-12-20T06:25:06.675Z");
+
+        // Beacons as IDs: only the two runs where even the beacon was 11+ min late,
+        // 4 transmissions over (the vault note's count).
+        let mut m = Monitor::new(&cfg_with("dmr", "id_gap_beacon = true"), NIGHT_T0);
+        let out = replay_night(&mut m, "pi5");
+        let g = gaps(&out, "id_gap");
+        let ts: Vec<&str> = g.iter().map(|e| e.ts.as_str()).collect();
+        assert_eq!(ts, ["2026-12-20T06:43:21.995Z", "2026-12-20T08:47:55.025Z"]);
+        let e = gaps(&out, "id_gap_end");
+        assert_eq!(e[1].fields["id_kind"], "beacon");
+        let over: u64 = e
+            .iter()
+            .map(|x| x.fields["over_limit_transmissions"].as_u64().unwrap())
+            .sum();
+        assert_eq!(over, 4);
+        assert_eq!(
+            m.ids(0, NIGHT_T0 + 20_000.0)["tx_since_id"]["id_kinds"],
+            json!(["cw", "beacon"])
+        );
+
+        // Off: no events, no series.
+        let mut m = Monitor::new(&cfg_with("dmr", "max_tx_without_id_s = 0"), NIGHT_T0);
+        let out = replay_night(&mut m, "pi5");
+        assert_eq!(gaps(&out, "id_gap"), Vec::<Event>::new());
+        assert!(
+            !m.prometheus(NIGHT_T0)
+                .contains("rfwatch_tx_since_id_seconds")
+        );
+        assert_eq!(
+            m.ids(0, NIGHT_T0)["tx_since_id"],
+            json!({ "enabled": false })
+        );
+    }
+
+    #[test]
+    fn quiet_hours_with_periodic_ids_give_no_id_gap() {
+        // Three hours: a CW ID every 10 min, a beacon every 10 min, a few short calls.
+        let mut m = Monitor::new(&cfg("dmr", false), 0.0);
+        let mut out = Vec::new();
+        for i in 0..18 {
+            let t = 600.0 * f64::from(i);
+            out.extend(m.on_rx(0, start(t), 0.0, t));
+            out.extend(m.on_rx(0, cw(t, "NZ0P"), 0.0, t + 3.0));
+            out.extend(m.on_rx(0, end(t, t + 3.5), 0.0, t + 3.5));
+            out.extend(m.on_rx(0, start(t + 300.0), 0.0, t + 300.0));
+            out.extend(m.on_rx(0, end(t + 300.0, t + 303.0), 0.0, t + 303.0)); // beacon
+            for s in [60.0, 400.0, 560.0] {
+                out.extend(m.on_rx(0, start(t + s), 0.0, t + s));
+                out.extend(m.on_rx(0, end(t + s, t + s + 35.0), 0.0, t + s + 35.0));
+                out.extend(m.tick(t + s + 36.0));
+            }
+        }
+        assert!(gaps(&out, "id_gap").is_empty(), "{out:?}");
+        assert_eq!(gaps(&out, "id_gap_end"), Vec::<Event>::new());
+
+        // Latest call ended 595 s after the last ID: under the limit, the run still open.
+        let v = m.ids(0, 10_800.0);
+        let b = &v["tx_since_id"];
+        assert_eq!(b["enabled"], true);
+        assert_eq!(b["limit_s"], 600.0);
+        assert_eq!(b["id_kinds"], json!(["cw"]));
+        assert_eq!(b["since_id_s"], 595.0);
+        assert_eq!(b["over_limit"], false);
+        assert_eq!(b["gaps"], 0);
+        assert_eq!(b["last_id"], rfc3339(10_200.0));
+        assert_eq!(
+            b["run"]["transmissions"], 4,
+            "the beacon is a transmission too"
+        );
+        assert_eq!(b["run"]["clock_from"], "id");
+        assert!(m.prometheus(10_800.0).contains(
+            "rfwatch_tx_since_id_seconds{station=\"t\",site=\"default\",channel=\"t\"} 595\n"
+        ));
+        // 10 min of silence closes the run.
+        m.tick(10_795.0 + 600.0);
+        assert_eq!(m.ids(0, 11_400.0)["tx_since_id"]["run"], Value::Null);
+        assert_eq!(m.ids(0, 11_400.0)["tx_since_id"]["since_id_s"], 0.0);
+    }
+
+    #[test]
+    fn carrierless_call_and_tick_drive_the_id_gap() {
+        let mut m = Monitor::new(&cfg("ysf", true), 0.0);
+        m.on_rx(0, start(0.0), 0.0, 0.0);
+        m.on_rx(0, cw(0.5, "NZ0P"), 0.0, 3.0);
+        m.on_rx(0, end(0.0, 3.6), 0.0, 3.6);
+        // Weak calls under the squelch, decoded but no carrier, for 11 minutes.
+        let mut out = Vec::new();
+        for i in 1..=11 {
+            out.extend(m.on_decoded(0, Decoded::default(), 60.0 * f64::from(i)));
+        }
+        let g = gaps(&out, "id_gap");
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].ts, rfc3339(660.0));
+        assert_eq!(g[0].fields["since_id_s"], 659.5);
+        // No ID: the run goes idle 600 s after the last call.
+        assert_eq!(m.tick(1259.0), Vec::<Event>::new());
+        let end = m.tick(1260.0);
+        assert_eq!(names(&end), ["id_gap_end"]);
+        assert_eq!(end[0].fields["reason"], "idle");
+        assert!(!end[0].fields.contains_key("id_kind"));
     }
 
     fn bed() -> Config {

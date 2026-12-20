@@ -9,6 +9,7 @@ import {
   type IdEstimate,
   type IdSummary,
   type IdsResponse,
+  type TxSinceId,
   type RfEvent,
   type RfSummary,
   type Status,
@@ -36,7 +37,7 @@ import {
 const PAGE = 15;
 const SPARK_POINTS = 300; // 5 min of 1 s status ticks
 /** Events after which /ids and /rf have changed: refetched once per burst, not polled. */
-const REFRESH_ON = new Set(["rf_end", "call", "cw_id", "id_overdue", "id_ok"]);
+const REFRESH_ON = new Set(["rf_end", "call", "cw_id", "id_overdue", "id_ok", "id_gap", "id_gap_end"]);
 
 interface Sample {
   power: number | null;
@@ -91,6 +92,7 @@ function useLive(channel: string | null, ready: boolean) {
   const [connected, setConnected] = useState(false);
   const [spark, setSpark] = useState<Sample[]>([]);
   const [ids, setIds] = useState<Record<string, IdSummary> | null>(null);
+  const [txSinceId, setTxSinceId] = useState<TxSinceId | null>(null);
   const [rf, setRf] = useState<RfSummary | null>(null);
 
   useEffect(() => {
@@ -103,10 +105,17 @@ function useLive(channel: string | null, ready: boolean) {
     setHeard([]);
     setSpark([]);
     setIds(null);
+    setTxSinceId(null);
     setRf(null);
     // Servers without /ids and /rf answer 404: the cards then fall back to /status alone.
     const loadSummaries = () => {
-      fetchJson<IdsResponse>(api("/api/v1/ids")).then((r) => !cancelled && setIds(r.ids)).catch(() => {});
+      fetchJson<IdsResponse>(api("/api/v1/ids"))
+        .then((r) => {
+          if (cancelled) return;
+          setIds(r.ids);
+          setTxSinceId(r.tx_since_id ?? null);
+        })
+        .catch(() => {});
       fetchJson<RfSummary>(api("/api/v1/rf")).then((r) => !cancelled && setRf(r)).catch(() => {});
     };
     fetchJson<Status>(api("/api/v1/status")).then((s) => !cancelled && setStatus(s)).catch(() => {});
@@ -137,7 +146,7 @@ function useLive(channel: string | null, ready: boolean) {
       es.close();
     };
   }, [channel, ready]);
-  return { status, heard, connected, spark, ids, rf };
+  return { status, heard, connected, spark, ids, txSinceId, rf };
 }
 
 function Pill({ ok, label, title }: { ok: boolean | null; label: string; title?: string }) {
@@ -244,6 +253,35 @@ function agoFrom(now: string | undefined, iso: string): string {
   return Number.isNaN(s) ? "" : ` (${fmtAgo(Math.max(0, s))})`;
 }
 
+/**
+ * Transmitting without an ID (decision 37), on the CW ID card: a warning line in words while the latest
+ * transmission ended past the limit, else how far the open communication is from it.
+ */
+export function TxSinceIdLine({ gap }: { gap: TxSinceId }) {
+  if (!gap.enabled || gap.limit_s === undefined) return null;
+  const since = gap.since_id_s ?? 0;
+  const limit = fmtDuration(gap.limit_s);
+  const from = gap.run?.clock_from === "run_start" ? "the start of this communication" : "the last ID";
+  const gaps = gap.gaps ?? 0;
+  const tally = gaps > 0 ? ` · ${gaps} ${gaps === 1 ? "gap" : "gaps"} since start` : "";
+  if (gap.over_limit) {
+    const n = gap.run?.over_limit_transmissions ?? 0;
+    return (
+      <div class="state bad txgap" role="status">
+        <span aria-hidden="true">⚠</span> Transmitting without ID: the last transmission ended {fmtDuration(since)}{" "}
+        after {from} (limit {limit}
+        {n > 0 ? `, ${n} ${n === 1 ? "transmission" : "transmissions"} over` : ""}){tally}
+      </div>
+    );
+  }
+  return (
+    <div class="muted txgap">
+      {gap.run ? `TX since ID: ${fmtDuration(since)} of ${limit}` : `No transmission since the last ID (limit ${limit})`}
+      {tally}
+    </div>
+  );
+}
+
 /** One ID kind: live countdown from /status; configured period and last CW decode from /ids. */
 export function IdCard({
   kind,
@@ -251,12 +289,15 @@ export function IdCard({
   extra,
   callsign,
   now,
+  gap,
 }: {
   kind: string;
   e: IdEstimate;
   extra?: IdSummary;
   callsign?: string;
   now?: string;
+  /** `/api/v1/ids` `tx_since_id`, shown on the CW card. */
+  gap?: TxSinceId | null;
 }) {
   const label = kind === "cw" ? "CW ID" : kind === "beacon" ? "DMR beacon" : kind;
   // Past due but within tolerance: amber, not green; overdue (beyond tolerance): red.
@@ -276,6 +317,7 @@ export function IdCard({
       <div class={`state ${state}`}>
         <span aria-hidden="true">{stateMark}</span> {stateText}
       </div>
+      {kind === "cw" && gap && <TxSinceIdLine gap={gap} />}
       <dl>
         <dt>Last</dt>
         <dd>{e.last ? `${fmtClock(e.last)}${agoFrom(now, e.last)}` : "not heard yet"}</dd>
@@ -631,7 +673,7 @@ function PageNav({ pagesRef }: { pagesRef: { current: HTMLElement | null } }) {
 
 export function App() {
   const chans = useChannels();
-  const { status, heard, connected, spark, ids: idsExtra, rf } = useLive(chans.channel, chans.ready);
+  const { status, heard, connected, spark, ids: idsExtra, txSinceId, rf } = useLive(chans.channel, chans.ready);
   const pagesRef = useRef<HTMLElement>(null);
   if (!status) return <div class="loading">Connecting to RFWatch…</div>;
   const ids = Object.entries(status.ids);
@@ -649,7 +691,15 @@ export function App() {
         <div class="page" role="group" aria-label={PAGE_NAMES[0]}>
           <OnAir s={status} />
           {ids.map(([k, e]) => (
-            <IdCard key={k} kind={k} e={e} extra={idsExtra?.[k]} callsign={status.callsign} now={status.now} />
+            <IdCard
+              key={k}
+              kind={k}
+              e={e}
+              extra={idsExtra?.[k]}
+              callsign={status.callsign}
+              now={status.now}
+              gap={txSinceId}
+            />
           ))}
           {ids.length === 0 && (
             <section class="card id">

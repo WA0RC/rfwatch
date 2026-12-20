@@ -85,6 +85,68 @@ tests:
                 No IQ from the SDR for 2 minutes on the ferro-2w monitor at home: dongle unplugged, rtl_tcp /
                 rfwatch-soapy-rx down, or the USB bus reset. /api/v1/status sdr.message says why.
 
+  # TX without ID (decision 37): the gauge jumps past 600 s with the transmission that crossed it, holds while the
+  # run is open and drops to 0 with the ID. ferro-2w's 06:23-06:45 run of 2026-12-20 at 1 min steps: 330, 604.5 at
+  # 3m, 1230 from 15m, the ID at 20m. ferro-pi5 stays under the limit; ferro-x is over but its SDR is down.
+  - interval: 1m
+    input_series:
+      - series: 'rfwatch_tx_since_id_seconds{station="ferro-2w", site="home", channel="ferro-2w", job="rfwatch", instance="ferro-pi5"}'
+        values: '330 330 330 604.5 604.5 700x9 1230x4 0x5'
+      - series: 'rfwatch_sdr_up{station="ferro-2w", site="home", job="rfwatch", instance="ferro-pi5"}'
+        values: '1x25'
+      - series: 'rfwatch_tx_since_id_seconds{station="ferro-pi5", site="home", channel="ferro-pi5", job="rfwatch", instance="ferro-pi5"}'
+        values: '0 120 590 595x22'
+      - series: 'rfwatch_sdr_up{station="ferro-pi5", site="home", job="rfwatch", instance="ferro-pi5"}'
+        values: '1x25'
+      - series: 'rfwatch_tx_since_id_seconds{station="ferro-x", site="home", channel="ferro-x", job="rfwatch", instance="ferro-pi5"}'
+        values: '900x25'
+      - series: 'rfwatch_sdr_up{station="ferro-x", site="home", job="rfwatch", instance="ferro-pi5"}'
+        values: '0x25'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: RFWatchTxWithoutId
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: RFWatchTxWithoutId
+        exp_alerts:
+          - exp_labels:
+              alertname: RFWatchTxWithoutId
+              severity: warning
+              station: ferro-2w
+              site: home
+              channel: ferro-2w
+              job: rfwatch
+              instance: ferro-pi5
+            exp_annotations:
+              summary: "ferro-2w (home): transmitting 10m 4s after its last ID"
+              description: >-
+                ferro-2w at home (channel ferro-2w) ended a transmission more than 10 minutes after its last ID
+                heard on RF, while a communication was going on. MMDVM hotspots defer the CW ID while network
+                traffic keeps the modem busy. id_gap events in Loki and /api/v1/ids tx_since_id have the run:
+                start, transmissions and airtime since the ID.
+      - eval_time: 16m
+        alertname: RFWatchTxWithoutId
+        exp_alerts:
+          - exp_labels:
+              alertname: RFWatchTxWithoutId
+              severity: warning
+              station: ferro-2w
+              site: home
+              channel: ferro-2w
+              job: rfwatch
+              instance: ferro-pi5
+            exp_annotations:
+              summary: "ferro-2w (home): transmitting 20m 30s after its last ID"
+              description: >-
+                ferro-2w at home (channel ferro-2w) ended a transmission more than 10 minutes after its last ID
+                heard on RF, while a communication was going on. MMDVM hotspots defer the CW ID while network
+                traffic keeps the modem busy. id_gap events in Loki and /api/v1/ids tx_since_id have the run:
+                start, transmissions and airtime since the ID.
+      # The ID came at 20m: resolved.
+      - eval_time: 21m
+        alertname: RFWatchTxWithoutId
+        exp_alerts: []
+
   # Down, case 1: the scrape fails.
   - interval: 15s
     input_series:
