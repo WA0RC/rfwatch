@@ -348,6 +348,11 @@ pub fn tuned_config(cfg: &Config, o: &Opts) -> anyhow::Result<Config> {
         c.sdr.ppm_fine = f;
     }
     if o.gain_db.is_some() {
+        // SDRplay has no overall gain, only IFGR/RFGR reductions (decision 36).
+        anyhow::ensure!(
+            !c.sdr.is_sdrplay(),
+            "--gain does not apply to SDRplay; set sdr.gains = {{ IFGR = .., RFGR = .. }} instead"
+        );
         c.sdr.gain_db = o.gain_db;
         c.sdr.gains.clear();
     }
@@ -612,6 +617,25 @@ mod tests {
         assert_eq!(t.sdr.center_hz, NOAA - 100_000);
         assert_eq!((t.sdr.ppm, t.sdr.gain_db), (-2, Some(20.0)));
         assert!(t.rtl_tcp_args().contains(&(NOAA - 100_000).to_string()));
+        // SDRplay: no overall gain to override; without --gain its gains are kept.
+        let rsp = cfg(
+            "source = \"soapy\"\nargs = \"driver=sdrplay\"\nsample_rate = 2_016_000\ngains = { IFGR = 45, RFGR = 6 }",
+        );
+        let e = tuned_config(&rsp, &o).unwrap_err().to_string();
+        assert!(e.contains("--gain does not apply to SDRplay"), "{e}");
+        let t = tuned_config(
+            &rsp,
+            &Opts {
+                gain_db: None,
+                ..o.clone()
+            },
+        )
+        .unwrap();
+        assert!(
+            t.soapy_args()
+                .join(" ")
+                .contains("--gain-element IFGR=45 --gain-element RFGR=6")
+        );
         // Too close to DC, outside the span, bad options.
         for bad in [
             Opts {

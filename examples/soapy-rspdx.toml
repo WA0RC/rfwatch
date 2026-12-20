@@ -1,11 +1,16 @@
-# UNTESTED: written from the SoapySDRPlay3 and SDRplay API docs; no RSPdx has
-# run this config yet (hardware test tracked in #22). Check `rfwatch check-config`
-# and the helper's "streaming ..." log line on first use.
+# SDRplay RSPdx / RSPdx-R2 on the home DMR hotspot, 438.650 MHz (UHF).
+# ferro-pi5 (MMDVM duplex, 10 mW a few metres away), the same channel as
+# home-dmr.toml, so the two receivers can be compared at one placement (#22).
 #
-# SDRplay RSPdx / RSPdx-R2 through SoapySDR (`sdr.source = "soapy"`, decision 24).
-# The image does NOT include the SDRplay module or the closed SDRplay API
-# (licence question in #22). Provide both, and run `sdrplay_apiService`, as
-# described in docs/host-prep.md ("SDRplay").
+# UNTESTED ON HARDWARE: every value here passes `rfwatch check-config` and
+# matches the SoapySDRPlay3 module and the SDRplay API 3.15 tables, but no RSPdx
+# has run it yet. On first use, check the helper's "streaming ..." log line.
+#
+# The image does not contain the SDRplay API or module (closed licence, decision
+# 36). Install the API on the host, build the module with
+# scripts/build-sdrplay-module.sh, and mount both plus /dev/shm as in
+# docs/host-prep.md §8 "SDRplay". The container needs no USB device for an RSP:
+# the host's sdrplay_apiService owns it.
 
 [station]
 name = "home-rspdx"
@@ -14,31 +19,43 @@ callsign = "NZ0P"
 
 [sdr]
 source = "soapy"
-# `SoapySDRUtil --find` lists the devices and serials; driver=sdrplay alone takes
-# the first RSP.
+# driver=sdrplay turns on the SDRplay checks and gain model (decision 36).
+# Add serial=... (from `SoapySDRUtil --find`) when more than one RSP is attached.
 args = "driver=sdrplay"
-# RSPdx ports: "Antenna A" (default), "Antenna B", "Antenna C" (HF only, below 200 MHz).
+# RSPdx ports: "Antenna A" (SMA, the default), "Antenna B" (SMA), "Antenna C"
+# (BNC, below 200 MHz only, so not here). Write down which port the cable is on.
 antenna = "Antenna A"
-# 2.016 MS/s: at or above the RSP's 2 MS/s hardware minimum, and a multiple of 48 kHz.
-# If the driver picks a different rate, RFWatch logs it and stays down rather than
-# demodulating at the wrong rate.
+# 2.016 MS/s: zero IF, no decimation, a multiple of 48 kHz (integer decimators).
+# The module accepts 2-10.66 MS/s, or 62.5k/96k/125k/192k/250k/384k/500k/768k/1M.
 sample_rate = 2_016_000
-center_hz = 433_550_000
-# SDRplay gain is a *reduction*: IFGR (IF gain reduction, 20-59 dB) and RFGR
-# (LNA state; 0 = most gain, the top state depends on the band). Start with
-# moderate values near a transmitter and watch rfwatch_adc_clip_ratio.
+center_hz = 438_550_000     # 100 kHz below the channel, off the DC spike
+# Gain is a REDUCTION on SDRplay: higher numbers = less gain. RFWatch always sets
+# both elements, so the AGC stays off.
+#   IFGR: IF gain reduction, 20-59 dB.
+#   RFGR: LNA state. RSPdx at 420-1000 MHz: 0-20; dB of LNA reduction per state:
+#         0:0 1:7 2:10 3:13 4:16 5:19 6:22 7:25 8:31 9:34 10:37 ... 20:67
+# Start at IFGR 40, RFGR 4 (16 dB, also the default when gains is unset). If
+# rfwatch_adc_clip_ratio rises, raise RFGR first (front-end overload), then
+# IFGR; if the noise floor (floor_dbfs) is below about -60 dBFS, lower IFGR.
 gains = { IFGR = 40, RFGR = 4 }
-# 1.536 MHz IF filter: the narrowest that passes the whole 2.016 MS/s span.
+# 1.536 MHz IF filter: the widest below the rate (0 picks the same from the rate).
+# Others: 200k, 300k, 600k (narrower, if a strong neighbour sits in the span).
 bandwidth_hz = 1_536_000
-# Native CS16 (14-bit ADC, left-justified by the driver).
+# Native CS16 (14-bit ADC, left-justified by the driver to 16-bit full scale).
 stream_format = "cs16"
-# Notch filters and HDR mode don't matter at UHF; driver defaults are kept.
-# settings = { rfnotch_ctrl = "false", dabnotch_ctrl = "false" }
+# Driver settings, "true"/"false". At UHF leave the defaults:
+#   rfnotch_ctrl  FM broadcast (and MW) notch: no effect at 438 MHz.
+#   dabnotch_ctrl DAB notch (Band III, 174-240 MHz): no effect here.
+#   hdr_ctrl      HDR mode: below 2 MHz only; check-config rejects it here.
+#   biasT_ctrl    5 V on the antenna port: only for an LNA or active antenna.
+# settings = { biasT_ctrl = "false" }
 
 [channel]
-freq_hz = 433_650_000
+freq_hz = 438_650_000
 mode = "dmr"
-bandwidth_hz = 12_500
 
 [id]
-cw = true
+expected_interval_s = 0     # learn it (should come out at 600 s)
+
+[web]
+listen = "0.0.0.0:8090"

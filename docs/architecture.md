@@ -85,7 +85,7 @@ decisions 17 and 28).
   rates (RTL 2.048 MS/s, Airspy 2.5/3/10 MS/s, HackRF, other Soapy devices) add a fractional stage per channel.
 - **SoapySDR helper** (`rfwatch-soapy-rx`, `helpers/soapy-rx`): RFWatch starts it with arguments from
   `Config::soapy_args` (`rfwatch soapy-args` prints them): device string, rate, centre, ppm (if the device supports
-  correction), overall gain or per-element `sdr.gains` (neither = AGC), antenna, bandwidth, driver settings and
+  correction), overall gain or per-element `sdr.gains` (neither = AGC; SDRplay: below), antenna, bandwidth, driver settings and
   format. The helper applies them to RX channel 0, sets up one RX stream (the only stream API it uses, NFR-1),
   writes a header line `RFWSOAPY1\tformat=…\tfull_scale=…\tdriver=…\thardware=…\trate=…\tfreq=…\tgain=…\tantenna=…\tbandwidth=…`,
   then raw IQ. Format: `sdr.stream_format`, or the device's native one if it is cu8/cs8/cs16/cf32, else cs16, else
@@ -93,6 +93,12 @@ decisions 17 and 28).
   mean the same as on other devices. RFWatch checks the header against the config (rate within 0.5 S/s, format if
   pinned) and stays down with a message if it doesn't match. The header fills the status `sdr` block (`tuner` = Soapy
   hardware key, `driver`, `antenna`, `iq_format`, `gain_db`). Helper logs go to RFWatch's stderr.
+- **SDRplay** (`driver=sdrplay`, decision 36, `rfwatch_config::sdrplay`): the closed API and the SoapySDRPlay3 module
+  come from the host (mounted library, module from `scripts/build-sdrplay-module.sh`, `/dev/shm` for the API's
+  shared memory to the host's `sdrplay_apiService`); the image has none of it. `soapy_args` always sends both
+  gain-reduction elements (`IFGR`, `RFGR`; defaults 40 / 4) and `Antenna A` unless set, never `--gain`, so the AGC
+  stays off. `check_device` checks `RFGR` against the LNA states of the reported model at the tuned band and refuses
+  an RSP opened without `driver=sdrplay`.
 - **Receiver**: the channel is shifted to 0 Hz (a phasor NCO: one complex multiply per sample, re-anchored to
   the exact phase every 4096 samples) and decimated in stages (factors 5/4/3/2) to 48 kHz; the last stage
   is the channel filter (`channel.bandwidth_hz`). If `sdr.sample_rate` isn't a multiple of 48 kHz, the stages

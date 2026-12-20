@@ -19,6 +19,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 mod groundtruth;
+pub mod sdrplay;
 pub use groundtruth::{
     DEFAULT_CA_FILE, FERROSPOT_STREAM_PATH, GroundTruth, GroundTruthSource, HttpUrl, parse_http_url,
 };
@@ -245,10 +246,14 @@ pub struct Sdr {
     /// SoapySDR device string for `source = "soapy"`, e.g. `driver=hackrf,serial=...`
     /// or `driver=sdrplay`. Empty = the first device SoapySDR finds.
     pub args: String,
-    /// SoapySDR RX antenna port (e.g. `Antenna A` on an RSPdx). Empty = driver default.
+    /// SoapySDR RX antenna port (e.g. `Antenna B` on an RSPdx). Empty = driver
+    /// default; for `driver=sdrplay`, [`sdrplay::DEFAULT_ANTENNA`].
     pub antenna: String,
     /// Per-element gains in dB for `soapy` (e.g. `{ LNA = 16, VGA = 20 }` on a
     /// `HackRF`). When set, `gain_db` is not sent. Element names are the driver's.
+    /// For `driver=sdrplay`: `{ IFGR = <20..59 dB reduction>, RFGR = <LNA state> }`,
+    /// both or neither (neither = [`sdrplay::default_gains`]); `gain_db` is never
+    /// sent and the AGC stays off (decision 36).
     pub gains: BTreeMap<String, f32>,
     /// Analog bandwidth for `soapy`; 0 = driver default.
     pub bandwidth_hz: u32,
@@ -276,6 +281,184 @@ impl Sdr {
     pub fn resolved_file_format(&self) -> Option<FileFormat> {
         self.file_format
             .or_else(|| FileFormat::from_path(&self.file))
+    }
+
+    /// The SoapySDR driver named in `args` (`driver=...`), if any.
+    #[must_use]
+    pub fn soapy_driver(&self) -> Option<&str> {
+        self.args.split(',').find_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            (k.trim() == "driver").then(|| v.trim())
+        })
+    }
+
+    /// `source = "soapy"` with `driver=sdrplay`: the SDRplay gain model applies.
+    #[must_use]
+    pub fn is_sdrplay(&self) -> bool {
+        self.source == SourceKind::Soapy && self.soapy_driver() == Some(sdrplay::DRIVER)
+    }
+
+    /// The gain elements sent to the helper: `gains`, or for SDRplay with none
+    /// set, [`sdrplay::default_gains`] (so the AGC stays off).
+    #[must_use]
+    pub fn effective_gains(&self) -> std::borrow::Cow<'_, BTreeMap<String, f32>> {
+        if self.gains.is_empty() && self.is_sdrplay() {
+            std::borrow::Cow::Owned(sdrplay::default_gains())
+        } else {
+            std::borrow::Cow::Borrowed(&self.gains)
+        }
+    }
+
+    /// The antenna sent to the helper: `antenna`, or for SDRplay with none set,
+    /// [`sdrplay::DEFAULT_ANTENNA`].
+    #[must_use]
+    pub fn effective_antenna(&self) -> &str {
+        if self.antenna.is_empty() && self.is_sdrplay() {
+            sdrplay::DEFAULT_ANTENNA
+        } else {
+            &self.antenna
+        }
+    }
+
+    /// Whether `settings` turns the RSPdx HDR mode on.
+    #[must_use]
+    pub fn sdrplay_hdr(&self) -> bool {
+        self.settings.get("hdr_ctrl").is_some_and(|v| v == "true")
+    }
+
+    /// `sdr.gains` for SDRplay: IFGR and RFGR only, both or neither, whole numbers.
+    fn validate_sdrplay_gains(&self, bad: &mut impl FnMut(&str, String)) {
+        use sdrplay::{GAIN_ELEMENTS, IFGR_DB, RFGR_MAX, whole};
+        for k in self.gains.keys() {
+            if !GAIN_ELEMENTS.contains(&k.as_str()) {
+                bad(
+                    "sdr.gains",
+                    format!(
+                        "'{k}' is not an SDRplay gain element; use IFGR (IF gain reduction, {}-{} dB) and RFGR (LNA state, 0 = most gain)",
+                        IFGR_DB.start(),
+                        IFGR_DB.end()
+                    ),
+                );
+            }
+        }
+        if !self.gains.is_empty() && GAIN_ELEMENTS.iter().any(|e| !self.gains.contains_key(*e)) {
+            bad(
+                "sdr.gains",
+                "set both IFGR and RFGR (or neither for the defaults); a missing one would stay at the driver's default (IFGR 50, LNA state 0 = full LNA gain)".into(),
+            );
+        }
+        if let Some(&v) = self.gains.get("IFGR")
+            && whole(v, IFGR_DB).is_none()
+        {
+            bad(
+                "sdr.gains",
+                format!(
+                    "IFGR = {v}: a whole number of dB within {}..{} (gain reduction: higher = less gain)",
+                    IFGR_DB.start(),
+                    IFGR_DB.end()
+                ),
+            );
+        }
+        if let Some(&v) = self.gains.get("RFGR")
+            && whole(v, 0..=RFGR_MAX).is_none()
+        {
+            bad(
+                "sdr.gains",
+                format!(
+                    "RFGR = {v}: an LNA state, a whole number within 0..{RFGR_MAX} (the top state depends on the model and band; RSPdx: 0..26 at 60-250 MHz, 0..20 at 420-1000 MHz)"
+                ),
+            );
+        }
+    }
+
+    /// Extra checks for `driver=sdrplay` (decision 36): the two gain-reduction
+    /// elements, the module's rates, IF filters, ports and settings. The LNA state
+    /// is checked against the model and band once the device reports its model.
+    fn validate_sdrplay(&self, bad: &mut impl FnMut(&str, String)) {
+        use sdrplay::BOOL_SETTINGS;
+        self.validate_sdrplay_gains(bad);
+        if !sdrplay::rate_ok(self.sample_rate) {
+            bad(
+                "sdr.sample_rate",
+                format!(
+                    "{} S/s is not an SDRplay rate: one of {:?} or {}-{} S/s (e.g. 2016000)",
+                    self.sample_rate,
+                    sdrplay::FIXED_RATES,
+                    sdrplay::RATE_RANGE.start(),
+                    sdrplay::RATE_RANGE.end()
+                ),
+            );
+        }
+        if self.bandwidth_hz != 0 {
+            if !sdrplay::BANDWIDTHS_HZ.contains(&self.bandwidth_hz) {
+                bad(
+                    "sdr.bandwidth_hz",
+                    format!(
+                        "0 (from the rate) or an SDRplay IF filter: {:?}",
+                        sdrplay::BANDWIDTHS_HZ
+                    ),
+                );
+            } else if self.bandwidth_hz > self.sample_rate {
+                bad(
+                    "sdr.bandwidth_hz",
+                    format!(
+                        "{} Hz is wider than sdr.sample_rate {} S/s; the excess aliases into the band",
+                        self.bandwidth_hz, self.sample_rate
+                    ),
+                );
+            }
+        }
+        let antenna = self.effective_antenna();
+        if !sdrplay::ANTENNAS.contains(&antenna) {
+            bad(
+                "sdr.antenna",
+                format!(
+                    "'{antenna}' is not an SDRplay port: one of {:?}",
+                    sdrplay::ANTENNAS
+                ),
+            );
+        } else if let Some(max) = sdrplay::antenna_max_hz(antenna)
+            && self.center_hz > max
+        {
+            bad(
+                "sdr.antenna",
+                format!(
+                    "'{antenna}' covers up to {} MHz only; use 'Antenna A' or 'Antenna B' at {} Hz",
+                    max / 1_000_000,
+                    self.center_hz
+                ),
+            );
+        }
+        if matches!(self.stream_format, Some(FileFormat::Cu8 | FileFormat::Cs8)) {
+            bad(
+                "sdr.stream_format",
+                "SDRplay streams cs16 (native, 14-bit ADC) or cf32".into(),
+            );
+        }
+        for (k, v) in &self.settings {
+            if k == "agc_setpoint" {
+                bad(
+                    "sdr.settings",
+                    "agc_setpoint: RFWatch keeps the SDRplay AGC off (it would move the gain under the clip and SNR readings); set sdr.gains IFGR/RFGR instead".into(),
+                );
+            } else if !BOOL_SETTINGS.contains(&k.as_str()) {
+                bad(
+                    "sdr.settings",
+                    format!("'{k}' is not an SDRplay setting: one of {BOOL_SETTINGS:?}"),
+                );
+            } else if v != "true" && v != "false" {
+                bad(
+                    "sdr.settings",
+                    format!("{k} = \"{v}\": \"true\" or \"false\""),
+                );
+            }
+        }
+        if self.sdrplay_hdr() && self.center_hz >= sdrplay::HDR_MAX_HZ {
+            bad(
+                "sdr.settings",
+                "hdr_ctrl = \"true\": the RSPdx HDR mode only works below 2 MHz; leave it off at VHF/UHF".into(),
+            );
+        }
     }
 
     /// Checks for `source = "soapy"`. Device ranges (rate, gain, antenna names,
@@ -347,8 +530,11 @@ impl Sdr {
         if self.bias_tee {
             bad(
                 "sdr.bias_tee",
-                "rtl_tcp only; for soapy set the driver's setting in sdr.settings (e.g. biastee = \"true\" for rtlsdr, bias_tx = \"true\" for hackrf)".into(),
+                "rtl_tcp only; for soapy set the driver's setting in sdr.settings (e.g. biastee = \"true\" for rtlsdr, bias_tx = \"true\" for hackrf, biasT_ctrl = \"true\" for sdrplay)".into(),
             );
+        }
+        if self.is_sdrplay() {
+            self.validate_sdrplay(bad);
         }
     }
 }
@@ -1382,7 +1568,8 @@ impl Config {
     }
 
     /// Arguments for `rfwatch-soapy-rx` (`source = "soapy"`). Each value is one argv
-    /// entry (no shell). `gains` replaces `gain_db`; neither = AGC.
+    /// entry (no shell). `gains` replaces `gain_db`; neither = AGC. SDRplay always
+    /// gets both gain-reduction elements (AGC off) and never `--gain` (decision 36).
     #[must_use]
     pub fn soapy_args(&self) -> Vec<String> {
         let s = &self.sdr;
@@ -1398,20 +1585,22 @@ impl Config {
             a.push("--ppm".into());
             a.push(s.ppm.to_string());
         }
-        if s.gains.is_empty() {
+        let gains = s.effective_gains();
+        if gains.is_empty() {
             if let Some(g) = s.gain_db {
                 a.push("--gain".into());
                 a.push(format!("{g}"));
             }
         } else {
-            for (k, v) in &s.gains {
+            for (k, v) in gains.iter() {
                 a.push("--gain-element".into());
                 a.push(format!("{k}={v}"));
             }
         }
-        if !s.antenna.is_empty() {
+        let antenna = s.effective_antenna();
+        if !antenna.is_empty() {
             a.push("--antenna".into());
-            a.push(s.antenna.clone());
+            a.push(antenna.into());
         }
         if s.bandwidth_hz != 0 {
             a.push("--bandwidth".into());
@@ -1586,6 +1775,7 @@ mode = "dmr"
             "wa0rc-dstar.toml",
             "wa0rc-dmr.toml",
             "soapy-rspdx.toml",
+            "soapy-rspdx-vhf.toml",
             "home-testbed-multichannel.toml",
         ] {
             let p = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1903,6 +2093,189 @@ mode = "dmr"
         .unwrap();
         assert_eq!(e.sdr.args, "driver=hackrf");
         assert_eq!(e.sdr.stream_format, Some(FileFormat::Cs8));
+    }
+
+    const SDRPLAY_UHF: &str = r#"
+[sdr]
+source = "soapy"
+args = "driver=sdrplay"
+sample_rate = 2_016_000
+center_hz = 438_550_000
+[channel]
+freq_hz = 438_650_000
+mode = "dmr"
+"#;
+
+    /// `SDRPLAY_UHF` with `extra` appended to `[sdr]` (TOML keys).
+    fn sdrplay(extra: &str) -> Result<Config, Error> {
+        let text = SDRPLAY_UHF.replace(
+            "center_hz = 438_550_000\n",
+            &format!("center_hz = 438_550_000\n{extra}\n"),
+        );
+        Config::from_parts(&text, &env(&[]))
+    }
+
+    #[test]
+    fn sdrplay_defaults_keep_agc_off_and_use_antenna_a() {
+        let cfg = sdrplay("").unwrap();
+        assert!(cfg.sdr.is_sdrplay());
+        assert!(
+            cfg.sdr.gains.is_empty(),
+            "defaults are applied when building argv, not stored"
+        );
+        // gain_db (default 10) is never sent; both elements are, so the helper
+        // turns the AGC off.
+        assert_eq!(
+            cfg.soapy_args().join(" "),
+            "--args driver=sdrplay --rate 2016000 --freq 438550000 --gain-element IFGR=40 --gain-element RFGR=4 --antenna Antenna A --format auto"
+        );
+        // Explicit values win; the antenna is passed as one argv entry.
+        let explicit = sdrplay("gains = { IFGR = 50, RFGR = 8 }\nantenna = \"Antenna B\"\nsettings = { rfnotch_ctrl = \"true\", biasT_ctrl = \"false\" }").unwrap();
+        let argv = explicit.soapy_args();
+        let has = |x: &[&str]| argv.windows(x.len()).any(|w| w == x);
+        assert!(
+            has(&["--gain-element", "IFGR=50", "--gain-element", "RFGR=8"]),
+            "{argv:?}"
+        );
+        assert!(has(&["--antenna", "Antenna B"]), "{argv:?}");
+        assert!(
+            has(&[
+                "--setting",
+                "biasT_ctrl=false",
+                "--setting",
+                "rfnotch_ctrl=true"
+            ]),
+            "{argv:?}"
+        );
+        assert!(!argv.iter().any(|x| x == "--gain"), "{argv:?}");
+        // The driver key is found anywhere in the device string.
+        let mut sdr = cfg.sdr.clone();
+        sdr.args = "serial=2407 , driver = sdrplay".into();
+        assert!(sdr.is_sdrplay());
+        sdr.args = "driver=sdrplay3".into();
+        assert!(!sdr.is_sdrplay());
+        // Other drivers keep the generic rules: no defaults, any element names.
+        let hackrf = Config::from_parts(
+            "[sdr]\nsource = \"soapy\"\nargs = \"driver=hackrf\"\nsample_rate = 2_016_000\ngains = { AMP = 0, LNA = 16, VGA = 20 }\n[channel]\nfreq_hz = 438_650_000\n",
+            &env(&[]),
+        )
+        .unwrap();
+        assert!(!hackrf.sdr.is_sdrplay());
+        assert!(
+            hackrf.soapy_args().join(" ").contains(
+                "--gain-element AMP=0 --gain-element LNA=16 --gain-element VGA=20 --format"
+            )
+        );
+        assert!(!hackrf.soapy_args().iter().any(|x| x == "--antenna"));
+    }
+
+    #[test]
+    fn sdrplay_config_is_validated() {
+        for (extra, path, ok) in [
+            ("gains = { IFGR = 20, RFGR = 0 }", "", true),
+            ("gains = { IFGR = 59, RFGR = 27 }", "", true),
+            ("gains = { LNA = 16, VGA = 20 }", "sdr.gains", false),
+            (
+                "gains = { IFGR = 40, RFGR = 4, LNA = 1 }",
+                "sdr.gains",
+                false,
+            ),
+            ("gains = { IFGR = 40 }", "sdr.gains", false),
+            ("gains = { RFGR = 4 }", "sdr.gains", false),
+            ("gains = { IFGR = 19, RFGR = 4 }", "sdr.gains", false),
+            ("gains = { IFGR = 60, RFGR = 4 }", "sdr.gains", false),
+            ("gains = { IFGR = 40.5, RFGR = 4 }", "sdr.gains", false),
+            ("gains = { IFGR = 40, RFGR = 28 }", "sdr.gains", false),
+            ("gains = { IFGR = 40, RFGR = -1 }", "sdr.gains", false),
+            ("gains = { IFGR = 40, RFGR = 3.5 }", "sdr.gains", false),
+            ("bandwidth_hz = 1_536_000", "", true),
+            ("bandwidth_hz = 600_000", "", true),
+            ("bandwidth_hz = 1_000_000", "sdr.bandwidth_hz", false),
+            ("bandwidth_hz = 5_000_000", "sdr.bandwidth_hz", false),
+            ("antenna = \"Antenna B\"", "", true),
+            ("antenna = \"Antenna D\"", "sdr.antenna", false),
+            ("antenna = \"Antenna C\"", "sdr.antenna", false),
+            ("antenna = \"Tuner 1 Hi-Z\"", "sdr.antenna", false),
+            ("antenna = \"Tuner 2 50 ohm\"", "", true),
+            ("stream_format = \"cs16\"", "", true),
+            ("stream_format = \"cf32\"", "", true),
+            ("stream_format = \"cs8\"", "sdr.stream_format", false),
+            (
+                "settings = { rfnotch_ctrl = \"true\", dabnotch_ctrl = \"false\", iqcorr_ctrl = \"true\" }",
+                "",
+                true,
+            ),
+            ("settings = { biasT_ctrl = \"true\" }", "", true),
+            (
+                "settings = { rfnotch_ctrl = \"yes\" }",
+                "sdr.settings",
+                false,
+            ),
+            (
+                "settings = { agc_setpoint = \"-30\" }",
+                "sdr.settings",
+                false,
+            ),
+            ("settings = { bias_tx = \"true\" }", "sdr.settings", false),
+            ("settings = { hdr_ctrl = \"true\" }", "sdr.settings", false),
+            ("settings = { hdr_ctrl = \"false\" }", "", true),
+            ("bias_tee = true", "sdr.bias_tee", false),
+        ] {
+            let r = sdrplay(extra);
+            assert_eq!(r.is_ok(), ok, "{extra}: {r:?}");
+            if let Err(Error::Invalid(p)) = r {
+                assert!(p.iter().all(|x| x.path == path), "{extra}: {p:?}");
+            }
+        }
+        // Antenna C is fine below 200 MHz (VHF).
+        let vhf = SDRPLAY_UHF
+            .replace("438_550_000", "145_130_000")
+            .replace("438_650_000", "145_230_000")
+            .replace("[channel]", "antenna = \"Antenna C\"\n[channel]");
+        assert!(Config::from_parts(&vhf, &env(&[])).is_ok());
+        // Rates: the module's list up to 2 MS/s, any rate from 2 to 10.66 MS/s.
+        for (rate, ok) in [
+            ("2016000", true),
+            ("2000000", true),
+            ("2400000", true),
+            ("8064000", true),
+            ("960000", false),
+            ("1920000", false),
+            ("10752000", false),
+        ] {
+            let r = Config::from_parts(SDRPLAY_UHF, &env(&[("RFWATCH_SDR_SAMPLE_RATE", rate)]));
+            assert_eq!(r.is_ok(), ok, "{rate}: {r:?}");
+            if let Err(Error::Invalid(p)) = r {
+                assert!(
+                    p.iter().all(|x| x.path == "sdr.sample_rate"),
+                    "{rate}: {p:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sdrplay_examples_use_valid_lna_states() {
+        for (f, freq, gr_db) in [
+            ("soapy-rspdx.toml", 438_650_000, 16),
+            ("soapy-rspdx-vhf.toml", 145_230_000, 24),
+        ] {
+            let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples")
+                .join(f);
+            let c = Config::from_parts(&std::fs::read_to_string(&p).unwrap(), &env(&[])).unwrap();
+            assert!(c.sdr.is_sdrplay(), "{f}");
+            assert_eq!(c.channel().freq_hz, freq, "{f}");
+            assert_eq!(c.sdr.effective_antenna(), "Antenna A", "{f}");
+            let rfgr = c.sdr.effective_gains()["RFGR"] as u8;
+            let n = sdrplay::lna_states("RSPdx", c.sdr.center_hz, "Antenna A", false).unwrap();
+            assert!(rfgr < n, "{f}: RFGR {rfgr} of {n}");
+            assert_eq!(
+                sdrplay::rspdx_lna_gr_db("RSPdx", c.sdr.center_hz, rfgr, false),
+                Some(gr_db),
+                "{f}"
+            );
+        }
     }
 
     #[test]

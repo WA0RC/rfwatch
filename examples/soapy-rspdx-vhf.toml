@@ -1,0 +1,49 @@
+# SDRplay RSPdx / RSPdx-R2 on KD0JWD, DMR repeater output 145.230 MHz (VHF),
+# the same channel as wa0rc-dmr.toml.
+#
+# UNTESTED ON HARDWARE: every value here passes `rfwatch check-config` and
+# matches the SoapySDRPlay3 module and the SDRplay API 3.15 tables, but no RSPdx
+# has run it yet. Host setup (API, module, /dev/shm): docs/host-prep.md §8
+# "SDRplay".
+#
+# At the club site the RSPdx sits next to the UHF transmitters (WA0RC-B, 25 W on
+# 442.525 MHz). Its preselector puts 145 MHz in a different filter band from
+# 442 MHz, which is the reason to try it there (#17); an external 2 m band-pass
+# still helps.
+
+[station]
+name = "KD0JWD"
+site = "wa0rc"
+callsign = "KD0JWD"
+
+[sdr]
+source = "soapy"
+args = "driver=sdrplay"
+# "Antenna C" (BNC) also covers 145 MHz; A is the default and works on every band.
+antenna = "Antenna A"
+sample_rate = 2_016_000
+center_hz = 145_130_000     # 100 kHz below the channel
+# Gain REDUCTION: higher = less gain; the AGC stays off.
+#   IFGR: 20-59 dB.
+#   RFGR: LNA state. RSPdx at 60-250 MHz: 0-26; dB of LNA reduction per state:
+#         0:0 1:3 2:6 3:9 4:12 5:15 6:24 7:27 8:30 9:33 10:36 ... 26:84
+# Next to the repeater site's transmitters start with more LNA reduction than
+# the default (RFGR 4 = 12 dB here): RFGR 6 = 24 dB. Raise RFGR while
+# rfwatch_adc_clip_ratio is above 0, then set IFGR for a floor near -50 dBFS.
+gains = { IFGR = 40, RFGR = 6 }
+bandwidth_hz = 1_536_000
+stream_format = "cs16"
+# The FM broadcast notch (88-108 MHz) can help at VHF next to a strong FM
+# station: it cuts intermodulation into 2 m. Off by default; try it if the
+# noise floor rises with the FM band.
+settings = { rfnotch_ctrl = "false" }
+
+[channel]
+freq_hz = 145_230_000
+mode = "dmr"
+
+[id]
+beacon = false              # MMDVM-style roaming beacons don't apply to the XPR
+
+[web]
+listen = "0.0.0.0:8091"
