@@ -14,6 +14,11 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+mod groundtruth;
+pub use groundtruth::{
+    DEFAULT_CA_FILE, FERROSPOT_STREAM_PATH, GroundTruth, GroundTruthSource, HttpUrl, parse_http_url,
+};
+
 /// Sample rate of the demodulated audio handed to the decoder (DSD-neo's default).
 pub const AUDIO_RATE: u32 = 48_000;
 
@@ -22,7 +27,14 @@ pub const ENV_PREFIX: &str = "RFWATCH_";
 
 /// Sections that may be overridden from the environment.
 const SECTIONS: &[&str] = &[
-    "station", "sdr", "channel", "id", "decoder", "export", "web",
+    "station",
+    "sdr",
+    "channel",
+    "id",
+    "decoder",
+    "export",
+    "web",
+    "groundtruth",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -35,6 +47,7 @@ pub struct Config {
     pub decoder: Decoder,
     pub export: Export,
     pub web: Web,
+    pub groundtruth: GroundTruth,
 }
 
 /// What is being watched. `name` becomes the `station` label on every event and metric.
@@ -583,6 +596,7 @@ impl Config {
         if !(100..=200_000).contains(&self.web.query_history) {
             bad("web.query_history", "must be 100-200000".into());
         }
+        p.extend(self.groundtruth.problems());
         p
     }
 

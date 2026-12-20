@@ -3,6 +3,7 @@
 mod decoder;
 mod event;
 mod export;
+mod groundtruth;
 mod monitor;
 mod pipeline;
 mod query;
@@ -359,6 +360,14 @@ async fn run(cfg: Config, exit_at_eof: bool) -> anyhow::Result<()> {
         ));
     }
 
+    let (gt_tx, mut gt_rx) = mpsc::channel::<groundtruth::GtMsg>(256);
+    let mut gt_open = cfg.groundtruth.source != rfwatch_config::GroundTruthSource::None;
+    if gt_open {
+        tokio::spawn(groundtruth::client::run(cfg.groundtruth.clone(), gt_tx));
+    } else {
+        drop(gt_tx);
+    }
+
     let app = web::App::new(
         Arc::clone(&monitor),
         events_tx.clone(),
@@ -416,6 +425,12 @@ async fn run(cfg: Config, exit_at_eof: bool) -> anyhow::Result<()> {
                         emit(evs);
                     }
                     None => dec_open = false,
+                }
+            }
+            msg = gt_rx.recv(), if gt_open => {
+                match msg {
+                    Some(msg) => lock()?.on_groundtruth(msg, now_unix()),
+                    None => gt_open = false,
                 }
             }
             _ = tick.tick() => {
