@@ -31,7 +31,7 @@ check() {
   out=$(run -e QEMU_CPU="$cpu" "$@" 2>&1) || rc=$?
   echo "$out" | head -5
   [ "$rc" -lt 128 ] || fail "$what killed by signal $((rc - 128)) (rc $rc) on $cpu"
-  echo "ok: $what (rc $rc)"
+  echo "ran: $what (rc $rc)"
   return "$rc"
 }
 check "rfwatch --version" "$image" --version || fail "rfwatch --version rc $?"
@@ -40,6 +40,9 @@ check "dsd-neo -h" --entrypoint /usr/local/bin/dsd-neo "$image" -h || fail "dsd-
 # rtl_tcp -h exits non-zero by design; only a signal death is fatal.
 check "rtl_tcp -h" --entrypoint /usr/bin/rtl_tcp "$image" -h || true
 # Exercise the Rust DSP path too: synthesize a short recording.
-check "rfwatch synth" --tmpfs /tmp --entrypoint /usr/local/bin/rfwatch "$image" \
+check "rfwatch synth" --tmpfs /tmp -e RFWATCH_CONFIG=/nonexistent \
+  -e RFWATCH_STATION_NAME=arm64 -e RFWATCH_STATION_CALLSIGN=NZ0P \
+  -e RFWATCH_CHANNEL_FREQ_HZ=433650000 -e RFWATCH_CHANNEL_MODE=dmr \
+  -e RFWATCH_SDR_SAMPLE_RATE=240000 --entrypoint /usr/local/bin/rfwatch "$image" \
   synth --out /tmp/s.cu8 --seconds 2 || fail "rfwatch synth rc $?"
 echo "ARM64 CHECK OK ($image on $cpu)"
