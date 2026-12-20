@@ -39,7 +39,10 @@ GitHub issues, one milestone per phase (0 spike on real RF, 1 MVP, 2 ID learning
   and end, kind, CW decodes; no callsigns of users or radio IDs). The `id_gap` tests feed it through `Monitor` as
   receiver and decoder events with a 1 s tick and check the gaps against the figures worked out from the same data
   by hand: ferro-2w 5 runs and 41 transmissions past 10 min, ferro-pi5 5 runs (worst 1859 s between CW IDs), or 2
-  runs and 4 transmissions when beacons count as IDs. Recording events instead of IQ keeps a night in 13 KB; take a
+  runs and 4 transmissions when beacons count as IDs. The ID learner's test (decision 38) replays the same night with
+  and without the rigs' `expected_interval_s = 600` and pins every CW `id_overdue`: start-up (nothing learned yet),
+  one ID on pi5 that came 93 s later than the learned after-traffic delay, and the replay's silent last 25 min,
+  where the IDs really stop. Recording events instead of IQ keeps a night in 13 KB; take a
   new dump with `GET /api/v1/history?since=...&limit=5000` when a detector needs the timing of real traffic.
 - **Real RF (phase 0):** record IQ from the home rigs with `rtl_sdr`, keep the captures as fixtures, and check the
   decoder path against what the rigs logged (FerroSpot MQTT `received network` lines = transmitted to RF).

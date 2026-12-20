@@ -16,6 +16,7 @@ import {
 } from "./api";
 import {
   ID_MODE_LABEL,
+  idPatternText,
   KIND_LABEL,
   airDetail,
   fmtAgo,
@@ -310,6 +311,7 @@ export function IdCard({
   const learned = e.learned_period_s ?? extra?.learned_period_s ?? null;
   const dec = extra?.last_decode;
   const call = callsign || "the callsign";
+  const pattern = idPatternText(e.pattern ?? extra?.pattern, e.after_traffic_s ?? extra?.after_traffic_s);
   return (
     <section class={`card id ${state}`} aria-label={label}>
       <h2>{label}</h2>
@@ -336,6 +338,12 @@ export function IdCard({
         <dd>
           {fmtPeriod(e.period_s)} <span class="muted">· {ID_MODE_LABEL[e.mode] ?? e.mode}</span>
         </dd>
+        {pattern && (
+          <>
+            <dt>Pattern</dt>
+            <dd>{pattern}</dd>
+          </>
+        )}
         <dt>Confidence</dt>
         <dd>
           {Math.round(e.confidence * 100)} % <span class="muted">· ±{fmtPeriod(e.tolerance_s)}</span>

@@ -52,7 +52,8 @@ That's about 2 100 events, or **620 KB of raw JSON, per monitor per day**, and *
 `rf_start` makes up 40 % of the events but only 28 % of the bytes, and `rf_end` carries the same `start` anyway.
 
 The `id_overdue`/`id_ok` pairs on ferro-pi5 (41 a day each) are the CW learner flapping: it learned 486 s against a
-configured 600 s. That's a learner/config matter, not a budget one. It costs about 0.3 MB/month.
+configured 600 s. That's a learner/config matter, not a budget one. It costs about 0.3 MB/month. Decision 38
+(#11) makes the learner defer the ID while the channel is busy; the overnight replay drops to 2-3 a rig in 5 h.
 
 ### Metrics
 

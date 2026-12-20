@@ -122,6 +122,21 @@ export const KIND_LABEL: Record<string, string> = {
   beacon: "beacon",
 };
 
+/** The learned ID pattern in words (decision 38). */
+export function idPatternText(pattern: string | null | undefined, afterTraffic: number | null | undefined): string | null {
+  const after = afterTraffic === null || afterTraffic === undefined ? null : fmtPeriod(afterTraffic);
+  switch (pattern) {
+    case "periodic":
+      return "periodic";
+    case "activity":
+      return after ? `after traffic only (${after} after it ends)` : "after traffic only";
+    case "deferred":
+      return `periodic when idle, deferred while busy${after ? `, ${after} after traffic` : ""}`;
+    default:
+      return null;
+  }
+}
+
 export const ID_MODE_LABEL: Record<string, string> = {
   learning: "learning",
   periodic: "periodic",

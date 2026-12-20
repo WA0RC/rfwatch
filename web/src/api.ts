@@ -21,8 +21,14 @@ export interface SdrStatus {
   bias_tee?: boolean;
 }
 
+export type IdPattern = "periodic" | "activity" | "deferred";
+
 export interface IdEstimate {
   mode: "learning" | "periodic" | "activity_triggered" | "configured";
+  /** Learned ID pattern (decision 38); null while learning, absent on older servers. */
+  pattern?: IdPattern | null;
+  /** Learned delay from the end of traffic to the ID, when steady. */
+  after_traffic_s?: number | null;
   period_s: number | null;
   learned_period_s: number | null;
   tolerance_s: number;
@@ -130,6 +136,8 @@ export interface IdSummary {
   learned_period_s: number | null;
   configured_period_s: number | null;
   id_mode: IdEstimate["mode"];
+  pattern?: IdPattern | null;
+  after_traffic_s?: number | null;
   confidence: number;
   expected_next: string | null;
   expected_in_s: number | null;

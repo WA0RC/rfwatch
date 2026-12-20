@@ -26,7 +26,7 @@
 |---|---|
 | `crates/rfwatch-config` | Config model (`[channel]` or `[[channel]]`, normalised to a list), TOML + env overrides, validation and the channel plan, `rtl_tcp` / DSD-neo argument builders |
 | `crates/rfwatch-dsp` | Pure DSP, no I/O: `Receiver` (IQ bytes + `IqFormat` in → audio + carrier/CW events), `MultiReceiver` (one IQ stream, N channels), sample formats (`iq`), filters, discriminator, carrier detector, CW decoder, carrier frequency meter for `calibrate` (`calibrate`), synthesizer (one channel, or several in one stream with `MultiSynth`; any sample format) |
-| `crates/rfwatch-learn` | `IdLearner`: ID period, mode, next expected, overdue |
+| `crates/rfwatch-learn` | `IdLearner`: ID period, mode, pattern (periodic / activity / deferred), after-traffic delay, next expected, overdue |
 | `crates/rfwatch` | The service: sources, DSP thread, decoder supervisor, `Monitor`, ground-truth client and correlator, exporters, web server, CLI |
 | `web/` | Preact UI, embedded into the binary at build time (`rust-embed`) |
 | `upstream/` | DSD-neo and mbelib-neo submodules, built into the image |
@@ -144,9 +144,20 @@ decisions 17 and 28).
   does not match the callsign, then `cw_match` is false and the ID learner is not fed), `beacon` (DMR channel, undecoded,
   0.3-5 s, if `id.beacon`), `carrier` (anything else).
 - **ID learners**: one set per channel, one learner per ID kind (`cw`, `beacon`), configured by `[id]` plus the
-  channel's `[channel.id]`. `call` and `carrier` transmissions count as activity, which
-  separates periodic IDs from activity-triggered ones. `tick` (every 0.5 s) emits `id_overdue` / `id_ok` on changes.
-- **Transmitting without an ID** (`idgap.rs`, decision 37): the learners judge periodic IDs; this tracker judges the
+  channel's `[channel.id]`. `call` and `carrier` transmissions (start and end) and decodes without a carrier count
+  as activity, and the learner is told while a carrier is on the air. `tick` (every 0.5 s) emits `id_overdue` /
+  `id_ok` on changes. The learner (decision 38) looks at each gap between IDs: its length, and the delay from the
+  end of its last transmission to the ID. If most of those delays agree (within 10 % or 10 s, at least 3 and 60 %),
+  the station sends its ID a steady time after traffic. With idle gaps too, the pattern is `deferred`: the idle
+  gaps that agree (±2 %) give the ceiling (until two agree, confidence stays under the overdue threshold), and the
+  ID is due at the later of `last + period` and `end of traffic + delay`, never while a carrier is on. That is how
+  MMDVMHost IDs: every 600 s when idle, else about 150 s after the last transmission, so gaps of 168-1859 s are all
+  on time. Without idle gaps it is `activity`; without a steady delay it is `periodic` or `activity` as before
+  (share of IDs with no traffic before them), with the median-of-regular-gaps period. A configured period
+  (`id.expected_interval_s`) replaces the learned ceiling but keeps the deferral. Overdue thus means "idle long
+  enough that an ID was due"; a station that keeps transmitting is never overdue here, which is what the next
+  tracker is for.
+- **Transmitting without an ID** (`idgap.rs`, decision 37): the learners judge whether an ID came when it was due; this tracker judges the
   Part 97.119(a) rule "no transmission ends more than 10 min after the last ID during a communication". Per channel,
   a run (communication) starts with the first transmission after an ID or after `id.id_gap_idle_s` of silence and
   ends at the next ID or that much silence. The clock starts at the last ID, or at the run's first transmission when

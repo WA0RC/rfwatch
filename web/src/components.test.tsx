@@ -111,6 +111,25 @@ describe("IdCard", () => {
     expect(within(card).queryByText("Decoded")).toBeNull();
   });
 
+  it("names the learned ID pattern", () => {
+    const e = { ...dmrStatus.ids.cw, pattern: "deferred" as const, after_traffic_s: 150.3 };
+    render(<IdCard kind="cw" e={e} extra={dmrIds.ids.cw} />);
+    const card = screen.getByRole("region", { name: "CW ID" });
+    expect(within(card).getByText("Pattern").nextElementSibling?.textContent).toBe(
+      "periodic when idle, deferred while busy, 2 min 30 s after traffic",
+    );
+    cleanup();
+    render(<IdCard kind="beacon" e={{ ...dmrStatus.ids.beacon, pattern: "periodic" as const }} />);
+    expect(screen.getByText("Pattern").nextElementSibling?.textContent).toBe("periodic");
+    cleanup();
+    render(<IdCard kind="cw" e={{ ...dmrStatus.ids.cw, pattern: "activity" as const, after_traffic_s: 200 }} />);
+    expect(screen.getByText("Pattern").nextElementSibling?.textContent).toBe("after traffic only (3 min 20 s after it ends)");
+    cleanup();
+    // Learning, or an older server without the field: no row.
+    render(<IdCard kind="cw" e={{ ...dmrStatus.ids.cw, pattern: null }} />);
+    expect(screen.queryByText("Pattern")).toBeNull();
+  });
+
   it("shows an unmatched CW decode", () => {
     const extra = { ...dmrIds.ids.cw, last_decode: { ts: dmrStatus.now, text: "DE N0CALL", wpm: 18.04, pitch_hz: 812, match: false } };
     render(<IdCard kind="cw" e={dmrStatus.ids.cw} extra={extra} callsign="NZ0P" />);
