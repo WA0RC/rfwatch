@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/preact";
-import { App } from "./App";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/preact";
+import { App, PAGE_NAMES } from "./App";
 import type { Status } from "./api";
+import { instances } from "./fixtures/real-rf";
 
 const status: Status = {
   station: "ferro-pi5",
@@ -60,8 +61,10 @@ beforeEach(() => {
   vi.stubGlobal("EventSource", FakeEventSource);
   vi.stubGlobal(
     "fetch",
+    // An older server: no /ids or /rf yet.
     vi.fn(async (url: string) => ({
-      ok: true,
+      ok: !url.includes("/ids") && !url.includes("/rf"),
+      status: 404,
       json: async () =>
         url.includes("signal")
           ? [[1, -61.5, -62.3], [2, -40.1, -62.3]]
@@ -105,12 +108,52 @@ describe("App", () => {
     expect(screen.getByText("Decoder down")).toBeTruthy();
     expect(screen.getByText("Quiet")).toBeTruthy();
     await waitFor(() => expect(screen.getByText("3192577")).toBeTruthy());
-    expect(screen.getByText("TG 9990 · TS2")).toBeTruthy();
+    expect(screen.getByText("TG 9990")).toBeTruthy();
+    expect(screen.getByText("TS2")).toBeTruthy();
+    // Without /rf the receiver card says so instead of showing empty numbers.
+    expect(screen.getByText("Not available from this server.")).toBeTruthy();
   });
 
   it("flags an overdue ID", async () => {
     status.ids.cw = { ...status.ids.cw, overdue: true, late_s: 130, expected_in_s: -190 };
     render(<App />);
     await waitFor(() => expect(screen.getByText("2 min overdue")).toBeTruthy());
+  });
+
+  it("has keyboard page buttons for the phone pages", async () => {
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("ferro-pi5")).toBeTruthy());
+    const nav = screen.getByRole("navigation", { name: "Pages" });
+    const buttons = within(nav).getAllByRole("button");
+    expect(buttons.map((b) => b.textContent)).toEqual(PAGE_NAMES);
+    expect(buttons[0].getAttribute("aria-current")).toBe("page");
+    fireEvent.click(buttons[2]);
+    expect(buttons[2].getAttribute("aria-current")).toBe("page");
+    expect(buttons[0].getAttribute("aria-current")).toBeNull();
+    expect(screen.getByRole("group", { name: "Receiver" })).toBeTruthy();
+  });
+});
+
+describe("App with the recorded test-bed fixture", () => {
+  beforeEach(() => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        const path = new URL(url, "http://x").pathname as keyof typeof instances.dmr;
+        return { ok: path in instances.dmr, status: 200, json: async () => instances.dmr[path] };
+      }),
+    );
+  });
+
+  it("shows decoded calls, the beacon, both ID cards with the CW decode, and the tuner", async () => {
+    render(<App />);
+    await waitFor(() => expect(screen.getAllByText("3131177").length).toBeGreaterThan(0));
+    expect(screen.getAllByText("TG 313136").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("beacon").length).toBe(2);
+    expect(screen.getByRole("region", { name: "DMR beacon" })).toBeTruthy();
+    await waitFor(() => expect(screen.getByText(/24 wpm · 800 Hz/)).toBeTruthy());
+    expect(screen.getByText("R828D")).toBeTruthy();
+    expect(screen.getByText("29.7 dB (set 30 dB)")).toBeTruthy();
+    expect(screen.getByText("Last 10 transmissions")).toBeTruthy();
   });
 });

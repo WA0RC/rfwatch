@@ -22,7 +22,7 @@
     --muted: #59636e;
     --ok: #1a7f37;
     --bad: #cf222e;
-    --warn: #9a6700;
+    --warn: #8a5c00;
     --accent: #0969da;
   }
 }
@@ -183,20 +183,103 @@ td.who {
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
-.kind {
-  font-size: 0.75rem;
-  padding: 0.05rem 0.4rem;
-  border-radius: 4px;
-  background: var(--line);
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
-.kind.call {
+td .sub {
+  font-size: 0.8rem;
+  font-weight: 400;
+  color: var(--muted);
+}
+td.who .to,
+td.who .sub span {
+  font-weight: 400;
+  white-space: nowrap;
+}
+.cfo-inline,
+.phone-only {
+  display: none;
+}
+dd .nowrap {
+  white-space: nowrap;
+}
+td .sub .flag {
+  color: var(--bad);
+  font-weight: 600;
+}
+/* Kind: icon + text; the text stays in the body colour so the badge never relies on hue for contrast. */
+.kind {
+  display: inline-flex;
+  gap: 0.3rem;
+  align-items: center;
+  font-size: 0.78rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  color: var(--fg);
+}
+.icon {
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+.kind .icon {
+  color: var(--muted);
+}
+.kind.call .icon {
   color: var(--accent);
 }
 .kind.cw_id,
 .kind.beacon {
-  color: var(--ok);
-  background: color-mix(in srgb, var(--ok) 14%, transparent);
   font-weight: 600;
+  border-color: color-mix(in srgb, var(--ok) 55%, transparent);
+}
+.kind.cw_id .icon,
+.kind.beacon .icon {
+  color: var(--ok);
+}
+.card h3 {
+  margin: 0.9rem 0 0.2rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+.card.id .state {
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+.card.id .state.ok {
+  color: var(--ok);
+}
+.card.id .state.warn {
+  color: var(--warn);
+}
+.card.id .state.bad {
+  color: var(--bad);
+  font-weight: 600;
+}
+.match {
+  font-size: 0.85rem;
+}
+.match.ok {
+  color: var(--ok);
+}
+.match.bad {
+  color: var(--bad);
+}
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.pagenav {
+  display: none;
 }
 .card.id.warn .big {
   color: var(--warn);
@@ -237,6 +320,16 @@ td.who {
   stroke-dasharray: 3 3;
 }
 
+/* Wide desktop: overview | last heard (two columns) | signal, receiver, totals — everything above the fold. */
+@media (min-width: 1200px) {
+  .pages {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .page:nth-child(2) {
+    grid-row: auto;
+  }
+}
+
 @media (max-width: 900px) and (min-width: 641px) {
   .pages {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -249,13 +342,46 @@ td.who {
 }
 
 @media (max-width: 640px) {
+  .app {
+    display: flex;
+    flex-direction: column;
+    height: 100dvh;
+  }
+  .statusbar {
+    position: static;
+  }
+  .pagenav {
+    display: flex;
+    border-bottom: 1px solid var(--line);
+    background: var(--card);
+  }
+  .pagenav button {
+    flex: 1;
+    background: none;
+    border: 0;
+    border-bottom: 3px solid transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 0.85rem;
+    padding: 0.5rem 0.25rem;
+    cursor: pointer;
+  }
+  .pagenav button[aria-current="page"] {
+    color: var(--fg);
+    font-weight: 600;
+    border-bottom-color: var(--accent);
+  }
+  .pagenav button:focus-visible {
+    outline-offset: -3px;
+  }
   .pages {
     display: flex;
     overflow-x: auto;
     scroll-snap-type: x mandatory;
     gap: 0;
     padding: 0;
-    height: calc(100dvh - 5.5rem);
+    flex: 1;
+    min-height: 0;
   }
   .page {
     flex: 0 0 100%;
@@ -268,8 +394,42 @@ td.who {
     grid-column: auto;
     grid-row: auto;
   }
-  th:nth-child(3),
-  td:nth-child(3) {
+  /* Phone: the offset moves under SNR and level instead of its own column. */
+  th.cfo,
+  td.cfo {
     display: none;
+  }
+  .cfo-inline {
+    display: block;
+  }
+  .phone-only {
+    display: inline;
+  }
+  /* The destination gets its own line so "TG 313136" never splits. */
+  td.who .to {
+    display: block;
+  }
+  .card.heard {
+    padding: 0.75rem 0.5rem;
+  }
+  table {
+    font-size: 0.8rem;
+  }
+  td .sub {
+    font-size: 0.75rem;
+  }
+  th,
+  td {
+    padding: 0.35rem 0.2rem;
+  }
+  th {
+    white-space: normal;
+    vertical-align: bottom;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .pages {
+    scroll-behavior: smooth;
   }
 }
