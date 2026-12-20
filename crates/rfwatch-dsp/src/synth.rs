@@ -417,7 +417,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn single_channel_render_equals_one_channel_multi() {
         let s = Synth::hotspot(240_000, -30_000.0, 3.0, 10.0, "NZ0P");
@@ -505,7 +504,8 @@ mod tests {
         m.render(|b| bytes.extend_from_slice(b));
         let n = 1usize << 16;
         let skip = (from_s * f64::from(RATE)) as usize;
-        let iq = crate::cu8_to_iq(&bytes[2 * skip..2 * (skip + n)]);
+        let mut iq = Vec::new();
+        IqFormat::Cu8.to_iq(&bytes[2 * skip..2 * (skip + n)], &mut iq);
         let mut x: Vec<num_complex::Complex<f64>> = iq
             .iter()
             .enumerate()
@@ -639,7 +639,7 @@ mod tests {
             });
             let mut events = Vec::new();
             for c in bytes.chunks(32_768) {
-                events.extend(rx.process(c).events);
+                events.extend(rx.process(IqFormat::Cu8, c).events);
             }
             let ends: Vec<f32> = events
                 .iter()
