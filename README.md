@@ -21,6 +21,31 @@ frequency and reports what actually went out on the air, independent of the stat
 
 It never transmits and never connects to BrandMeister, reflectors or any other network.
 
+## Screenshots
+
+The web UI of one monitor watching the home test bed's DMR hotspot (438.650 MHz): on air now, the DMR beacon and CW ID
+countdowns with the decoded ID, last heard with decoded DMR IDs and talkgroups, signal, receiver and totals.
+
+![RFWatch web UI, desktop, dark theme](img/screenshots/dashboard-desktop.png)
+
+<details>
+<summary>Light theme</summary>
+
+![RFWatch web UI, desktop, light theme](img/screenshots/dashboard-desktop-light.png)
+
+</details>
+
+On a phone the cards become swipeable pages (Overview, Last heard, Receiver):
+
+<p>
+  <img src="img/screenshots/dashboard-mobile.png" alt="Phone: overview page" width="260">
+  <img src="img/screenshots/dashboard-mobile-heard.png" alt="Phone: last heard, DMR" width="260">
+  <img src="img/screenshots/dashboard-mobile-receiver.png" alt="Phone: receiver page" width="260">
+</p>
+
+The screenshots come from recorded test-bed API responses (`scripts/screenshots.sh --fixture`); see
+[img/screenshots/CAPTURED.md](img/screenshots/CAPTURED.md).
+
 ## Quick start
 
 ```sh
