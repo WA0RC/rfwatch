@@ -90,8 +90,36 @@ prometheus.relabel "rfwatch" {
 Logs: the Loki panels read RFWatch's stdout JSON lines. The default stream selector, the `log_selector` variable
 (`{container=~"rfwatch.*"}`), matches the rig's journal streams (`{cluster="ferrospot-rigs", job="journal",
 container="rfwatch-dmr"}` and `rfwatch-ysf`). The queries then filter on `source=rf-monitor` and on the `station`
-and `site` JSON fields, so stream labels don't need to carry them. If RFWatch ships logs over OTLP instead, the line
-is the OTLP body; check that `| json` still finds `event` before you rely on it.
+and `site` JSON fields, so stream labels don't need to carry them.
+
+### OTLP events on the FerroSpot rigs (logs only)
+
+The rig's Alloy (FerroSpot team's config) runs an `otelcol.receiver.otlp` on the podman bridge gateway,
+`10.88.0.1:4318`, **for logs only**: it forwards them through `otelcol.exporter.loki` to the Unraid Loki with the
+static labels `job="rfwatch"`, `cluster="ferrospot-rigs"`, `host=<rig>`. It has no metrics pipeline, because the
+same Alloy already scrapes `/metrics` (above). So each RFWatch config on a rig sets:
+
+```toml
+[export]
+otlp_endpoint = "http://10.88.0.1:4318"
+otlp_metrics  = false   # required: the receiver drops metrics posts (HTTP 404 / connection reset)
+```
+
+Without `otlp_metrics = false` the logs still arrive, but every metrics push fails and the instance logs
+`OTLP export failing (events are queued) error=metrics: ...` every 30 s. Leave `stdout_json` on (the default):
+the board reads the journal stream.
+
+In Loki the stream is `{job="rfwatch", host="ferro-pi5", instance=<station>}` (`instance` comes from
+`service.instance.id`). The line is the exporter's JSON envelope, and the RFWatch event is its `body`, kept as a
+string, so a plain `| json` does **not** find `event`. Use either the attributes or a second parse:
+
+```logql
+sum by (resources_station) (count_over_time({job="rfwatch"} | json | attributes_event="rf_end" [1h]))
+{job="rfwatch", host="ferro-pi5"} | json body | line_format "{{.body}}" | json | event="rf_end"
+```
+
+Verified on ferro-pi5 on 2026-12-21 (#7): both instances' events arrive in Loki, and there have been no export
+warnings since the switch to logs only.
 
 ## Adding the WA0RC site (wa0rc5070)
 
