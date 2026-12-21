@@ -213,7 +213,7 @@ selected channel (`?channel=`). All three kinds are always present (`inband` sin
 | `confidence` | 0-1 |
 | `expected_next`, `expected_in_s` | next ID due (`null` when none is due). With a steady `after_traffic_s`: the later of `last + period_s` and the end of traffic since the last ID + `after_traffic_s` (`now` while a carrier is on). Otherwise `last + period_s`, moved to a carrier's end + `period_s` whenever a carrier is on the air within 10 s of it, as often as it takes (decision 41) |
 | `tolerance_s` | allowed lateness in force: from the spread of gaps (configured: `id.grace_s`); when the ID is due after traffic, at least the longest after-traffic delay seen minus the usual one (up to that delay again) |
-| `overdue`, `late_s` | as `rfwatch_id_overdue`; seconds past `expected_next + tolerance` |
+| `overdue`, `late_s` | as `rfwatch_id_overdue`; seconds past `expected_next + tolerance`. A `beacon` is not overdue while a carrier that began by then may still turn out to be it (beacon-length so far, or in the decode wait after a beacon-length end; decision 43) |
 | `last_decode` (`cw`, `inband`) | `cw`: last plausible CW decode, matched or not: `ts`, `text`, `wpm`, `pitch_hz`, `match`. `inband`: last transmission whose header named the station: `ts` (its start), `field` (`rpt1`, `rpt2`, `my`, `src`, `alias`), `value` as decoded. `null` if none |
 | `inband_id`, `fields` (`inband` only) | `id.inband_id` in force (`off`, `dstar_rpt`, `callsign`) and the event fields it reads |
 

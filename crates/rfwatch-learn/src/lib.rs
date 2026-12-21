@@ -25,6 +25,12 @@
 //! time moves to that carrier's end plus the period, as often as it takes.
 //! `hidden_gaps` counts the long gaps that this explains.
 //!
+//! An ID is often known only some time after it began: a beacon once its
+//! carrier ends and the decoder had its say. A carrier that may still turn out
+//! to be the ID ([`IdLearner::set_pending`]) and began before the deadline
+//! holds `overdue` until it is told apart (decision 43), so an ID that starts in
+//! time is never reported overdue for the seconds it takes to recognise it.
+//!
 //! `estimate(now)` then gives the next expected ID and whether it is overdue.
 //! For a station with a steady after-traffic delay (deferred, or activity), the
 //! ID is due at the later of `last ID + period` and `end of the last
@@ -171,6 +177,8 @@ pub struct IdLearner {
     on_air: Option<f64>,
     /// The IDs ride on the transmissions themselves (in-band header ID).
     per_tx: bool,
+    /// (start, until) of a carrier that may still turn out to be an ID.
+    pending: Option<(f64, f64)>,
 }
 
 impl IdLearner {
@@ -183,6 +191,7 @@ impl IdLearner {
             dropped_until: None,
             on_air: None,
             per_tx: false,
+            pending: None,
         }
     }
 
@@ -221,6 +230,14 @@ impl IdLearner {
     /// on the air, a station with a steady after-traffic delay is not overdue.
     pub fn set_on_air(&mut self, since: Option<f64>) {
         self.on_air = since;
+    }
+
+    /// A carrier that began at `start` may still turn out to be an ID, until
+    /// `until` (on the clock `estimate` gets) at the latest; `None` once it is
+    /// told apart. While it lasts, an ID whose deadline is no earlier than
+    /// `start` is not overdue (decision 43): the ID may have begun in time.
+    pub fn set_pending(&mut self, pending: Option<(f64, f64)>) {
+        self.pending = pending;
     }
 
     /// Gaps between consecutive IDs with the traffic in them, skipping gaps
@@ -504,7 +521,12 @@ impl IdLearner {
         let expected_next = due.map(|d| d.0);
         let tol = due.map_or(tol, |d| d.1);
         let deadline = due.map(|(e, t)| e + t);
-        let overdue = confidence >= MIN_CONFIDENCE && deadline.is_some_and(|d| now > d);
+        // A carrier that began in time and may be the ID holds it (decision 43).
+        let held = |d: f64| {
+            self.pending
+                .is_some_and(|(s, until)| now <= until && s <= d && last_id.is_none_or(|l| s > l))
+        };
+        let overdue = confidence >= MIN_CONFIDENCE && deadline.is_some_and(|d| now > d && !held(d));
         Estimate {
             mode,
             pattern,
@@ -681,6 +703,39 @@ mod tests {
         l.set_on_air(None);
         l.record_activity(7_150.0, 7_400.0);
         assert_eq!(l.estimate(7_401.0).expected_next, Some(8_000.0));
+    }
+
+    #[test]
+    fn a_carrier_that_began_in_time_and_may_be_the_id_holds_overdue() {
+        // Decision 43 (#71): a beacon is known only once its carrier ends and
+        // the decode wait is over. One that began before the deadline isn't
+        // overdue meanwhile; one that turns out not to be it, or that began
+        // after the deadline, doesn't hold anything.
+        let mut l = learner(0.0);
+        let t = beacon_hiding_in_calls(&mut l, 0);
+        assert!(!l.estimate(t + 659.0).overdue);
+        l.set_pending(Some((t + 659.2, t + 659.2 + 5.0)));
+        assert!(!l.estimate(t + 661.0).overdue, "began in time, may be it");
+        assert!(!l.estimate(t + 664.2).overdue);
+        // Still undecided past its `until`: it outlasted an ID.
+        assert!(l.estimate(t + 664.3).overdue);
+        // Told apart: it was one (the ID counts from the carrier's start).
+        l.set_pending(None);
+        l.record_id(t + 659.2);
+        assert!(!l.estimate(t + 665.0).overdue);
+        // Told apart: it wasn't.
+        let mut l = learner(0.0);
+        let t = beacon_hiding_in_calls(&mut l, 0);
+        l.set_pending(Some((t + 659.2, t + 670.0)));
+        assert!(!l.estimate(t + 662.0).overdue);
+        l.set_pending(None);
+        assert!(l.estimate(t + 662.0).overdue);
+        // Began after the deadline: idle at it, overdue as ever.
+        l.set_pending(Some((t + 661.2, t + 670.0)));
+        assert!(l.estimate(t + 662.0).overdue);
+        // A carrier that began before the last ID is no candidate.
+        l.set_pending(Some((t - 1.0, t + 670.0)));
+        assert!(l.estimate(t + 662.0).overdue);
     }
 
     /// A 600 s beacon that, when it falls due during a call, is sent back to
