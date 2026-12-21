@@ -106,15 +106,44 @@ groups:
 
       # --- The watched station ------------------------------------------------------------------------------
       - alert: RFWatchStuckCarrier
-        expr: rfwatch_carrier_duration_seconds > 180
+        # Nothing decoded for 3 min on a carrier that is still up (decision 42, #64). A duplex hotspot keeps its
+        # transmitter keyed through a busy talkgroup, so one carrier can run for minutes while every network call
+        # decodes: that's traffic, not a stuck TX. rfwatch_transmissions_total only moves when the carrier ends, so
+        # it can't tell the two apart; rfwatch_carrier_undecoded_seconds restarts at each decode and equals the
+        # carrier duration where nothing decodes (FM, decoder off or down). The `unless` arm keeps the old rule
+        # for images without the gauge.
+        expr: |
+          rfwatch_carrier_undecoded_seconds > 180
+            or (
+              rfwatch_carrier_duration_seconds > 180
+                unless on (station, site, channel) rfwatch_carrier_undecoded_seconds
+            )
         for: 30s
         labels:
           severity: critical
+          reason: undecoded
         annotations:
-          summary: "{{ $labels.station }} ({{ $labels.site }}): carrier stuck on ({{ $value | humanizeDuration }})"
+          summary: "{{ $labels.station }} ({{ $labels.site }}): carrier stuck on ({{ $value | humanizeDuration }} with nothing decoded)"
           description: >-
-            {{ $labels.station }} at {{ $labels.site }} has transmitted continuously for over 3.5 minutes (fires
-            during the TX). A hotspot or repeater stuck in transmit; check its PTT/modem and stop it if needed.
+            {{ $labels.station }} at {{ $labels.site }} has transmitted for over 3.5 minutes without a decoded call
+            (fires during the TX). A hotspot or repeater stuck in transmit; check its PTT/modem and stop it if
+            needed. /api/v1/status on_air has the carrier's start.
+
+      - alert: RFWatchStuckCarrier
+        # Backstop: a carrier that keeps decoding but never drops (a network loop, a talkgroup that never rests).
+        expr: |
+          rfwatch_carrier_duration_seconds > 1800
+            unless on (station, site, channel) rfwatch_carrier_undecoded_seconds > 180
+        for: 30s
+        labels:
+          severity: critical
+          reason: long
+        annotations:
+          summary: "{{ $labels.station }} ({{ $labels.site }}): carrier on for {{ $value | humanizeDuration }} (still decoding)"
+          description: >-
+            {{ $labels.station }} at {{ $labels.site }} has kept one carrier up for over 30 minutes while calls
+            still decode on it: a network loop or a talkgroup that never rests keeps the transmitter keyed. Check
+            the station's network traffic and hang time; /api/v1/status on_air has the latest decode.
 
       - alert: RFWatchIDOverdue
         # rfwatch_id_overdue already includes the learned tolerance; gate on the SDR so a deaf monitor doesn't

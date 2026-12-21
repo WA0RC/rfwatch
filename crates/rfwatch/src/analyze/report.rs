@@ -1722,7 +1722,7 @@ fn alert_recs(d: &Durations, rf: &Rf, days: f64) -> Vec<Rec> {
     let longest = d.calls_s.p99.unwrap_or(0.0);
     let stuck = ceil_to((longest * 1.25).max(180.0), 30.0);
     out.push(Rec {
-        key: "RFWatchStuckCarrier (rfwatch_carrier_duration_seconds >)".into(),
+        key: "RFWatchStuckCarrier (rfwatch_carrier_undecoded_seconds >)".into(),
         current: json!(180),
         suggested: json!(stuck as u32),
         basis: format!(

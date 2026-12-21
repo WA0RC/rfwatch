@@ -154,7 +154,8 @@ due, overdue, period, confidence), time to next ID, ID overdue timeline, TX sinc
 | `RFWatchDown` (`reason=no_samples`) | a station that reported in the last 6 h sends nothing (remote_write path dead, target gone) | 5m | critical |
 | `RFWatchSDRDown` | `rfwatch_sdr_up == 0` | 2m | critical |
 | `RFWatchDecoderDown` | `rfwatch_decoder_up == 0` on a channel with `rfwatch_decoder_enabled == 1`, SDR up | 5m | warning |
-| `RFWatchStuckCarrier` | `rfwatch_carrier_duration_seconds > 180` (fires during the TX) | 30s | critical |
+| `RFWatchStuckCarrier` (`reason=undecoded`) | `rfwatch_carrier_undecoded_seconds > 180`: a carrier still up with nothing decoded on it for 3 min (fires during the TX; a busy duplex hotspot decodes every call and doesn't fire, decision 42). Monitors without the gauge: `rfwatch_carrier_duration_seconds > 180` | 30s | critical |
+| `RFWatchStuckCarrier` (`reason=long`) | `rfwatch_carrier_duration_seconds > 1800` on a carrier that still decodes (network loop, a talkgroup that never rests) | 30s | critical |
 | `RFWatchIDOverdue` | `rfwatch_id_overdue == 1` while the SDR is up, per `id_kind` | 2m | warning |
 | `RFWatchTxWithoutId` | `rfwatch_tx_since_id_seconds > 600` (a transmission ended more than 10 min after the last ID during a communication, Part 97.119(a)), SDR up; resolves with the ID (decision 37) | 0 | warning |
 | `RFWatchADCClipping` | clipped share over 15 min (`rate(clipped) / (2 × rate(samples))`) > 0.1 % | 5m | warning |
@@ -175,3 +176,6 @@ slope, the CFO windows (check the rigs' `/api/v1/rf` medians, about ±300 Hz tod
 **Image requirement** (issue #44, decision 31): `RFWatchDecoderDown` joins on `rfwatch_decoder_enabled` and
 `RFWatchADCClipping` uses `rfwatch_adc_samples_total` / `rfwatch_adc_clipped_total`. Monitors on an image without
 those series (before #44) don't fire either rule; `podman auto-update` picks up `:main` within the hour.
+`RFWatchStuckCarrier` (decision 42, #64) reads `rfwatch_carrier_undecoded_seconds` and falls back to the carrier
+duration where that series is missing, so on an older image it behaves as before (and still fires on a busy duplex
+hotspot).

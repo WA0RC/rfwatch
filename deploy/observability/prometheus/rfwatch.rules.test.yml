@@ -6,13 +6,26 @@ rule_files:
 evaluation_interval: 15s
 
 tests:
-  # Stuck carrier: a 195 s+ carrier fires 30 s after it passes 180 s; a 120 s one never does.
+  # Stuck carrier (decision 42, #64): nothing decoded for 195 s+ fires 30 s after it passes 180 s; a 120 s carrier
+  # never does, nor does a 7 min duplex carrier whose network calls decode every few seconds (the 2026-12-20 false
+  # alarm). An image without rfwatch_carrier_undecoded_seconds (old-image) keeps the duration rule.
   - interval: 15s
     input_series:
-      - series: 'rfwatch_carrier_duration_seconds{station="ferro-pi5", site="home", job="rfwatch", instance="ferro-pi5"}'
+      - series: 'rfwatch_carrier_duration_seconds{station="ferro-pi5", site="home", channel="ferro-pi5", job="rfwatch", instance="ferro-pi5"}'
         values: '0+15x30'
-      - series: 'rfwatch_carrier_duration_seconds{station="ferro-2w", site="home", job="rfwatch", instance="ferro-pi5"}'
+      - series: 'rfwatch_carrier_undecoded_seconds{station="ferro-pi5", site="home", channel="ferro-pi5", job="rfwatch", instance="ferro-pi5"}'
+        values: '0+15x30'
+      - series: 'rfwatch_carrier_duration_seconds{station="ferro-2w", site="home", channel="ferro-2w", job="rfwatch", instance="ferro-pi5"}'
         values: '0+15x8 0x22'
+      - series: 'rfwatch_carrier_undecoded_seconds{station="ferro-2w", site="home", channel="ferro-2w", job="rfwatch", instance="ferro-pi5"}'
+        values: '0+15x8 0x22'
+      # Busy duplex DMR: one long carrier, a decoded call every 5-15 s.
+      - series: 'rfwatch_carrier_duration_seconds{station="busy", site="home", channel="busy", job="rfwatch", instance="ferro-pi5"}'
+        values: '0+15x30'
+      - series: 'rfwatch_carrier_undecoded_seconds{station="busy", site="home", channel="busy", job="rfwatch", instance="ferro-pi5"}'
+        values: '0 5 10 15 3 8 13 2 7 12 0 5 10 15 3 8 13 2 7 12 0 5 10 15 3 8 13 2 7 12 0'
+      - series: 'rfwatch_carrier_duration_seconds{station="old-image", site="home", channel="old-image", job="rfwatch", instance="ferro-pi5"}'
+        values: '0+15x30'
     alert_rule_test:
       - eval_time: 3m
         alertname: RFWatchStuckCarrier
@@ -27,15 +40,132 @@ tests:
           - exp_labels:
               alertname: RFWatchStuckCarrier
               severity: critical
+              reason: undecoded
               station: ferro-pi5
               site: home
+              channel: ferro-pi5
               job: rfwatch
               instance: ferro-pi5
             exp_annotations:
-              summary: "ferro-pi5 (home): carrier stuck on (4m 0s)"
+              summary: "ferro-pi5 (home): carrier stuck on (4m 0s with nothing decoded)"
               description: >-
-                ferro-pi5 at home has transmitted continuously for over 3.5 minutes (fires during the TX). A
-                hotspot or repeater stuck in transmit; check its PTT/modem and stop it if needed.
+                ferro-pi5 at home has transmitted for over 3.5 minutes without a decoded call (fires during the
+                TX). A hotspot or repeater stuck in transmit; check its PTT/modem and stop it if needed.
+                /api/v1/status on_air has the carrier's start.
+          - exp_labels:
+              alertname: RFWatchStuckCarrier
+              severity: critical
+              reason: undecoded
+              station: old-image
+              site: home
+              channel: old-image
+              job: rfwatch
+              instance: ferro-pi5
+            exp_annotations:
+              summary: "old-image (home): carrier stuck on (4m 0s with nothing decoded)"
+              description: >-
+                old-image at home has transmitted for over 3.5 minutes without a decoded call (fires during the
+                TX). A hotspot or repeater stuck in transmit; check its PTT/modem and stop it if needed.
+                /api/v1/status on_air has the carrier's start.
+      - eval_time: 7m30s
+        alertname: RFWatchStuckCarrier
+        exp_alerts:
+          - exp_labels:
+              alertname: RFWatchStuckCarrier
+              severity: critical
+              reason: undecoded
+              station: ferro-pi5
+              site: home
+              channel: ferro-pi5
+              job: rfwatch
+              instance: ferro-pi5
+            exp_annotations:
+              summary: "ferro-pi5 (home): carrier stuck on (7m 30s with nothing decoded)"
+              description: >-
+                ferro-pi5 at home has transmitted for over 3.5 minutes without a decoded call (fires during the
+                TX). A hotspot or repeater stuck in transmit; check its PTT/modem and stop it if needed.
+                /api/v1/status on_air has the carrier's start.
+          - exp_labels:
+              alertname: RFWatchStuckCarrier
+              severity: critical
+              reason: undecoded
+              station: old-image
+              site: home
+              channel: old-image
+              job: rfwatch
+              instance: ferro-pi5
+            exp_annotations:
+              summary: "old-image (home): carrier stuck on (7m 30s with nothing decoded)"
+              description: >-
+                old-image at home has transmitted for over 3.5 minutes without a decoded call (fires during the
+                TX). A hotspot or repeater stuck in transmit; check its PTT/modem and stop it if needed.
+                /api/v1/status on_air has the carrier's start.
+
+  # Stuck-carrier backstop: a carrier that keeps decoding but stays up past 30 min. A carrier already firing as
+  # undecoded doesn't fire a second time as long.
+  - interval: 15s
+    input_series:
+      - series: 'rfwatch_carrier_duration_seconds{station="loop", site="home", channel="loop", job="rfwatch", instance="ferro-pi5"}'
+        values: '0+15x130'
+      - series: 'rfwatch_carrier_undecoded_seconds{station="loop", site="home", channel="loop", job="rfwatch", instance="ferro-pi5"}'
+        values: '0 5 10 2 7 12 0 5 10 2 7 12 0 5 10 2 7 12 0 5 10 2 7 12 0 5 10 2 7 12 0 5 10 2 7 12 0 5 10 2 7 12 0 5 10 2 7 12 0 5 10 2 7 12 0 5 10 2 7 12 0 5 10 2 7 12 0 5 10 2 7 12 0 5 10 2 7 12 0 5 10 2 7 12 0 5 10 2 7 12 0 5 10 2 7 12 0 5 10 2 7 12 0 5 10 2 7 12 0 5 10 2 7 12 0 5 10 2 7 12 0 5 10 2 7 12 0 5 10 2 7 12 0'
+      - series: 'rfwatch_carrier_duration_seconds{station="dead", site="home", channel="dead", job="rfwatch", instance="ferro-pi5"}'
+        values: '0+15x130'
+      - series: 'rfwatch_carrier_undecoded_seconds{station="dead", site="home", channel="dead", job="rfwatch", instance="ferro-pi5"}'
+        values: '0+15x130'
+    alert_rule_test:
+      # 1800 s at 30m: pending until 30m30s.
+      - eval_time: 30m15s
+        alertname: RFWatchStuckCarrier
+        exp_alerts:
+          - exp_labels:
+              alertname: RFWatchStuckCarrier
+              severity: critical
+              reason: undecoded
+              station: dead
+              site: home
+              channel: dead
+              job: rfwatch
+              instance: ferro-pi5
+            exp_annotations:
+              summary: "dead (home): carrier stuck on (30m 15s with nothing decoded)"
+              description: >-
+                dead at home has transmitted for over 3.5 minutes without a decoded call (fires during the TX). A
+                hotspot or repeater stuck in transmit; check its PTT/modem and stop it if needed. /api/v1/status
+                on_air has the carrier's start.
+      - eval_time: 31m
+        alertname: RFWatchStuckCarrier
+        exp_alerts:
+          - exp_labels:
+              alertname: RFWatchStuckCarrier
+              severity: critical
+              reason: undecoded
+              station: dead
+              site: home
+              channel: dead
+              job: rfwatch
+              instance: ferro-pi5
+            exp_annotations:
+              summary: "dead (home): carrier stuck on (31m 0s with nothing decoded)"
+              description: >-
+                dead at home has transmitted for over 3.5 minutes without a decoded call (fires during the TX). A
+                hotspot or repeater stuck in transmit; check its PTT/modem and stop it if needed. /api/v1/status
+                on_air has the carrier's start.
+          - exp_labels:
+              alertname: RFWatchStuckCarrier
+              severity: critical
+              reason: long
+              station: loop
+              site: home
+              channel: loop
+              job: rfwatch
+              instance: ferro-pi5
+            exp_annotations:
+              summary: "loop (home): carrier on for 31m 0s (still decoding)"
+              description: >-
+                loop at home has kept one carrier up for over 30 minutes while calls still decode on it: a network
+                loop or a talkgroup that never rests keeps the transmitter keyed. Check the station's network
+                traffic and hang time; /api/v1/status on_air has the latest decode.
 
   # ID overdue: fires 2 min after the flag goes up, only while the SDR is up.
   - interval: 15s

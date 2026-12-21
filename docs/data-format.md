@@ -50,7 +50,8 @@ configured name; single `[channel]` configs: `station.name`). Counters end in `_
 | `rfwatch_decoder_up` | gauge | `channel` | 1 while that channel's DSD-neo runs and its API is connected; only on channels that run a decoder (digital mode, decoder on) |
 | `rfwatch_decoder_enabled` | gauge | `channel` | 1 on a channel that runs a decoder (digital mode and decoder on), 0 otherwise; on every channel, fixed by the config. Join on it (`on (station, site, channel)`) to tell "decoder down" from "no decoder here" (issue #44, decision 31) |
 | `rfwatch_carrier_active` | gauge | `channel` | 1 during a carrier |
-| `rfwatch_carrier_duration_seconds` | gauge | `channel` | seconds the current carrier has been on, 0 when idle (stuck-carrier alerts fire during the TX) |
+| `rfwatch_carrier_duration_seconds` | gauge | `channel` | seconds the current carrier has been on, 0 when idle |
+| `rfwatch_carrier_undecoded_seconds` | gauge | `channel` | seconds of the current carrier since its last decode, or since its start when nothing decoded; 0 when idle. On every channel: equal to `rfwatch_carrier_duration_seconds` where nothing decodes (FM, decoder off or down). The stuck-carrier signal: a duplex hotspot keeps one carrier up through a busy talkgroup, but each network call decodes and restarts it (decision 42, #64) |
 | `rfwatch_noise_floor_dbfs` | gauge | `channel` | channel noise floor |
 | `rfwatch_channel_power_dbfs` | gauge | `channel` | channel power, last 10 ms |
 | `rfwatch_cfo_hz` | gauge | `channel` | frequency offset of the current carrier |
@@ -105,6 +106,11 @@ in decision 28) and the `id_gap` / `id_gap_end` events are new; nothing was rena
 `rfwatch_id_*` gauges, the last two only where `id.inband_id` is on); the pattern `per_transmission`; `inband` in
 `tx_since_id.id_kinds`, `last_id_kind` and `id_kind`. Nothing was renamed or changed in meaning. `rpt1`/`rpt2` need
 the image's patched DSD-neo (`patches/dsd-neo`); with a stock DSD-neo they are absent.
+
+**Additions (decision 42, #64).** The gauge `rfwatch_carrier_undecoded_seconds` (per channel) and, in
+`/api/v1/status` `on_air`, `last_decode` (RFC 3339, `null` before the carrier's first decode) and `undecoded_s` (the
+gauge's value). Nothing was renamed or changed in meaning. `RFWatchStuckCarrier` now fires on the new gauge, with the
+old duration rule for monitors that don't export it yet and a 30 min backstop on the duration.
 
 `/api/v1/status` has a `groundtruth` object for the selected channel (`null` when it has no feed): `source`, `url`, `up`, `up_since`, `message` (why
 the stream is down), `broker_connected` (FerroSpot's MQTT feed), `duplex`, `tolerance_s`, `clock_offset_s`,
@@ -312,8 +318,8 @@ max by (station, id_kind) (rfwatch_id_overdue) == 1 and on (station) rfwatch_sdr
 max by (station, channel, id_kind) (rfwatch_id_overdue) == 1 and on (station) rfwatch_sdr_up == 1
 # Time until the next ID
 rfwatch_id_expected_next_timestamp_seconds - time()
-# Carrier stuck on (fires during the TX)
-rfwatch_carrier_duration_seconds > 180
+# Carrier stuck on: nothing decoded on it for 3 min (fires during the TX; decision 42)
+rfwatch_carrier_undecoded_seconds > 180
 # Hotspot says it transmitted, the monitor heard nothing (FR-16), with both sides healthy
 increase(rfwatch_groundtruth_events_total{result="missing"}[15m]) > 0
   and on (station) rfwatch_sdr_up == 1 and on (station) rfwatch_groundtruth_up == 1

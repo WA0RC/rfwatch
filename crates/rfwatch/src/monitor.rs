@@ -39,6 +39,9 @@ struct Tx {
     floor: f32,
     cfo: Option<f32>,
     decoded: Option<Decoded>,
+    /// Wall time of the last decode on this carrier (decision 42): a duplex hotspot keeps
+    /// one carrier up across a run of network calls, each of which decodes.
+    last_decode: Option<f64>,
     cw: Option<(String, bool)>,
 }
 
@@ -448,6 +451,7 @@ impl Channel {
     fn decoded_events(&mut self, d: Decoded, now: f64) -> Vec<Event> {
         if let Some(tx) = &mut self.open {
             merge(&mut tx.decoded, d);
+            tx.last_decode = Some(now);
             return Vec::new();
         }
         if let Some((mut tx, _)) = self.closing.take() {
@@ -618,6 +622,13 @@ impl Channel {
 
     fn carrier_duration(&self, now: f64) -> f64 {
         self.open.as_ref().map_or(0.0, |t| (now - t.start).max(0.0))
+    }
+
+    /// Seconds of the current carrier since its last decode (or its start), 0 when idle.
+    fn carrier_undecoded(&self, now: f64) -> f64 {
+        self.open.as_ref().map_or(0.0, |t| {
+            (now - t.last_decode.unwrap_or(t.start).max(t.start)).max(0.0)
+        })
     }
 
     fn sample_signal(&mut self, now: f64) {
@@ -1133,6 +1144,9 @@ impl Monitor {
                 "dur": now - t.start,
                 "rssi_dbfs": t.rssi,
                 "decoded": t.decoded.as_ref().map(|d| decoded_json(c.mode, d)),
+                // Decision 42: when the carrier last decoded (null: nothing yet).
+                "last_decode": t.last_decode.map(rfc3339),
+                "undecoded_s": c.carrier_undecoded(now),
                 "cw": t.cw.as_ref().map(|c| &c.0),
             })
         });
@@ -1294,6 +1308,13 @@ impl Monitor {
                 "rfwatch_carrier_duration_seconds",
                 "Seconds the current carrier has been on, 0 when idle",
                 c.carrier_duration(now),
+            ));
+            // The stuck-carrier signal (decision 42, #64): on every channel, equal to the
+            // duration where nothing decodes (FM, decoder off or down).
+            m.push(cg(
+                "rfwatch_carrier_undecoded_seconds",
+                "Seconds the current carrier has been on since its last decode (or its start), 0 when idle",
+                c.carrier_undecoded(now),
             ));
             m.push(Metric {
                 counter: true,
@@ -1829,6 +1850,43 @@ mod tests {
         let h = m.history_query(&q, 201.0);
         assert_eq!(h["count"], 1);
         assert_eq!(h["rows"][0]["dur"], 190.0);
+    }
+
+    fn metric(m: &Monitor, name: &str, now: f64) -> f64 {
+        m.metrics(now)
+            .iter()
+            .find(|x| x.name == name)
+            .map(|x| x.value)
+            .unwrap()
+    }
+
+    #[test]
+    fn undecoded_gauge_restarts_at_each_decode_on_a_duplex_carrier() {
+        // #64: a duplex DMR hotspot keyed for 5 min through a busy talkgroup is one carrier,
+        // but each network call decodes, so it is not stuck.
+        let u = "rfwatch_carrier_undecoded_seconds";
+        let mut m = Monitor::new(&cfg("dmr", true), 0.0);
+        assert_eq!(metric(&m, u, 5.0), 0.0);
+        m.on_rx(0, start(10.0), 0.0, 10.0);
+        assert_eq!(metric(&m, u, 40.0), 30.0);
+        for k in 0..30 {
+            m.on_decoded(0, Decoded::default(), 20.0 + 10.0 * f64::from(k));
+        }
+        // Last decode at 310 s.
+        assert_eq!(metric(&m, u, 320.0), 10.0);
+        assert_eq!(gauge(&m, 320.0), 310.0);
+        assert!(m.prometheus(320.0).contains(
+            "rfwatch_carrier_undecoded_seconds{station=\"t\",site=\"default\",channel=\"t\"} 10"
+        ));
+        // Traffic stops, the carrier stays up: undecoded time grows again from the last call.
+        assert_eq!(metric(&m, u, 600.0), 290.0);
+        m.on_rx(0, end(10.0, 600.0), 0.0, 600.0);
+        assert_eq!(metric(&m, u, 601.0), 0.0);
+        // Without a decoder the gauge is the carrier duration.
+        let mut fm = Monitor::new(&cfg("fm", false), 0.0);
+        fm.on_rx(0, start(10.0), 0.0, 10.0);
+        assert_eq!(metric(&fm, u, 200.0), 190.0);
+        assert_eq!(gauge(&fm, 200.0), 190.0);
     }
 
     #[test]
