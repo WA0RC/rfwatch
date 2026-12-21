@@ -57,6 +57,8 @@ describe("format", () => {
     expect(airDetail(ysf)).toBe("");
     expect(who({ ...base, mode: "dstar", my: "K1ORY /ID52" })).toBe("K1ORY /ID52");
     expect(target({ ...base, mode: "dstar", ur: "CQCQCQ" })).toBe("CQCQCQ");
+    expect(airDetail({ ...base, mode: "dstar", my: "K0ABC", rpt1: "WA0RC  B", rpt2: "WA0RC  G" })).toBe("via WA0RC B");
+    expect(airDetail({ ...base, mode: "dstar", my: "K0ABC", rpt1: "", crc_err: true })).toBe("CRC error");
     expect(who({ ...base, kind: "cw_id", cw_text: "NZ0P" })).toBe("NZ0P");
     expect(who({ ...base, kind: "beacon" })).toBe("—");
     expect(kindOf({ ...base, kind: "beacon" })).toBe("beacon");

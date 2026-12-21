@@ -13,6 +13,11 @@
 //!   busy and comes a steady delay after traffic ends (`MMDVMHost`'s CW ID:
 //!   every 10 minutes when idle, else about 150 s after the last transmission).
 //!
+//! A fourth, **per-transmission**, is not learned but given
+//! ([`IdLearner::per_transmission`]): an ID carried in-band in the header of the
+//! transmission itself (a D-Star repeater's RPT1/RPT2, decision 40). No
+//! transmission needs no ID, so such an ID is never due and never overdue.
+//!
 //! `estimate(now)` then gives the next expected ID and whether it is overdue.
 //! For a station with a steady after-traffic delay (deferred, or activity), the
 //! ID is due at the later of `last ID + period` and `end of the last
@@ -73,6 +78,8 @@ pub enum IdPattern {
     Activity,
     /// A period while idle, deferred while busy and sent a steady delay after traffic.
     Deferred,
+    /// Carried in-band by every transmission (decision 40): never due, never overdue.
+    PerTransmission,
 }
 
 impl IdPattern {
@@ -83,6 +90,7 @@ impl IdPattern {
             Self::Periodic => "periodic",
             Self::Activity => "activity",
             Self::Deferred => "deferred",
+            Self::PerTransmission => "per_transmission",
         }
     }
 }
@@ -142,6 +150,8 @@ pub struct IdLearner {
     dropped_until: Option<f64>,
     /// Start of a transmission on the air now.
     on_air: Option<f64>,
+    /// The IDs ride on the transmissions themselves (in-band header ID).
+    per_tx: bool,
 }
 
 impl IdLearner {
@@ -153,6 +163,18 @@ impl IdLearner {
             activity: VecDeque::new(),
             dropped_until: None,
             on_air: None,
+            per_tx: false,
+        }
+    }
+
+    /// A learner for an ID carried by every transmission (`inband`): it counts
+    /// the IDs and reports the pattern `per_transmission`, with no period, nothing
+    /// expected and never overdue.
+    #[must_use]
+    pub fn per_transmission(cfg: LearnerConfig) -> Self {
+        Self {
+            per_tx: true,
+            ..Self::new(cfg)
         }
     }
 
@@ -344,6 +366,24 @@ impl IdLearner {
     #[must_use]
     pub fn estimate(&self, now: f64) -> Estimate {
         let last_id = self.ids.back().copied();
+        if self.per_tx {
+            let samples = self.ids.len().saturating_sub(1);
+            let n = self.cfg.min_samples.max(1) as f64;
+            return Estimate {
+                mode: IdMode::ActivityTriggered,
+                pattern: last_id.map(|_| IdPattern::PerTransmission),
+                period_s: None,
+                tolerance_s: self.cfg.grace_s,
+                after_traffic_s: None,
+                confidence: (samples as f64 / n).min(1.0),
+                samples,
+                last_id,
+                expected_next: None,
+                overdue: false,
+                late_s: 0.0,
+                learned_period_s: None,
+            };
+        }
         let learned = self.learned();
         let samples = self.ids.len().saturating_sub(1);
         let pattern = learned.map(|l| l.pattern);
@@ -358,7 +398,7 @@ impl IdLearner {
             )
         } else if let Some(l) = learned {
             let mode = match l.pattern {
-                IdPattern::Activity => IdMode::ActivityTriggered,
+                IdPattern::Activity | IdPattern::PerTransmission => IdMode::ActivityTriggered,
                 IdPattern::Periodic | IdPattern::Deferred => IdMode::Periodic,
             };
             (mode, Some(l.period), l.tol, l.confidence)
@@ -447,6 +487,36 @@ fn cluster(v: &[f64], rel: f64, abs: f64) -> Option<Vec<f64>> {
         .collect();
     c.sort_by(f64::total_cmp);
     Some(c)
+}
+
+#[cfg(test)]
+mod per_tx_tests {
+    use super::*;
+
+    #[test]
+    fn per_transmission_ids_are_never_due() {
+        let mut l = IdLearner::per_transmission(LearnerConfig {
+            min_samples: 4,
+            grace_s: 60.0,
+            expected_interval_s: 0.0,
+        });
+        let e = l.estimate(0.0);
+        assert_eq!((e.pattern, e.last_id, e.confidence), (None, None, 0.0));
+        // Irregular transmissions, each carrying the ID, then a long silence.
+        for t in [100.0, 130.0, 900.0, 4_000.0, 4_020.0, 9_000.0] {
+            l.record_activity(t, t + 20.0);
+            l.record_id(t);
+        }
+        let e = l.estimate(90_000.0);
+        assert_eq!(e.pattern, Some(IdPattern::PerTransmission));
+        assert_eq!(e.pattern.map(IdPattern::as_str), Some("per_transmission"));
+        assert_eq!(e.mode, IdMode::ActivityTriggered);
+        assert_eq!((e.period_s, e.expected_next), (None, None));
+        assert!(!e.overdue);
+        assert_eq!(e.last_id, Some(9_000.0));
+        assert_eq!(e.samples, 5);
+        assert!((e.confidence - 1.0).abs() < 1e-9);
+    }
 }
 
 #[cfg(test)]

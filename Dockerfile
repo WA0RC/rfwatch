@@ -51,12 +51,18 @@ RUN set -e; \
 # build if an upstream bump turns it back on.
 FROM docker.io/library/debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS dsdneo
 RUN apt-get update \
- && apt-get install -y --no-install-recommends build-essential ca-certificates cmake ninja-build pkg-config \
+ && apt-get install -y --no-install-recommends build-essential ca-certificates cmake ninja-build patch pkg-config \
       libsndfile1-dev libssl-dev \
  && rm -rf /var/lib/apt/lists/*
 COPY upstream/mbelib-neo /src/mbelib-neo
 COPY upstream/dsd-neo /src/dsd-neo
+# RFWatch's patches to DSD-neo (patches/dsd-neo/README.md, decision 40), applied in
+# order with no fuzz: a patch that no longer applies exactly after a submodule bump
+# fails the build, and so does a missing one (the API must carry rpt1/rpt2).
+COPY patches/dsd-neo /src/patches/dsd-neo
 RUN set -e; \
+    for p in /src/patches/dsd-neo/*.patch; do patch -d /src/dsd-neo -p1 --batch --forward --fuzz=0 < "$p"; done; \
+    grep -q 'dsd_json_kv_strn(w, "rpt1"' /src/dsd-neo/src/api/api_feed.c; \
     cmake -S /src/mbelib-neo -B /build/mbe -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
       -DMBELIB_ENABLE_NATIVE=OFF; \
     grep -qx 'MBELIB_ENABLE_NATIVE:BOOL=OFF' /build/mbe/CMakeCache.txt; \

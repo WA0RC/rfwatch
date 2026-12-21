@@ -694,6 +694,8 @@ pub struct IdOverride {
     pub id_gap_beacon: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id_gap_unmatched_cw: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inband_id: Option<InbandId>,
 }
 
 impl IdOverride {
@@ -716,6 +718,7 @@ impl IdOverride {
             id_gap_idle_s: self.id_gap_idle_s.unwrap_or(base.id_gap_idle_s),
             id_gap_beacon: self.id_gap_beacon.unwrap_or(base.id_gap_beacon),
             id_gap_unmatched_cw: self.id_gap_unmatched_cw.unwrap_or(base.id_gap_unmatched_cw),
+            inband_id: self.inband_id.unwrap_or(base.inband_id),
         }
     }
 }
@@ -770,6 +773,61 @@ pub struct Id {
     pub id_gap_beacon: bool,
     /// Let a plausible CW decode that doesn't match the callsign reset the `id_gap` clock.
     pub id_gap_unmatched_cw: bool,
+    /// Count a decoded transmission whose header names the station's callsign as an
+    /// ID of kind `inband` (decision 40). Off by default.
+    pub inband_id: InbandId,
+}
+
+/// `id.inband_id`: which decoded identity fields count as the station's ID (decision 40).
+///
+/// Matching compares the base callsign (upper case, before a space, `/` or `-`:
+/// `WA0RC  B` is `WA0RC`) with the channel's callsign. A DMR radio or repeater ID
+/// is a number, not a callsign, and is never matched: it doesn't identify the
+/// station under Part 97.119(b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InbandId {
+    /// Decoded headers don't count as IDs.
+    #[default]
+    Off,
+    /// D-Star RPT1 or RPT2 names the station: a D-Star repeater's own callsign,
+    /// in the header of every transmission it sends.
+    DstarRpt,
+    /// Any decoded identity text of the transmitting side names the station:
+    /// D-Star RPT1/RPT2/MY, YSF/M17 source (and YSF uplink/downlink), DMR talker alias.
+    Callsign,
+}
+
+impl InbandId {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::DstarRpt => "dstar_rpt",
+            Self::Callsign => "callsign",
+        }
+    }
+
+    /// The event fields this setting reads (`rf_end` / `call`).
+    #[must_use]
+    pub fn fields(self) -> &'static [&'static str] {
+        match self {
+            Self::Off => &[],
+            Self::DstarRpt => &["rpt1", "rpt2"],
+            Self::Callsign => &["rpt1", "rpt2", "my", "src", "alias"],
+        }
+    }
+}
+
+/// The base callsign of a decoded identity field: upper case, before a space,
+/// `/` or `-` (`WA0RC  B` → `WA0RC`, `K1ORY /ID52` → `K1ORY`).
+#[must_use]
+pub fn base_callsign(s: &str) -> String {
+    s.trim()
+        .split([' ', '/', '-'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase()
 }
 
 /// `max_tx_without_id_s`: 0 (off) or this range.
@@ -790,6 +848,7 @@ impl Default for Id {
             id_gap_idle_s: 600,
             id_gap_beacon: false,
             id_gap_unmatched_cw: false,
+            inband_id: InbandId::Off,
         }
     }
 }
@@ -1104,6 +1163,52 @@ impl Config {
         self.channels[i].id.apply(&self.id)
     }
 
+    /// `id.inband_id` in force on each channel: needs a callsign to match, the
+    /// decoder, and for `dstar_rpt` a D-Star (or auto) channel. A problem is
+    /// reported at the key that set it (`[channel.id]`, else `[id]`).
+    fn validate_inband(&self, bad: &mut impl FnMut(&str, String)) {
+        for i in 0..self.channels.len() {
+            let v = self.channel_id(i).inband_id;
+            if v == InbandId::Off {
+                continue;
+            }
+            let path = if self.channels[i].id.inband_id.is_some() {
+                format!("{}.id.inband_id", self.channel_path(i))
+            } else {
+                "id.inband_id".to_string()
+            };
+            let ch = &self.channels[i].name;
+            if self.channel_callsign(i).is_empty() {
+                bad(
+                    &path,
+                    format!(
+                        "'{}' on channel '{ch}' needs station.callsign (or channel.callsign) to match",
+                        v.as_str()
+                    ),
+                );
+            }
+            if !self.decoder_on(i) {
+                bad(
+                    &path,
+                    format!(
+                        "'{}' on channel '{ch}' needs the digital decoder (a digital mode, decoder enabled)",
+                        v.as_str()
+                    ),
+                );
+            }
+            let mode = self.channels[i].mode;
+            if v == InbandId::DstarRpt && !matches!(mode, Mode::Dstar | Mode::Auto) {
+                bad(
+                    &path,
+                    format!(
+                        "'dstar_rpt' on {} channel '{ch}': RPT1/RPT2 are D-Star fields; use 'callsign' or set it per channel",
+                        mode.as_str()
+                    ),
+                );
+            }
+        }
+    }
+
     /// CW match target of channel `i` (upper-case; empty = any plausible callsign).
     #[must_use]
     pub fn channel_callsign(&self, i: usize) -> String {
@@ -1404,6 +1509,7 @@ impl Config {
             Some(self.id.id_gap_idle_s),
             &mut bad,
         );
+        self.validate_inband(&mut bad);
 
         if self.decoder.enabled && self.decoder.path.is_empty() {
             bad(
@@ -2602,6 +2708,56 @@ decoder = false
                 "id.max_tx_without_id_s"
             ]
         );
+    }
+
+    #[test]
+    fn inband_id_defaults_off_overrides_and_validates() {
+        let c = Config::from_parts(BED, &env(&[])).unwrap();
+        assert!((0..3).all(|i| c.channel_id(i).inband_id == InbandId::Off));
+        // Per channel, and from the environment (a plain string value).
+        let text = BED.replacen(
+            "[channel.id]\n",
+            "[channel.id]\ninband_id = \"callsign\"\n",
+            1,
+        ) + "[decoder]\nenabled = true\n";
+        let c = Config::from_parts(&text, &env(&[])).unwrap();
+        assert_eq!(c.channel_id(1).inband_id, InbandId::Callsign);
+        assert_eq!(c.channel_id(0).inband_id, InbandId::Off);
+        let dstar = "[station]\nname = \"WA0RC-B\"\ncallsign = \"WA0RC\"\n[channel]\nfreq_hz = 442525000\nmode = \"dstar\"\n[decoder]\nenabled = true\n";
+        let c = Config::from_parts(dstar, &env(&[("RFWATCH_ID_INBAND_ID", "dstar_rpt")])).unwrap();
+        assert_eq!(c.channel_id(0).inband_id, InbandId::DstarRpt);
+        assert_eq!(c.channel_id(0).inband_id.fields(), ["rpt1", "rpt2"]);
+        // Unknown values are refused by the parser.
+        assert!(matches!(
+            Config::from_parts(&format!("{dstar}[id]\ninband_id = \"dmr_id\"\n"), &env(&[])),
+            Err(Error::Parse(_))
+        ));
+        // dstar_rpt on DMR/YSF channels, on a channel without the decoder, without a callsign.
+        let mut p = problems(&text, &[("RFWATCH_ID_INBAND_ID", "dstar_rpt")]);
+        p.sort();
+        // [id] applies to ferro-pi5 (DMR) and m17-a (M17, decoder off); ferro-2w overrides.
+        assert_eq!(p, ["id.inband_id", "id.inband_id", "id.inband_id"]);
+        let p = problems(
+            &dstar.replace("callsign = \"WA0RC\"\n", ""),
+            &[("RFWATCH_ID_INBAND_ID", "callsign")],
+        );
+        assert_eq!(p, ["id.inband_id"]);
+        let p = problems(
+            &dstar.replace("enabled = true", "enabled = false"),
+            &[("RFWATCH_ID_INBAND_ID", "dstar_rpt")],
+        );
+        assert_eq!(p, ["id.inband_id"]);
+        let fm = BED.replacen("mode = \"ysf\"", "mode = \"fm\"", 1).replacen(
+            "[channel.id]\n",
+            "[channel.id]\ninband_id = \"callsign\"\n",
+            1,
+        );
+        assert_eq!(problems(&fm, &[]), ["channel[1].id.inband_id"]);
+        // Base callsign matching.
+        assert_eq!(base_callsign("WA0RC  B"), "WA0RC");
+        assert_eq!(base_callsign(" wa0rc  g"), "WA0RC");
+        assert_eq!(base_callsign("N0XYZ /ID51"), "N0XYZ");
+        assert_eq!(base_callsign("KD0JWD-7"), "KD0JWD");
     }
 
     #[test]

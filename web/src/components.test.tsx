@@ -99,6 +99,43 @@ describe("IdCard", () => {
     expect(screen.queryByText(/TX since ID|Transmitting without ID/)).toBeNull();
   });
 
+  it("shows the in-band ID as per transmission, with the last header that named the station", () => {
+    const e = {
+      ...dmrStatus.ids.cw,
+      mode: "activity_triggered" as const,
+      pattern: "per_transmission" as const,
+      period_s: null,
+      expected_next: null,
+      expected_in_s: null,
+      count: 30,
+      last: dmrStatus.now,
+    };
+    const extra = {
+      ...dmrIds.ids.cw,
+      count: 30,
+      inband_id: "dstar_rpt" as const,
+      fields: ["rpt1", "rpt2"],
+      last_decode: { ts: dmrStatus.now, field: "rpt1", value: "WA0RC  B" },
+    };
+    render(<IdCard kind="inband" e={e} extra={extra} callsign="WA0RC" now={dmrStatus.now} gap={dmrIds.tx_since_id} />);
+    const card = screen.getByRole("region", { name: "In-band ID" });
+    expect(within(card).getByText("In each header")).toBeTruthy();
+    expect(within(card).getByText(/Headers name WA0RC/)).toBeTruthy();
+    expect(within(card).getByText("Pattern").nextElementSibling?.textContent).toBe("in every transmission's header");
+    expect(within(card).getByText("Reads").nextElementSibling?.textContent).toBe("RPT1, RPT2");
+    expect(within(card).getByText("Decoded").nextElementSibling?.textContent).toBe("WA0RC B · RPT1");
+    expect(within(card).getByText("TX since ID: 3 min of 10 min")).toBeTruthy();
+    expect(within(card).queryByText("Next")).toBeNull();
+    expect(within(card).queryByText(/overdue/i)).toBeNull();
+    cleanup();
+    // Nothing heard yet.
+    render(<IdCard kind="inband" e={{ ...e, count: 0, last: null }} extra={{ ...extra, count: 0, last_decode: null }} callsign="WA0RC" />);
+    const empty = screen.getByRole("region", { name: "In-band ID" });
+    expect(within(empty).getByText("No header yet")).toBeTruthy();
+    expect(within(empty).getByText(/Waiting for a header naming WA0RC/)).toBeTruthy();
+    expect(within(empty).getByText("Decoded").nextElementSibling?.textContent).toBe("nothing decoded yet");
+  });
+
   it("says overdue in text, not only colour, and shows a learned-only period", () => {
     const e = { ...dmrStatus.ids.beacon, mode: "periodic" as const, overdue: true, late_s: 130, expected_in_s: -190, learned_period_s: 597 };
     const extra = { ...dmrIds.ids.beacon, configured_period_s: null };

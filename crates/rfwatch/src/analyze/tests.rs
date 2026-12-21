@@ -380,17 +380,30 @@ fn dstar_headers_naming_the_repeater_are_its_id() {
     let ib = mech(&c, "inband");
     assert_eq!(ib.class, IdClass::PerTransmission);
     assert_eq!(ib.detail["share_pct"], 100.0);
+    assert_eq!(ib.detail["rpt_share_pct"], 100.0);
     assert_eq!(ib.detail["matched_fields"]["rpt1=WA0RC  B"], ib.count);
+    assert!(ib.note.contains("every transmission"), "{}", ib.note);
     assert_eq!(mech(&c, "cw").count, 0);
     assert_eq!(
         c.compliance_live.verdict, "no_id_seen",
-        "the live detector only counts CW"
+        "inband_id is off in this config: the live detector counts only CW"
     );
     assert_eq!(c.compliance_any.verdict, "compliant");
     assert_eq!(rec(&c, "id.cw").suggested, json!(false));
+    // The evidence: RPT1/RPT2 name the repeater in every header, so in-band ID goes on
+    // and the 10-minute check stays at 600 (decision 40).
+    let ib_rec = rec(&c, "id.inband_id");
+    assert_eq!(ib_rec.current, json!("off"));
+    assert_eq!(ib_rec.suggested, json!("dstar_rpt"), "{}", ib_rec.basis);
+    assert!(ib_rec.basis.contains("RPT1/RPT2"));
+    assert_eq!(ib_rec.confidence, "high");
     let lim = rec(&c, "id.max_tx_without_id_s");
-    assert_eq!(lim.suggested, json!(0), "{}", lim.basis);
-    assert!(lim.basis.contains("in-band"));
+    assert_eq!(lim.suggested, json!(600), "{}", lim.basis);
+    assert!(
+        lim.basis.contains("inband_id = \"dstar_rpt\""),
+        "{}",
+        lim.basis
+    );
     assert!(
         c.id_summary.contains("inband (per_transmission"),
         "{}",
@@ -400,12 +413,47 @@ fn dstar_headers_naming_the_repeater_are_its_id() {
 }
 
 #[test]
+fn with_inband_id_on_the_live_check_agrees_with_the_report() {
+    let on = format!("{DSTAR}inband_id = \"dstar_rpt\"\n[decoder]\nenabled = true\n");
+    let c = one(&dstar_week(8, true), &cfg(&on));
+    assert_eq!(c.compliance_live.verdict, "compliant");
+    assert!(c.compliance_live.accepted.contains(&"inband"));
+    assert_eq!(c.compliance_live.runs_over_limit.len(), 0);
+    assert_eq!(c.compliance_any.verdict, "compliant");
+    assert_eq!(
+        mech(&c, "inband").detail["live_counted"],
+        mech(&c, "inband").count
+    );
+    let r = rec(&c, "id.inband_id");
+    assert!(!r.changes(), "{r:?}");
+    // Headers that don't name the station, with in-band on: the advice is to turn it off.
+    let c = one(&dstar_week(8, false), &cfg(&on));
+    assert_eq!(c.compliance_live.verdict, "no_id_seen");
+    assert_eq!(rec(&c, "id.inband_id").suggested, json!("off"));
+}
+
+#[test]
+fn a_destination_naming_the_station_is_not_its_id() {
+    // UR = WA0RC is someone calling the repeater, not the repeater identifying.
+    let mut ev = dstar_week(3, false);
+    for v in &mut ev {
+        if v["event"] == "rf_end" {
+            v["ur"] = json!("WA0RC  B");
+        }
+    }
+    let c = one(&ev, &cfg(DSTAR));
+    assert_eq!(mech(&c, "inband").count, 0);
+    assert_eq!(rec(&c, "id.inband_id").suggested, json!("off"));
+}
+
+#[test]
 fn dstar_without_rpt_fields_says_the_id_cannot_be_seen() {
     let c = one(&dstar_week(8, false), &cfg(DSTAR));
     let ib = mech(&c, "inband");
     // KD0JWD is a user here, not the repeater: no header names WA0RC.
     assert_eq!(ib.count, 0);
     assert!(ib.note.contains("RPT1/RPT2"), "{}", ib.note);
+    assert!(ib.note.contains("patches/dsd-neo"), "{}", ib.note);
     assert!(
         c.anomalies
             .iter()
@@ -415,6 +463,7 @@ fn dstar_without_rpt_fields_says_the_id_cannot_be_seen() {
     );
     // With CW detection off, the first thing to try is turning it on.
     assert_eq!(rec(&c, "id.cw").suggested, json!(true));
+    assert_eq!(rec(&c, "id.inband_id").suggested, json!("off"));
     assert_eq!(rec(&c, "id.max_tx_without_id_s").suggested, json!(600));
     assert_eq!(c.compliance_any.verdict, "no_id_seen");
 }

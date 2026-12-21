@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 
-use rfwatch_config::{Config, Mode};
+use rfwatch_config::{Config, InbandId, Mode, base_callsign};
 use rfwatch_dsp::{RxEvent, RxStats};
 use rfwatch_learn::{Estimate, IdLearner, IdPattern, LearnerConfig};
 use serde_json::{Value, json};
@@ -134,6 +134,10 @@ struct Channel {
     gt: Option<Correlator>,
     /// "Transmitting without an ID" tracker (decision 37); `None` when off.
     idgap: Option<IdGap>,
+    /// `id.inband_id` (decision 40): which decoded identity fields count as an ID.
+    inband: InbandId,
+    /// Last decoded transmission naming the station in-band: (time, field, value).
+    last_inband: Option<(f64, &'static str, String)>,
 }
 
 /// Which channel(s) an API request is about (`?channel=`).
@@ -177,7 +181,7 @@ struct AdcTotals {
 }
 
 /// The ID kinds `/api/v1/ids` reports.
-const ID_KINDS: [&str; 2] = ["cw", "beacon"];
+const ID_KINDS: [&str; 3] = ["cw", "beacon", "inband"];
 
 /// Seconds of signal history kept for the UI sparkline.
 const SIGNAL_HISTORY_S: usize = 300;
@@ -205,6 +209,14 @@ impl Channel {
         if id.cw {
             learners.insert("cw", IdLearner::new(learner_cfg.clone()));
         }
+        let inband = if cfg.decoder_on(i) {
+            id.inband_id
+        } else {
+            InbandId::Off
+        };
+        if inband != InbandId::Off {
+            learners.insert("inband", IdLearner::per_transmission(learner_cfg.clone()));
+        }
         let beacon = id.beacon && c.mode == Mode::Dmr;
         let gap_beacon = id.id_gap_beacon && beacon;
         let gap_unmatched_cw = id.id_gap_unmatched_cw && id.cw;
@@ -212,6 +224,7 @@ impl Channel {
             (id.cw, "cw"),
             (gap_unmatched_cw, "cw_unmatched"),
             (gap_beacon, "beacon"),
+            (inband != InbandId::Off, "inband"),
         ]
         .into_iter()
         .filter_map(|(on, k)| on.then_some(k))
@@ -257,7 +270,60 @@ impl Channel {
             last_cw: None,
             gt: None,
             idgap,
+            inband,
+            last_inband: None,
         }
+    }
+
+    /// The first identity field of `d` that names this channel's callsign under
+    /// `id.inband_id` (base callsign: `WA0RC  B` is `WA0RC`), as (event field, value).
+    fn inband_match(&self, d: &Decoded) -> Option<(&'static str, String)> {
+        if self.callsign.is_empty() {
+            return None;
+        }
+        let src_key = if self.mode == Mode::Dstar {
+            "my"
+        } else {
+            "src"
+        };
+        self.inband
+            .fields()
+            .iter()
+            .filter_map(|f| {
+                let v = match *f {
+                    "rpt1" => d.rpt1.as_ref(),
+                    "rpt2" => d.rpt2.as_ref(),
+                    "my" | "src" if *f == src_key => d.src.as_ref(),
+                    "alias" => d.alias.as_ref(),
+                    _ => None,
+                }?;
+                Some((*f, v))
+            })
+            .find(|(_, v)| base_callsign(v) == self.callsign)
+            .map(|(f, v)| (f, v.clone()))
+    }
+
+    /// A decoded transmission from `start` to `end` that names the station
+    /// in-band: an `inband` ID at its start (decision 40). Returns the matched
+    /// field for the event and the tracker reports; `None` when it doesn't match.
+    fn on_inband(
+        &mut self,
+        d: &Decoded,
+        start: f64,
+        end: f64,
+        airtime_s: f64,
+    ) -> Option<(&'static str, Vec<GapReport>)> {
+        let (field, value) = self.inband_match(d)?;
+        self.record_id("inband", start);
+        self.last_inband = Some((start, field, value));
+        let mut reports = Vec::new();
+        if let Some(g) = self.idgap.as_mut() {
+            // The ID rides on the transmission itself: it resets the clock at its
+            // start, and the transmission then counts from there (as `analyze`).
+            reports.extend(g.on_id(start, "inband"));
+            reports.extend(g.on_tx(start, end, airtime_s));
+        }
+        Some((field, reports))
     }
 
     /// Tracker reports as this channel's events (`null` fields left out).
@@ -399,11 +465,17 @@ impl Channel {
         for l in self.learners.values_mut() {
             l.record_activity(now, now);
         }
+        let r = match self.on_inband(&d, now, now, 0.0) {
+            Some((field, r)) => {
+                e = e.with("inband_field", field);
+                r
+            }
+            None => self
+                .idgap
+                .as_mut()
+                .map_or_else(Vec::new, |g| g.on_tx(now, now, 0.0)),
+        };
         let mut out = vec![e];
-        let r = self
-            .idgap
-            .as_mut()
-            .map_or_else(Vec::new, |g| g.on_tx(now, now, 0.0));
         out.extend(self.gap_events(r));
         out
     }
@@ -519,9 +591,17 @@ impl Channel {
             .as_ref()
             .is_some_and(|(_, m)| *m || counts("cw_unmatched"));
         let gap_beacon = kind == "beacon" && counts("beacon");
-        let reports = match &mut self.idgap {
-            Some(g) if gap_beacon => g.on_id(end, "beacon").into_iter().collect(),
-            Some(g) if !carried_id => g.on_tx(tx.start, end, dur),
+        let inband = match &tx.decoded {
+            Some(d) if !carried_id => self.on_inband(d, tx.start, end, dur),
+            _ => None,
+        };
+        let reports = match (inband, &mut self.idgap) {
+            (Some((field, r)), _) => {
+                e = e.with("inband_field", field);
+                r
+            }
+            (None, Some(g)) if gap_beacon => g.on_id(end, "beacon").into_iter().collect(),
+            (None, Some(g)) if !carried_id => g.on_tx(tx.start, end, dur),
             _ => Vec::new(),
         };
         let mut out = vec![e];
@@ -953,6 +1033,7 @@ impl Monitor {
         for kind in ID_KINDS {
             let enabled = match kind {
                 "cw" => c.learners.contains_key("cw"), // created up front iff id.cw
+                "inband" => c.inband != InbandId::Off,
                 _ => c.beacon,
             };
             let est = c.learners.get(kind).map_or_else(
@@ -979,6 +1060,16 @@ impl Monitor {
                 "overdue": est.overdue,
                 "late_s": est.late_s,
             });
+            if kind == "inband" {
+                v["inband_id"] = json!(c.inband.as_str());
+                v["fields"] = json!(c.inband.fields());
+                v["last_decode"] = c
+                    .last_inband
+                    .as_ref()
+                    .map_or(Value::Null, |(t, field, value)| {
+                        json!({ "ts": rfc3339(*t), "field": field, "value": value })
+                    });
+            }
             if kind == "cw" {
                 v["last_decode"] =
                     c.last_cw
@@ -1393,6 +1484,9 @@ fn merge(slot: &mut Option<Decoded>, d: Decoded) {
         Some(cur) => {
             cur.src = d.src.or(cur.src.take());
             cur.dst = d.dst.or(cur.dst.take());
+            cur.rpt1 = d.rpt1.or(cur.rpt1.take());
+            cur.rpt2 = d.rpt2.or(cur.rpt2.take());
+            cur.alias = d.alias.or(cur.alias.take());
             cur.src_id = d.src_id.or(cur.src_id);
             cur.dst_id = d.dst_id.or(cur.dst_id);
             cur.slot = d.slot.or(cur.slot);
@@ -1428,6 +1522,9 @@ fn decoded_json(mode: Mode, d: &Decoded) -> Value {
         "cc": d.cc,
         "protocol": d.protocol,
         "crc_err": d.crc_err,
+        "rpt1": d.rpt1,
+        "rpt2": d.rpt2,
+        "alias": d.alias,
     });
     v[src_key] = json!(d.src);
     v[dst_key] = json!(d.dst);
@@ -2653,5 +2750,160 @@ mod tests {
                 .unwrap()
                 .is_sign_negative()
         );
+    }
+
+    const WA0RC: &str = "[station]\nname = \"WA0RC-B\"\ncallsign = \"WA0RC\"\n[channel]\nfreq_hz = 442525000\nmode = \"dstar\"\n\
+                         [decoder]\nenabled = true\n";
+
+    fn wa0rc(id: &str) -> Monitor {
+        let text = format!("{WA0RC}[id]\ncw = false\n{id}\n");
+        Monitor::new(&Config::from_parts(&text, &Map::new()).unwrap(), 0.0)
+    }
+
+    /// A D-Star header as DSD-neo (with RFWatch's patch) reports it.
+    fn dstar(my: &str, rpt1: &str, rpt2: &str) -> Decoded {
+        Decoded {
+            protocol: Some("DSTAR".into()),
+            src: Some(my.into()),
+            dst: Some("CQCQCQ".into()),
+            rpt1: Some(rpt1.into()),
+            rpt2: Some(rpt2.into()),
+            ..Decoded::default()
+        }
+    }
+
+    /// A 15-minute QSO through the repeater: 30 overs of 25 s, 5 s apart, each
+    /// with its header; returns every event.
+    fn qso(m: &mut Monitor, header: impl Fn(usize) -> Decoded) -> Vec<Event> {
+        let mut out = Vec::new();
+        for k in 0..30usize {
+            let s = 100.0 + 30.0 * k as f64;
+            out.extend(m.on_rx(0, start(s), 0.0, s));
+            out.extend(m.on_decoded(0, header(k), s + 0.2));
+            out.extend(m.on_rx(0, end(s, s + 25.0), 0.0, s + 25.0));
+            out.extend(m.tick(s + 26.0));
+        }
+        out
+    }
+
+    #[test]
+    fn dstar_rpt_header_naming_the_repeater_is_its_id() {
+        let mut m = wa0rc("inband_id = \"dstar_rpt\"");
+        let out = qso(&mut m, |k| {
+            dstar(["K0ABC", "N0XYZ /ID51"][k % 2], "WA0RC  B", "WA0RC  G")
+        });
+        assert!(gaps(&out, "id_gap").is_empty(), "{:?}", names(&out));
+        let ends = gaps(&out, "rf_end");
+        assert_eq!(ends.len(), 30);
+        assert!(ends.iter().all(|e| e.fields["kind"] == "call"
+            && e.fields["rpt1"] == "WA0RC  B"
+            && e.fields["rpt2"] == "WA0RC  G"
+            && e.fields["inband_field"] == "rpt1"));
+        let ids = m.ids(0, 1_000.0);
+        let ib = &ids["ids"]["inband"];
+        assert_eq!(ib["enabled"], true);
+        assert_eq!(ib["count"], 30);
+        assert_eq!(ib["pattern"], "per_transmission");
+        assert_eq!(ib["overdue"], false);
+        assert_eq!(ib["expected_next"], Value::Null);
+        assert_eq!(ib["inband_id"], "dstar_rpt");
+        assert_eq!(ib["last_decode"]["field"], "rpt1");
+        assert_eq!(ib["last_decode"]["value"], "WA0RC  B");
+        assert_eq!(ib["last_decode"]["ts"], rfc3339(100.0 + 30.0 * 29.0));
+        let gap = &ids["tx_since_id"];
+        assert_eq!(gap["enabled"], true);
+        assert_eq!(gap["id_kinds"], json!(["inband"]));
+        assert_eq!(gap["last_id_kind"], "inband");
+        assert_eq!(
+            gap["since_id_s"], 25.0,
+            "each over counts from its own header"
+        );
+        assert_eq!(ids["ids"]["cw"]["enabled"], false);
+        // The learner and the metrics know the kind; it is never overdue.
+        assert!(
+            m.prometheus(1_000.0)
+                .contains("rfwatch_id_overdue{station=\"WA0RC-B\",site=\"default\",channel=\"WA0RC-B\",id_kind=\"inband\"} 0")
+        );
+        assert!(m.tick(90_000.0).iter().all(|e| e.event != "id_overdue"));
+    }
+
+    #[test]
+    fn headers_without_the_station_rpt_leave_the_clock_running() {
+        // Another repeater's callsign in RPT1/RPT2 (or a simplex station): no ID.
+        let mut m = wa0rc("inband_id = \"dstar_rpt\"");
+        let out = qso(&mut m, |_| dstar("K0ABC", "W0XYZ  B", "W0XYZ  G"));
+        let g = gaps(&out, "id_gap");
+        assert_eq!(g.len(), 1, "{:?}", names(&out));
+        // Clocked from the first over (no ID since start-up); the first to end past 600 s.
+        assert_eq!(g[0].fields["clock_from"], "run_start");
+        assert_eq!(g[0].ts, rfc3339(100.0 + 30.0 * 20.0 + 25.0));
+        assert!(
+            gaps(&out, "rf_end")
+                .iter()
+                .all(|e| !e.fields.contains_key("inband_field"))
+        );
+        assert_eq!(m.ids(0, 1_000.0)["ids"]["inband"]["count"], 0);
+        // The station's own header then ends the gap.
+        let mut m2 = m;
+        let s = 1_100.0;
+        m2.on_rx(0, start(s), 0.0, s);
+        m2.on_decoded(0, dstar("KD0JWD", "WA0RC  B", "WA0RC  G"), s + 0.2);
+        let out = m2.on_rx(0, end(s, s + 10.0), 0.0, s + 10.0);
+        assert_eq!(names(&out), ["rf_end", "id_gap_end"]);
+        assert_eq!(out[1].fields["reason"], "id");
+        assert_eq!(out[1].fields["id_kind"], "inband");
+    }
+
+    #[test]
+    fn inband_off_by_default_and_callsign_mode_reads_my() {
+        // Off (the default): RPT naming the repeater changes nothing, and with CW
+        // off nothing can reset the clock, so the detector is off too.
+        let mut m = wa0rc("");
+        let out = qso(&mut m, |_| dstar("K0ABC", "WA0RC  B", "WA0RC  G"));
+        assert_eq!(gaps(&out, "id_gap").len(), 0);
+        assert_eq!(
+            gaps(&out, "rf_end")[0].fields["rpt1"],
+            "WA0RC  B",
+            "fields pass through"
+        );
+        let ids = m.ids(0, 1_000.0);
+        assert_eq!(ids["ids"]["inband"]["enabled"], false);
+        assert_eq!(ids["ids"]["inband"]["count"], 0);
+        assert_eq!(ids["tx_since_id"]["enabled"], false);
+        assert!(
+            !m.status(1_000.0)["ids"]
+                .as_object()
+                .unwrap()
+                .contains_key("inband")
+        );
+        // "callsign": the trustee's own MY counts, a user's doesn't; RPT1 too.
+        let mut m = wa0rc("inband_id = \"callsign\"");
+        let out = qso(&mut m, |k| {
+            if k < 25 {
+                dstar("K0ABC", "", "")
+            } else {
+                dstar("WA0RC  /ID51", "", "")
+            }
+        });
+        let ends = gaps(&out, "rf_end");
+        assert_eq!(ends[25].fields["inband_field"], "my");
+        assert!(!ends[24].fields.contains_key("inband_field"));
+        assert_eq!(
+            gaps(&out, "id_gap").len(),
+            1,
+            "25 overs without an ID: 745 s"
+        );
+        assert_eq!(gaps(&out, "id_gap_end").len(), 1);
+        assert_eq!(m.ids(0, 1_000.0)["ids"]["inband"]["count"], 5);
+    }
+
+    #[test]
+    fn carrierless_dstar_call_with_the_rpt_is_an_id() {
+        let mut m = wa0rc("inband_id = \"dstar_rpt\"");
+        let out = m.on_decoded(0, dstar("K0ABC", "WA0RC  B", "WA0RC  G"), 50.0);
+        assert_eq!(names(&out), ["call"]);
+        assert_eq!(out[0].fields["inband_field"], "rpt1");
+        assert_eq!(out[0].fields["my"], "K0ABC");
+        assert_eq!(m.ids(0, 60.0)["tx_since_id"]["last_id_kind"], "inband");
     }
 }

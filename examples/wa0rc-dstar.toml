@@ -30,6 +30,23 @@ mode = "dstar"
 
 [id]
 cw = false                  # D-Star repeaters identify in the header, not by CW
+# In-band ID (decision 40). Every header the repeater sends carries its own
+# callsign in RPT1/RPT2 (`WA0RC  B` / `WA0RC  G`: the module letter is
+# stripped before matching, so both are WA0RC). With "dstar_rpt" each decoded
+# transmission whose RPT1 or RPT2 names station.callsign counts as an ID of
+# kind `inband`: the ID card shows it (pattern per_transmission, never
+# overdue), and it resets the id_gap clock at the transmission's start, so the
+# 10-minute check (max_tx_without_id_s, default 600) stays on without false
+# RFWatchTxWithoutId alerts. A header relayed from another repeater (a
+# reflector, or a gateway call) names that repeater instead and doesn't count.
+# Needs the image's patched DSD-neo (patches/dsd-neo); off by default.
+# Run `rfwatch analyze` on a week of [record] logs first: it recommends this
+# key from the share of headers that name the station.
+# "callsign" also counts MY (the trustee's own transmissions) and, on DMR, a
+# talker alias. A DMR radio ID is never matched: it is a number from a
+# private database, not a callsign, so it doesn't identify a station under
+# Part 97.119(b).
+inband_id = "dstar_rpt"
 
 [export]
 otlp_endpoint = "http://alloy:4318"   # placeholder: the site Alloy's OTLP/HTTP receiver
