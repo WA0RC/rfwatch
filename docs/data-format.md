@@ -203,14 +203,15 @@ selected channel (`?channel=`). All three kinds are always present (`inband` sin
 | `id_mode` | `learning` / `periodic` / `activity_triggered` / `configured` (as `mode` in `/status`); a `deferred` station shows `periodic` |
 | `pattern` | learned ID pattern (decision 38), also when a configured period is in force: `periodic` (steady period, traffic or not), `activity` (only after traffic), `deferred` (a period while idle, held while busy and sent a steady delay after traffic: MMDVMHost's CW ID); `per_transmission` (`inband` only: the ID rides in each transmission's header, never due and never overdue; `id_mode` `activity_triggered`, decision 40); `null` while learning |
 | `after_traffic_s` | learned delay from the end of the last transmission to the ID, when steady (always for `deferred`); else `null` |
+| `hidden_gaps` | long gaps (over 1.2 periods and over period + tolerance) explained by an ID sent inside the traffic on the air when it fell due, the period restarting at that traffic's end (decision 41); counted for `periodic` and `activity` without a steady `after_traffic_s`, else 0 |
 | `confidence` | 0-1 |
-| `expected_next`, `expected_in_s` | next ID due (`null` when none is due). With a steady `after_traffic_s`: the later of `last + period_s` and the end of traffic since the last ID + `after_traffic_s` (`now` while a carrier is on) |
+| `expected_next`, `expected_in_s` | next ID due (`null` when none is due). With a steady `after_traffic_s`: the later of `last + period_s` and the end of traffic since the last ID + `after_traffic_s` (`now` while a carrier is on). Otherwise `last + period_s`, moved to a carrier's end + `period_s` whenever a carrier is on the air within 10 s of it, as often as it takes (decision 41) |
 | `tolerance_s` | allowed lateness in force: from the spread of gaps (configured: `id.grace_s`); when the ID is due after traffic, at least the longest after-traffic delay seen minus the usual one (up to that delay again) |
 | `overdue`, `late_s` | as `rfwatch_id_overdue`; seconds past `expected_next + tolerance` |
 | `last_decode` (`cw`, `inband`) | `cw`: last plausible CW decode, matched or not: `ts`, `text`, `wpm`, `pitch_hz`, `match`. `inband`: last transmission whose header named the station: `ts` (its start), `field` (`rpt1`, `rpt2`, `my`, `src`, `alias`), `value` as decoded. `null` if none |
 | `inband_id`, `fields` (`inband` only) | `id.inband_id` in force (`off`, `dstar_rpt`, `callsign`) and the event fields it reads |
 
-`/api/v1/status` `ids.<kind>` carries `pattern` and `after_traffic_s` too. `overdue` (and `rfwatch_id_overdue`) asks
+`/api/v1/status` `ids.<kind>` carries `pattern`, `after_traffic_s` and `hidden_gaps` too. `overdue` (and `rfwatch_id_overdue`) asks
 "was the channel idle long enough that an ID was due, and none came?"; transmitting too long without an ID is
 `tx_since_id` / `id_gap`, a separate detector.
 
