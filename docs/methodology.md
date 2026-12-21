@@ -49,6 +49,9 @@ GitHub issues, one milestone per phase (0 spike on real RF, 1 MVP, 2 ID learning
   restarts. Replayed with the rig's `expected_interval_s = 600` it reproduces the live instance's 9 beacon
   `id_overdue`, each within a second, before the change. It pins decision 41 (an ID due in traffic may be inside
   it): beacon `id_overdue` 9 → 5, plus 4 → 1 on the overnight fixture, and every one left was idle at the due time.
+  Decision 43 (a carrier that began in time and may be the beacon holds `overdue`) takes it to 4: the 08:34 one,
+  a beacon that began 0.8 s before its deadline and counted only once its carrier ended and the decode wait was
+  over. The test pins each remaining overdue's length too (7 s, 381 s, 16 s and the tail), so a new blip shows.
   The first CW start-up overdue on each rig went as well, because it fell due during a run of calls. Cut a new
   fixture from the event log by run (between `stats` `change: sdr_up` lines), because a restart resets the learners.
 - **Real RF (phase 0):** record IQ from the home rigs with `rtl_sdr`, keep the captures as fixtures, and check the

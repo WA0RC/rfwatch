@@ -363,6 +363,8 @@ impl Channel {
                 for l in self.learners.values_mut() {
                     l.set_on_air(Some(start));
                 }
+                // It may be a beacon until it outlasts one (decision 43).
+                self.beacon_pending(Some((start, now.max(start) + BEACON_DUR.end())));
                 self.last_heard = Some(start);
                 out.push(
                     self.ev("rf_start", start)
@@ -439,6 +441,7 @@ impl Channel {
                 tx.cfo = cfo_hz;
                 self.last_heard = tx.end;
                 if self.decoder_enabled && tx.decoded.is_none() && tx.cw.is_none() {
+                    self.beacon_pending_through_decode(&tx, now);
                     self.closing = Some((tx, now + DECODE_WAIT_S));
                 } else {
                     out.extend(self.finalize(&tx));
@@ -452,6 +455,8 @@ impl Channel {
         if let Some(tx) = &mut self.open {
             merge(&mut tx.decoded, d);
             tx.last_decode = Some(now);
+            // A call, not a beacon (decision 43).
+            self.beacon_pending(None);
             return Vec::new();
         }
         if let Some((mut tx, _)) = self.closing.take() {
@@ -536,9 +541,31 @@ impl Channel {
         *self.ids.entry(kind).or_default() += 1;
     }
 
+    /// A carrier that may still be a beacon holds the beacon's `overdue`
+    /// (decision 43); `None` once it is told apart.
+    fn beacon_pending(&mut self, pending: Option<(f64, f64)>) {
+        if !self.beacon {
+            return;
+        }
+        if let Some(l) = self.learners.get_mut("beacon") {
+            l.set_pending(pending);
+        }
+    }
+
+    /// A beacon-length carrier that ended undecoded stays a candidate through
+    /// the decode wait (decision 43); a longer one never was one.
+    fn beacon_pending_through_decode(&mut self, tx: &Tx, now: f64) {
+        let dur = tx.end.unwrap_or(tx.start) - tx.start;
+        let pending = BEACON_DUR
+            .contains(&dur)
+            .then_some((tx.start, now + DECODE_WAIT_S));
+        self.beacon_pending(pending);
+    }
+
     /// The `rf_end` of a finished transmission, followed by any `id_gap` /
     /// `id_gap_end` it causes.
     fn finalize(&mut self, tx: &Tx) -> Vec<Event> {
+        self.beacon_pending(None);
         let end = tx.end.unwrap_or(tx.start);
         let dur = (end - tx.start).max(0.0);
         let kind: &'static str = if tx.decoded.is_some() {
@@ -2139,6 +2166,31 @@ mod tests {
             .collect()
     }
 
+    /// Seconds from each `id_overdue` of one ID kind to its `id_ok` (`None`
+    /// while still overdue at the end). Within one UTC day.
+    fn overdue_spans(out: &[Event], kind: &str) -> Vec<Option<f64>> {
+        let secs = |e: &Event| {
+            let hms = &e.ts[11..e.ts.len() - 1];
+            hms.split(':')
+                .map(|x| x.parse::<f64>().unwrap())
+                .fold(0.0, |acc, x| acc * 60.0 + x)
+        };
+        let ev: Vec<&Event> = out
+            .iter()
+            .filter(|e| e.fields.get("id_kind").is_some_and(|k| k == kind))
+            .collect();
+        ev.iter()
+            .enumerate()
+            .filter(|(_, e)| e.event == "id_overdue")
+            .map(|(i, e)| {
+                ev[i + 1..]
+                    .iter()
+                    .find(|o| o.event == "id_ok")
+                    .map(|o| secs(o) - secs(e))
+            })
+            .collect()
+    }
+
     #[test]
     fn overnight_replay_cw_overdue_only_on_genuine_long_gaps() {
         // Decision 38. Both hotspots ID every 600 s while idle, else ~150 s after
@@ -2209,42 +2261,54 @@ mod tests {
         // carrier's end. Before, each such gap raised `id_overdue`: beacon
         // `id_overdue` overnight 2 (learned) and 4 (`expected_interval_s =
         // 600`, as on the rig), on the busy day 7 and 9 (the rig's live log
-        // has the same 9, each within a second). Now 1, 1, 4 and 5, and all
-        // of them were idle at the due time:
+        // has the same 9, each within a second). Then (decision 41) 1, 1, 4
+        // and 5, and since decision 43 (#71) 1, 1, 3 and 4. All of them were
+        // idle at the deadline, with no ID begun by then:
         // - both: the replay's silent tail, where the beacons really stop
         //   (due 600 s after the last one, overdue one tolerance later);
-        // - busy day: two beacons 61-70 s late while idle (09:35 after a CW
-        //   ID; 08:34 a 2 s blip, as a beacon counts once its carrier ends),
-        //   one 670 s gap during learning (07:33, configured only) and one
-        //   gap the walk doesn't explain (12:27, idle at the re-phased due
-        //   time; on main it went overdue 10 min earlier, at 12:17).
+        // - busy day: beacons that began past the deadline while idle (09:35,
+        //   1.2 s past it after a CW ID: 7 s overdue; 07:33, 10 s past it
+        //   during learning, configured only: 16 s), and one gap the walk
+        //   doesn't explain (12:27, idle at the re-phased due time; on main
+        //   before decision 41 it went overdue 10 min earlier, at 12:17).
+        // Gone with decision 43: 08:34:11, a beacon that began 0.8 s before
+        // the deadline and counted only once its carrier ended and the decode
+        // wait was over, so `id_overdue` and `id_ok` 5 s apart (live
+        // 08:34:10.3 / 08:34:15.3).
         let day = |t: &str| format!("2026-12-21T{t}.000Z");
         let tail = vec!["2026-12-20T11:17:03.000Z".to_string()];
         let cases = [
-            (OVERNIGHT, NIGHT_T0, "", tail.clone(), 3),
-            (OVERNIGHT, NIGHT_T0, "expected_interval_s = 600", tail, 3),
+            (OVERNIGHT, NIGHT_T0, "", tail.clone(), vec![None], 3),
+            (
+                OVERNIGHT,
+                NIGHT_T0,
+                "expected_interval_s = 600",
+                tail,
+                vec![None],
+                3,
+            ),
             (
                 BUSY_DAY,
                 DAY_T0,
                 "",
-                ["08:34:11", "09:35:10", "12:27:28", "16:30:17"]
-                    .map(day)
-                    .to_vec(),
+                ["09:35:10", "12:27:28", "16:30:17"].map(day).to_vec(),
+                vec![Some(7.0), Some(381.0), None],
                 4,
             ),
             (
                 BUSY_DAY,
                 DAY_T0,
                 "expected_interval_s = 600",
-                ["07:33:00", "08:34:11", "09:35:10", "12:27:28", "16:30:17"]
+                ["07:33:00", "09:35:10", "12:27:28", "16:30:17"]
                     .map(day)
                     .to_vec(),
+                vec![Some(16.0), Some(7.0), Some(381.0), None],
                 4,
             ),
         ];
         let mut got = Vec::new();
         let mut want_all = Vec::new();
-        for (fixture, t0, id, want, hidden) in cases {
+        for (fixture, t0, id, want, spans, hidden) in cases {
             let mut m = Monitor::new(&cfg_with("dmr", id), t0);
             let out = replay(&mut m, fixture, t0, "pi5");
             // `hidden_gaps`: the long gaps the walk explains, in the API.
@@ -2252,12 +2316,76 @@ mod tests {
             let s = &m.status(t0 + 40_000.0)["ids"]["beacon"];
             got.push((
                 overdue_ts(&out, "beacon"),
+                overdue_spans(&out, "beacon"),
                 b["hidden_gaps"].clone(),
                 s["hidden_gaps"].clone(),
             ));
-            want_all.push((want, json!(hidden), json!(hidden)));
+            want_all.push((want, spans, json!(hidden), json!(hidden)));
         }
         assert_eq!(got, want_all);
+    }
+
+    #[test]
+    fn a_beacon_that_begins_in_time_is_not_overdue_while_it_is_told_apart() {
+        // Decision 43 (#71). Beacons every 600 s (the rig's config), the last
+        // at 1 800 s: due 2 400, deadline 2 460. `extra` runs on the channel
+        // around the deadline; returns the beacon `id_overdue` times.
+        let run = |extra: &dyn Fn(&mut Monitor, u32) -> Vec<Event>| {
+            let mut m = Monitor::new(&cfg_with("dmr", "expected_interval_s = 600"), 0.0);
+            let mut out = Vec::new();
+            let mut now = 0.0;
+            for k in 0..4 {
+                let s = 600.0 * f64::from(k);
+                out.extend(m.on_rx(0, start(s), 0.0, s));
+                out.extend(m.on_rx(0, end(s, s + 3.1), 0.0, s + 3.1));
+                now = s + 10.0;
+                out.extend(m.tick(now));
+            }
+            for sec in 2_411..=2_480 {
+                now = f64::from(sec);
+                out.extend(extra(&mut m, sec));
+                out.extend(m.tick(now));
+            }
+            assert!(m.status(now)["ids"]["beacon"]["samples"].as_u64() >= Some(3));
+            overdue_ts(&out, "beacon")
+        };
+        let at = |t: f64| vec![rfc3339(t)];
+        // Idle: overdue on the first tick past the deadline, as ever.
+        assert_eq!(run(&|_, _| Vec::new()), at(2_461.0));
+        // A beacon that began 0.8 s before the deadline and counts only 2.5 s
+        // after its end (2 464.8): never overdue (without the hold,
+        // `id_overdue` at 2 461 and `id_ok` at 2 465).
+        let beacon = |m: &mut Monitor, sec: u32| match sec {
+            2_460 => m.on_rx(0, start(2_459.2), 0.0, 2_459.2),
+            2_463 => m.on_rx(0, end(2_459.2, 2_462.3), 0.0, 2_462.3),
+            _ => Vec::new(),
+        };
+        assert_eq!(run(&beacon), Vec::<String>::new());
+        // Longer than a beacon can be: overdue once it outlasts one (5 s).
+        let long = |m: &mut Monitor, sec: u32| match sec {
+            2_460 => m.on_rx(0, start(2_459.2), 0.0, 2_459.2),
+            2_470 => m.on_rx(0, end(2_459.2, 2_469.2), 0.0, 2_469.2),
+            _ => Vec::new(),
+        };
+        assert_eq!(run(&long), at(2_465.0));
+        // Decoded: a call, not a beacon, so it holds nothing.
+        let call = |m: &mut Monitor, sec: u32| match sec {
+            2_460 => {
+                let mut o = m.on_rx(0, start(2_459.2), 0.0, 2_459.2);
+                o.extend(m.on_decoded(0, Decoded::default(), 2_459.5));
+                o
+            }
+            2_463 => m.on_rx(0, end(2_459.2, 2_462.3), 0.0, 2_462.3),
+            _ => Vec::new(),
+        };
+        assert_eq!(run(&call), at(2_461.0));
+        // Began after the deadline, idle at it: overdue, then ok once it counts.
+        let late = |m: &mut Monitor, sec: u32| match sec {
+            2_462 => m.on_rx(0, start(2_461.2), 0.0, 2_461.2),
+            2_465 => m.on_rx(0, end(2_461.2, 2_464.3), 0.0, 2_464.3),
+            _ => Vec::new(),
+        };
+        assert_eq!(run(&late), at(2_461.0));
     }
 
     #[test]
