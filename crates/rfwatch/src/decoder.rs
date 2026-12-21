@@ -3,8 +3,10 @@
 //!
 //! The API's event rows carry `source_id`/`target_id`, `src_str`/`tgt_str`
 //! (D-Star/YSF/M17 callsigns), `access_code_kind`/`access_code` (DMR colour
-//! code), `crc_invalid`, and `sysid_string`. Field use here is tolerant: a row
-//! missing a field just leaves it out.
+//! code), `crc_invalid`, `sysid_string` and `alias` (DMR/P25 talker alias).
+//! `rpt1`/`rpt2` (D-Star RPT1/RPT2, YSF uplink/downlink) come from RFWatch's
+//! DSD-neo patch (`patches/dsd-neo`, decision 40). Field use here is tolerant:
+//! a row missing a field just leaves it out.
 
 use std::time::Duration;
 
@@ -20,6 +22,11 @@ pub struct Decoded {
     pub protocol: Option<String>,
     pub src: Option<String>,
     pub dst: Option<String>,
+    /// D-Star RPT1 / RPT2 (YSF: uplink / downlink), as decoded (`WA0RC  B`).
+    pub rpt1: Option<String>,
+    pub rpt2: Option<String>,
+    /// Talker alias (DMR embedded LC / data, P25), as decoded so far.
+    pub alias: Option<String>,
     pub src_id: Option<u64>,
     pub dst_id: Option<u64>,
     pub slot: Option<u64>,
@@ -61,6 +68,9 @@ pub fn parse_line(line: &str) -> Option<Decoded> {
         protocol: s("sysid_string"),
         src: s("src_str"),
         dst: s("tgt_str"),
+        rpt1: s("rpt1"),
+        rpt2: s("rpt2"),
+        alias: s("alias"),
         src_id: n("source_id"),
         dst_id: n("target_id"),
         slot: row.get("slot").and_then(Value::as_u64),
@@ -69,7 +79,13 @@ pub fn parse_line(line: &str) -> Option<Decoded> {
         update: v.get("update").and_then(Value::as_bool).unwrap_or(false),
     };
     // A row with no identity at all says nothing useful.
-    (d.src.is_some() || d.dst.is_some() || d.src_id.is_some() || d.dst_id.is_some()).then_some(d)
+    (d.src.is_some()
+        || d.dst.is_some()
+        || d.rpt1.is_some()
+        || d.rpt2.is_some()
+        || d.src_id.is_some()
+        || d.dst_id.is_some())
+    .then_some(d)
 }
 
 /// Run DSD-neo and follow its API, restarting with backoff. Never returns.
@@ -156,6 +172,26 @@ mod tests {
         assert_eq!(d.src.as_deref(), Some("K1ORY /ID52"));
         assert_eq!(d.dst.as_deref(), Some("CQCQCQ"));
         assert_eq!((d.src_id, d.crc_err, d.update), (None, true, true));
+    }
+
+    #[test]
+    fn parses_rpt_and_alias_fields() {
+        // A patched DSD-neo row (patches/dsd-neo): the repeater's callsigns in RPT1/RPT2.
+        let ds = r#"{"type":"event","seq":4,"update":false,"row":{"source_id":0,"target_id":0,"src_str":"KD0JWD  ","tgt_str":"CQCQCQ  ","rpt1":"WA0RC  B","rpt2":"WA0RC  G","alias":"","crc_invalid":0,"sysid_string":"DSTAR"}}"#;
+        let d = parse_line(ds).unwrap();
+        assert_eq!(d.rpt1.as_deref(), Some("WA0RC  B"));
+        assert_eq!(d.rpt2.as_deref(), Some("WA0RC  G"));
+        assert_eq!(d.alias, None);
+        // An unpatched decoder: no rpt keys, nothing invented.
+        let old = r#"{"type":"event","seq":5,"row":{"src_str":"KD0JWD","tgt_str":"CQCQCQ"}}"#;
+        let d = parse_line(old).unwrap();
+        assert_eq!((d.rpt1, d.rpt2), (None, None));
+        // DMR talker alias.
+        let dmr = r#"{"type":"event","seq":6,"update":true,"row":{"source_id":3192577,"target_id":9,"src_str":"","tgt_str":"","alias":"KD0JWD Derek","access_code_kind":1,"access_code":1}}"#;
+        let d = parse_line(dmr).unwrap();
+        assert_eq!(d.alias.as_deref(), Some("KD0JWD Derek"));
+        // Route text alone is an identity.
+        assert!(parse_line(r#"{"type":"event","row":{"rpt1":"WA0RC  B"}}"#).is_some());
     }
 
     #[test]

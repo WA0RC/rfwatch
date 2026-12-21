@@ -21,7 +21,8 @@ export interface SdrStatus {
   bias_tee?: boolean;
 }
 
-export type IdPattern = "periodic" | "activity" | "deferred";
+/** `per_transmission`: the `inband` kind only (decision 40), an ID in every header. */
+export type IdPattern = "periodic" | "activity" | "deferred" | "per_transmission";
 
 export interface IdEstimate {
   mode: "learning" | "periodic" | "activity_triggered" | "configured";
@@ -120,6 +121,12 @@ export interface RfEvent {
   cc?: number;
   protocol?: string;
   crc_err?: boolean;
+  /** D-Star RPT1/RPT2 (YSF uplink/downlink), from the patched DSD-neo (decision 40). */
+  rpt1?: string;
+  rpt2?: string;
+  alias?: string;
+  /** Set when this transmission's header named the station (`id.inband_id`). */
+  inband_field?: string;
   cw_text?: string;
   cw_match?: boolean;
   text?: string;
@@ -144,8 +151,18 @@ export interface IdSummary {
   tolerance_s: number;
   overdue: boolean;
   late_s: number;
-  /** CW only: last plausible decode, matched or not. */
-  last_decode?: CwDecode | null;
+  /** `cw`: last plausible decode, matched or not; `inband`: last header that named the station. */
+  last_decode?: CwDecode | InbandDecode | null;
+  /** `inband` only: `id.inband_id` in force and the event fields it reads (decision 40). */
+  inband_id?: "off" | "dstar_rpt" | "callsign";
+  fields?: string[];
+}
+
+/** `/api/v1/ids` `ids.inband.last_decode`: the field that named the station, as decoded. */
+export interface InbandDecode {
+  ts: string;
+  field: string;
+  value: string;
 }
 
 export interface CwDecode {

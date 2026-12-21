@@ -283,6 +283,76 @@ export function TxSinceIdLine({ gap }: { gap: TxSinceId }) {
   );
 }
 
+/** Header fields an in-band ID can come from, as the card names them. */
+const INBAND_FIELD_LABEL: Record<string, string> = {
+  rpt1: "RPT1",
+  rpt2: "RPT2",
+  my: "MY",
+  src: "source",
+  alias: "talker alias",
+};
+
+/**
+ * The in-band ID (decision 40): a decoded header naming the station counts as its ID, so
+ * there is no countdown; the card shows the last such header and the 10-minute check.
+ */
+function InbandCard({
+  e,
+  extra,
+  callsign,
+  now,
+  gap,
+}: {
+  e: IdEstimate;
+  extra?: IdSummary;
+  callsign?: string;
+  now?: string;
+  gap?: TxSinceId | null;
+}) {
+  const dec = extra?.last_decode && "field" in extra.last_decode ? extra.last_decode : null;
+  const call = callsign || "the callsign";
+  const heard = e.count > 0;
+  const fields = extra?.fields?.map((f) => INBAND_FIELD_LABEL[f] ?? f).join(", ");
+  return (
+    <section class={`card id ${heard ? "ok" : ""}`} aria-label="In-band ID">
+      <h2>In-band ID</h2>
+      <div class="big">{heard ? "In each header" : "No header yet"}</div>
+      <div class={`state ${heard ? "ok" : ""}`}>
+        <span aria-hidden="true">{heard ? "✓" : "…"}</span>{" "}
+        {heard ? `Headers name ${call}` : `Waiting for a header naming ${call}`}
+      </div>
+      {gap && <TxSinceIdLine gap={gap} />}
+      <dl>
+        <dt>Last</dt>
+        <dd>{e.last ? `${fmtClock(e.last)}${agoFrom(now, e.last)}` : "not heard yet"}</dd>
+        <dt>Pattern</dt>
+        <dd>{idPatternText("per_transmission", null)}</dd>
+        {fields && (
+          <>
+            <dt>Reads</dt>
+            <dd>{fields}</dd>
+          </>
+        )}
+        <dt>Heard</dt>
+        <dd>{e.count}×</dd>
+        <dt>Decoded</dt>
+        <dd class="decode">
+          {dec ? (
+            <>
+              <strong>{dec.value.trim().replace(/\s+/g, " ")}</strong>{" "}
+              <span class="muted">· {INBAND_FIELD_LABEL[dec.field] ?? dec.field}</span>
+            </>
+          ) : extra ? (
+            "nothing decoded yet"
+          ) : (
+            "–"
+          )}
+        </dd>
+      </dl>
+    </section>
+  );
+}
+
 /** One ID kind: live countdown from /status; configured period and last CW decode from /ids. */
 export function IdCard({
   kind,
@@ -297,9 +367,10 @@ export function IdCard({
   extra?: IdSummary;
   callsign?: string;
   now?: string;
-  /** `/api/v1/ids` `tx_since_id`, shown on the CW card. */
+  /** `/api/v1/ids` `tx_since_id`, shown on the CW card (the in-band card when CW is off). */
   gap?: TxSinceId | null;
 }) {
+  if (kind === "inband") return <InbandCard e={e} extra={extra} callsign={callsign} now={now} gap={gap} />;
   const label = kind === "cw" ? "CW ID" : kind === "beacon" ? "DMR beacon" : kind;
   // Past due but within tolerance: amber, not green; overdue (beyond tolerance): red.
   const late = e.expected_in_s !== null && e.expected_in_s <= -2;
@@ -309,7 +380,7 @@ export function IdCard({
   const stateMark = e.overdue ? "✕" : learning ? "…" : late ? "!" : "✓";
   const configured = extra ? extra.configured_period_s : e.mode === "configured" ? e.period_s : null;
   const learned = e.learned_period_s ?? extra?.learned_period_s ?? null;
-  const dec = extra?.last_decode;
+  const dec = extra?.last_decode && "text" in extra.last_decode ? extra.last_decode : null;
   const call = callsign || "the callsign";
   const pattern = idPatternText(e.pattern ?? extra?.pattern, e.after_traffic_s ?? extra?.after_traffic_s);
   return (
@@ -706,7 +777,7 @@ export function App() {
               extra={idsExtra?.[k]}
               callsign={status.callsign}
               now={status.now}
-              gap={txSinceId}
+              gap={k === "cw" || (k === "inband" && !status.ids.cw) ? txSinceId : undefined}
             />
           ))}
           {ids.length === 0 && (

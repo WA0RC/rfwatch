@@ -20,9 +20,12 @@ One page per monitor; the several-monitors view is the Grafana board. Operate on
     (on time / late within tolerance / overdue / learning), last ID with its age, next expected, the configured and
     the learned period side by side (FR-9), the period in force with its mode, confidence and tolerance, IDs heard.
     The CW card adds the last plausible decode: text, wpm, pitch and whether it matches the station callsign.
+    The in-band card (`id.inband_id`, decision 40) has no countdown: it says whether headers name the station, the
+    last one that did (value and field, e.g. `WA0RC B · RPT1`), the fields it reads and how many; it carries the
+    TX-since-ID line when CW detection is off.
   - Last heard (15 rows per page, newest first): time; decoded identity (DMR: source ID → TG, with slot and colour
     code under it; YSF/M17: source callsign → destination, the `**********` all-call shown as `ALL`; D-Star: MY →
-    UR); kind as icon plus text (call, beacon, CW ID, carrier); duration; SNR and level; frequency offset. A CRC error
+    UR, with `via` RPT1 under it); kind as icon plus text (call, beacon, CW ID, carrier); duration; SNR and level; frequency offset. A CRC error
     or a CW ID that doesn't match the callsign is said in words under the identity.
   - Signal (5-minute sparkline of channel power against the noise floor, current offset, stream lag).
   - Receiver: tuner, effective gain against the requested one (or AGC), bias tee, ppm correction, and median and p95

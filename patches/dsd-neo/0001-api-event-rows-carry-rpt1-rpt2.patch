@@ -1,0 +1,142 @@
+RFWatch patch to DSD-neo (decision 40, WA0RC/rfwatch#66): API event rows carry
+the call's route, `rpt1` and `rpt2` (D-STAR RPT1/RPT2, YSF uplink/downlink).
+
+DSD-neo decodes RPT1/RPT2 into its call state (`route_text`) and prints them,
+but its API event row only had `src_str`/`tgt_str` (MY/UR). A D-Star
+repeater's own callsign is in RPT1/RPT2, so RFWatch needs them to see the
+repeater's in-band ID. Additive: two new string keys after `tgt_str`; nothing
+else changes. Applied by the Dockerfile on top of the pinned submodule; drop it
+once upstream carries the fields.
+
+diff --git a/docs/api.md b/docs/api.md
+index be9be2a..2a0da77 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -293,6 +293,7 @@ not the history from before.
+ | `channel_kind`, `site`, `site_text` | The numbering of `channel` and the site the call was heard on, added after the keys above. `channel_kind` is `"lsn"` (Capacity Plus, Hytera XPT), `"lpcn"` (Tier III), `"lcn"` (Connect Plus) or `"none"` (another protocol, or no channel). `site` is the system and site parts the carrier sent while the call was heard; `family` (`0` none, `1` DMR, `2` P25, `3` NXDN, `4` dPMR, `5` M17, `6` TETRA, `7` EDACS) is always there and every other key only when that part was received: P25 `wacn`, `sysid`, `rfss` and `site` (together), `lra`; DMR `dmr_trunk` (`1` Tier III, `2` Capacity Plus, `3` Connect Plus, `4` XPT), `dmr_t3_model` (Tier III), `dmr_net` (absent for Capacity Plus), `dmr_site`, `dmr_t3_syscode`, `dmr_site_text` and `dmr_brand` (UTF-8); NXDN `nxdn_category`, `nxdn_sys` and `nxdn_site` (together), `idas_area`, `idas_site_type` and `idas_site_code`, `nxdn_typed_sys` and `nxdn_typed_site`; EDACS `edacs_site`, `edacs_area`, `edacs_system` and `edacs_ea_mode`; TETRA `tetra_mcc`, `tetra_mnc` and `tetra_colour` (together), `tetra_la`. Numbers are the raw values the protocol sent (a Tier III network and site are one less than the text shows, except on a network recognised as Motorola Capacity Max, whose text names it and shows them as sent). `site_text` is the same line the History screens show, the protocol, the site parts and the channel (`DMR · Cap+ · Site 2 · Capacity Plus · LSN 5`); empty when the row has neither. A row whose site or channel numbering changes later is sent again with `"update":true`. |
+ | `source_id`, `target_id` | Source and target/group identifiers. |
+ | `src_str`, `tgt_str` | Text identities (M17, YSF, D-STAR, dPMR callsigns). |
++| `rpt1`, `rpt2` | The call's route, as decoded: D-STAR RPT1 and RPT2 (the repeater callsigns of the header, module letter included, e.g. `WA0RC  B`), YSF uplink and downlink. Empty for other protocols and when none decoded. |
+ | `t_name`, `s_name`, `t_mode`, `s_mode` | Group/source names and modes from the imported CSVs. |
+ | `alias`, `gps`, `text` | Talker alias, GPS report and text message. |
+ | `pos` | Present only while the row carries a checked position report (the one its `gps` text shows): `lat` and `lon` (degrees, seven decimals), `err_m` (metres, `0` when unknown), `flags` and `rev`, as in the [`positions`](#positions-verified-position-reports) topic. A data report (LRRP, LOCN, LIP, NMEA, NXDN GPS, TETRA LIP) is on its own data row; a position sent during a call (embedded GPS, L3Harris, Motorola, M17, D-STAR) is on that call's row. A row whose position changes in place is sent again with `"update":true`. |
+diff --git a/include/dsd-neo/core/state.h b/include/dsd-neo/core/state.h
+index 376d076..62328aa 100644
+--- a/include/dsd-neo/core/state.h
++++ b/include/dsd-neo/core/state.h
+@@ -846,6 +846,8 @@ typedef struct {
+     // 1 when the call withdrew a home an earlier talker named (dsd_call_source_home::withdrawn)
+     uint8_t src_home_withdrawn;
+     char tgt_str[200]; //target, expressed as a string for M17, YSF, DSTAR, dPMR
++    char rpt1[64];     //route: D-STAR RPT1, YSF uplink (dsd_call_snapshot::route_text[0])
++    char rpt2[64];     //route: D-STAR RPT2, YSF downlink (dsd_call_snapshot::route_text[1])
+     char t_name[200];  //this is the string present from any csv groupName import
+     char s_name[200];  //same as above, but if loaded from a src value and not tg value
+     char t_mode[200];  //mode, or A,B,D,DE from csv group import file
+diff --git a/src/api/api_feed.c b/src/api/api_feed.c
+index 376574e..108cf0e 100644
+--- a/src/api/api_feed.c
++++ b/src/api/api_feed.c
+@@ -605,6 +605,8 @@ encode_event_row(dsd_json_writer* w, const Event_History* e, int slot, uint64_t
+     (void)dsd_json_kv_u64(w, "target_id", e->target_id);
+     (void)dsd_json_kv_strn(w, "src_str", e->src_str, sizeof e->src_str);
+     (void)dsd_json_kv_strn(w, "tgt_str", e->tgt_str, sizeof e->tgt_str);
++    (void)dsd_json_kv_strn(w, "rpt1", e->rpt1, sizeof e->rpt1);
++    (void)dsd_json_kv_strn(w, "rpt2", e->rpt2, sizeof e->rpt2);
+     (void)dsd_json_kv_strn(w, "t_name", e->t_name, sizeof e->t_name);
+     (void)dsd_json_kv_strn(w, "s_name", e->s_name, sizeof e->s_name);
+     (void)dsd_json_kv_strn(w, "t_mode", e->t_mode, sizeof e->t_mode);
+@@ -749,6 +751,8 @@ row_fingerprint(const Event_History* e) {
+     h = fnv1a_str(h, e->sysid_string, sizeof e->sysid_string);
+     h = fnv1a_str(h, e->src_str, sizeof e->src_str);
+     h = fnv1a_str(h, e->tgt_str, sizeof e->tgt_str);
++    h = fnv1a_str(h, e->rpt1, sizeof e->rpt1);
++    h = fnv1a_str(h, e->rpt2, sizeof e->rpt2);
+     h = fnv1a_str(h, e->t_name, sizeof e->t_name);
+     h = fnv1a_str(h, e->s_name, sizeof e->s_name);
+     h = fnv1a_str(h, e->t_mode, sizeof e->t_mode);
+diff --git a/src/core/util/dsd_events.c b/src/core/util/dsd_events.c
+index 150977c..a7f7c12 100644
+--- a/src/core/util/dsd_events.c
++++ b/src/core/util/dsd_events.c
+@@ -116,6 +116,8 @@ init_event_history(Event_History_I* event_struct, uint8_t start, uint8_t stop) {
+         event_struct->Event_History_Items[i].src_home_key = 0U;
+         event_struct->Event_History_Items[i].src_home_withdrawn = 0U;
+         event_struct->Event_History_Items[i].tgt_str[0] = '\0';
++        event_struct->Event_History_Items[i].rpt1[0] = '\0';
++        event_struct->Event_History_Items[i].rpt2[0] = '\0';
+         event_struct->Event_History_Items[i].t_name[0] = '\0';
+         event_struct->Event_History_Items[i].s_name[0] = '\0';
+         event_struct->Event_History_Items[i].t_mode[0] = '\0';
+@@ -220,6 +222,8 @@ event_history_copy_row(Event_History* dst, const Event_History* src) {
+     dst->src_home_key = src->src_home_key;
+     dst->src_home_withdrawn = src->src_home_withdrawn;
+     copy_str_field(dst->tgt_str, src->tgt_str, sizeof dst->tgt_str);
++    copy_str_field(dst->rpt1, src->rpt1, sizeof dst->rpt1);
++    copy_str_field(dst->rpt2, src->rpt2, sizeof dst->rpt2);
+     copy_str_field(dst->t_name, src->t_name, sizeof dst->t_name);
+     copy_str_field(dst->s_name, src->s_name, sizeof dst->s_name);
+     copy_str_field(dst->t_mode, src->t_mode, sizeof dst->t_mode);
+@@ -1175,6 +1179,8 @@ watchdog_event_merge_identity_fields(Event_History* retained, const Event_Histor
+     watchdog_event_merge_stamps(retained, staged);
+     watchdog_event_merge_text(retained->src_str, staged->src_str, sizeof(retained->src_str));
+     watchdog_event_merge_text(retained->tgt_str, staged->tgt_str, sizeof(retained->tgt_str));
++    watchdog_event_merge_text(retained->rpt1, staged->rpt1, sizeof(retained->rpt1));
++    watchdog_event_merge_text(retained->rpt2, staged->rpt2, sizeof(retained->rpt2));
+     watchdog_event_merge_text(retained->t_name, staged->t_name, sizeof(retained->t_name));
+     watchdog_event_merge_text(retained->s_name, staged->s_name, sizeof(retained->s_name));
+     watchdog_event_merge_text(retained->t_mode, staged->t_mode, sizeof(retained->t_mode));
+@@ -1747,6 +1753,8 @@ typedef struct {
+     uint64_t scan_list_rev; /* Event_History::scan_list_rev, and scan_list_row below */
+     uint8_t src_home_withdrawn; /* the call withdrew a home an earlier talker named (dsd_call_source_home::withdrawn) */
+     char tgt_str[200];
++    char rpt1[64]; /* the call's route (D-STAR RPT1/RPT2, YSF uplink/downlink) */
++    char rpt2[64];
+     char t_name[200];
+     char s_name[200];
+     char t_mode[200];
+@@ -1966,6 +1974,8 @@ watchdog_event_current_init_base(const dsd_state* state, uint8_t slot, const dsd
+                                                       : 0U;
+     ctx->src_home_withdrawn = (uint8_t)(call->source_home.valid == 0U && call->source_home.withdrawn != 0U);
+     DSD_SNPRINTF(ctx->tgt_str, sizeof ctx->tgt_str, "%s", call->target_text);
++    DSD_SNPRINTF(ctx->rpt1, sizeof ctx->rpt1, "%s", call->route_text[0]);
++    DSD_SNPRINTF(ctx->rpt2, sizeof ctx->rpt2, "%s", call->route_text[1]);
+ 
+     if (call->protocol == DSD_SYNC_ANALOG) {
+         /* NFM or AM as the demodulator ran; ANALOG on audio input, where the mode is not known (issue #667). */
+@@ -2606,6 +2616,8 @@ watchdog_event_current_update_item(const dsd_opts* opts, dsd_state* state, uint8
+     item->src_home_key = ctx->src_home_key;
+     item->src_home_withdrawn = ctx->src_home_withdrawn;
+     DSD_SNPRINTF(item->tgt_str, sizeof(item->tgt_str), "%s", ctx->tgt_str);
++    DSD_SNPRINTF(item->rpt1, sizeof(item->rpt1), "%s", ctx->rpt1);
++    DSD_SNPRINTF(item->rpt2, sizeof(item->rpt2), "%s", ctx->rpt2);
+     DSD_SNPRINTF(item->t_name, sizeof(item->t_name), "%s", ctx->t_name);
+     DSD_SNPRINTF(item->s_name, sizeof(item->s_name), "%s", ctx->s_name);
+     DSD_SNPRINTF(item->t_mode, sizeof(item->t_mode), "%s", ctx->t_mode);
+@@ -3294,6 +3306,8 @@ watchdog_event_ctx_from_row(const dsd_call_event_render_env* env, const Event_Hi
+     ctx->src_home_key = item->src_home_key;
+     ctx->src_home_withdrawn = item->src_home_withdrawn;
+     DSD_SNPRINTF(ctx->tgt_str, sizeof(ctx->tgt_str), "%s", item->tgt_str);
++    DSD_SNPRINTF(ctx->rpt1, sizeof(ctx->rpt1), "%s", item->rpt1);
++    DSD_SNPRINTF(ctx->rpt2, sizeof(ctx->rpt2), "%s", item->rpt2);
+     DSD_SNPRINTF(ctx->t_name, sizeof(ctx->t_name), "%s", item->t_name);
+     DSD_SNPRINTF(ctx->s_name, sizeof(ctx->s_name), "%s", item->s_name);
+     DSD_SNPRINTF(ctx->t_mode, sizeof(ctx->t_mode), "%s", item->t_mode);
+@@ -4693,6 +4707,8 @@ watchdog_event_notice_set_gps(Event_History* item, const dsd_call_observation* o
+         item->src_home_key = 0U;
+         item->src_home_withdrawn = 0U;
+         item->tgt_str[0] = '\0';
++        item->rpt1[0] = '\0';
++        item->rpt2[0] = '\0';
+         dsd_event_pos_write_notice(item, fix, gps);
+         return;
+     }
+@@ -4815,6 +4831,8 @@ dsd_event_emit_data_notice_impl(dsd_opts* opts, dsd_state* state, uint8_t slot,
+     item->src_home_key = 0U;
+     item->src_home_withdrawn = 0U;
+     DSD_SNPRINTF(item->tgt_str, sizeof(item->tgt_str), "%s", observation->target_text);
++    DSD_SNPRINTF(item->rpt1, sizeof(item->rpt1), "%s", observation->route_text[0]);
++    DSD_SNPRINTF(item->rpt2, sizeof(item->rpt2), "%s", observation->route_text[1]);
+     watchdog_event_notice_payload(opts, state, event_struct, item, observation, gps, fix);
+ 
+     char timestr[9];

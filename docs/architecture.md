@@ -30,6 +30,7 @@
 | `crates/rfwatch` | The service: sources, DSP thread, decoder supervisor, `Monitor`, ground-truth client and correlator, exporters, web server, CLI |
 | `web/` | Preact UI, embedded into the binary at build time (`rust-embed`) |
 | `upstream/` | DSD-neo and mbelib-neo submodules, built into the image |
+| `patches/dsd-neo/` | RFWatch's additive DSD-neo patches, applied on the pinned submodule at image build (decision 40) |
 | `helpers/soapy-rx` | `rfwatch-soapy-rx`, the receive-only SoapySDR helper (C, against Debian's `libsoapysdr0.8`; decision 24), built into the image |
 | `deploy/observability` | Not built into the image: the "RF monitors" Grafana board and the Prometheus alert rules (FR-17, decision 26), copied into the observability stacks; checked in CI against the metric names |
 
@@ -136,14 +137,19 @@ decisions 17 and 28).
   1.8-2.4 kHz plus CFO; on real RF 99.9 % of in-carrier samples stay under 3.2 kHz on DMR and 4.0 kHz on YSF), so
   only noise and clicks at carrier edges are cut.
   DSD-neo's level warnings therefore never fire on RFWatch audio; RF overload shows as `rfwatch_adc_clip_ratio`.
-  RFWatch subscribes to the API's `event` topic. A decoded row
+  RFWatch subscribes to the API's `event` topic. Its rows give the identity fields (`src_str`/`tgt_str`, ids,
+  `alias`) and, from RFWatch's DSD-neo patch (`patches/dsd-neo`, decision 40), the route `rpt1`/`rpt2`. A decoded row
   arriving during a carrier is attached to it; a carrier that ends without one waits `DECODE_WAIT_S` (2.5 s) for a
   late row, then is reported without it. A decode without a carrier we saw becomes a standalone `call` event. Matching is per channel: a decode only
   meets carriers of its own channel.
 - **Kinds** (`rf_end.kind`): `call` (decoded), `cw_id` (a plausible CW message decoded on it; also when the text
   does not match the callsign, then `cw_match` is false and the ID learner is not fed), `beacon` (DMR channel, undecoded,
   0.3-5 s, if `id.beacon`), `carrier` (anything else).
-- **ID learners**: one set per channel, one learner per ID kind (`cw`, `beacon`), configured by `[id]` plus the
+- **In-band ID** (decision 40, off unless `id.inband_id` is set): a decoded transmission whose identity field
+  (`dstar_rpt`: RPT1/RPT2; `callsign`: also MY/`src`/talker alias; never a destination or a DMR radio ID) names
+  the channel's base callsign is an ID of kind `inband` at its start. Its learner is given the pattern
+  `per_transmission` (never due, never overdue), and the `id_gap` tracker resets its clock there.
+- **ID learners**: one set per channel, one learner per ID kind (`cw`, `beacon`, `inband`), configured by `[id]` plus the
   channel's `[channel.id]`. `call` and `carrier` transmissions (start and end) and decodes without a carrier count
   as activity, and the learner is told while a carrier is on the air. `tick` (every 0.5 s) emits `id_overdue` /
   `id_ok` on changes. The learner (decision 38) looks at each gap between IDs: its length, and the delay from the
@@ -163,7 +169,8 @@ decisions 17 and 28).
   ends at the next ID or that much silence. The clock starts at the last ID, or at the run's first transmission when
   the run begins more than the idle time after it (a new communication). An ID is a matched CW decode, at the
   `cw_id` event (so a CW ID sent in the tail of a call counts, and that carrier doesn't start a run); optionally an
-  unmatched plausible decode (`id.id_gap_unmatched_cw`) or a DMR beacon (`id.id_gap_beacon`, at its end). Every
+  unmatched plausible decode (`id.id_gap_unmatched_cw`), a DMR beacon (`id.id_gap_beacon`, at its end) or an in-band
+  header ID (`id.inband_id`, at the transmission's start; that transmission then counts from it). Every
   other finished transmission (`rf_end` of any kind, also uncounted beacons, and carrier-less `call`s) extends the
   run; the first to end past `id.max_tx_without_id_s` emits `id_gap`, the ID or the idle timeout `id_gap_end`.
   Exposed as `rfwatch_tx_since_id_seconds`, `rfwatch_id_gap_total` and `/api/v1/ids` `tx_since_id`.

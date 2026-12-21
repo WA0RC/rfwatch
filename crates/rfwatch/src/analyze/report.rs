@@ -8,6 +8,8 @@ use rfwatch_learn::{IdLearner, IdPattern, LearnerConfig};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use rfwatch_config::{InbandId, base_callsign};
+
 use crate::idgap::{IdGap, IdGapConfig};
 use crate::query::parse_time;
 use crate::timefmt::rfc3339;
@@ -51,6 +53,8 @@ pub struct ChannelSettings {
     pub max_tx_without_id_s: u32,
     pub id_gap_idle_s: u32,
     pub id_gap_beacon: bool,
+    /// `id.inband_id` (decision 40).
+    pub inband_id: InbandId,
     pub squelch_db: f32,
     pub min_samples: u32,
 }
@@ -184,8 +188,11 @@ struct ChannelData {
 }
 
 /// Identity fields a decoder may fill (D-Star header, YSF/M17 source and
-/// destination, DMR alias strings). `rpt1`/`rpt2` are read when present.
-const ID_FIELDS: &[&str] = &["rpt1", "rpt2", "my", "ur", "src", "dst"];
+/// destination, DMR talker alias). `rpt1`/`rpt2` come from a decoder with
+/// RFWatch's DSD-neo patch (decision 40). Only the transmitting side's fields
+/// ([`InbandId::Callsign`]) can identify the station; a destination naming it
+/// is someone calling it.
+const ID_FIELDS: &[&str] = &["rpt1", "rpt2", "my", "ur", "src", "dst", "alias"];
 
 fn num(v: &Value, k: &str) -> Option<f64> {
     v.get(k).and_then(Value::as_f64)
@@ -495,14 +502,15 @@ fn is_traffic(t: &Tx) -> bool {
     }
 }
 
-/// Normalise a callsign field: upper case, the base call before a space or `/`
-/// (`WA0RC  B` → `WA0RC`, `K1ORY /ID52` → `K1ORY`).
-fn base_call(s: &str) -> String {
-    s.trim()
-        .split([' ', '/', '-'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase()
+/// The identity fields of `t` that name `call` under `fields`, as `field=value`.
+fn naming(t: &Tx, call: &str, fields: &[&str]) -> Vec<String> {
+    t.ids
+        .iter()
+        .filter(|(k, v)| {
+            !call.is_empty() && fields.contains(&k.as_str()) && base_callsign(v) == call
+        })
+        .map(|(k, v)| format!("{k}={}", v.trim()))
+        .collect()
 }
 
 /// Classification of an ID mechanism.
@@ -679,6 +687,7 @@ fn class_of(t: &Timing, count: usize) -> IdClass {
         Some(IdPattern::Periodic) => IdClass::FixedInterval,
         Some(IdPattern::Activity) => IdClass::AfterActivity,
         Some(IdPattern::Deferred) => IdClass::Deferred,
+        Some(IdPattern::PerTransmission) => IdClass::PerTransmission,
         None => IdClass::Irregular,
     }
 }
@@ -1039,16 +1048,23 @@ fn channel_report(
     let inband: Vec<(&Tx, Vec<String>)> = decoded
         .iter()
         .filter_map(|t| {
-            let hit: Vec<String> = t
-                .ids
-                .iter()
-                .filter(|(_, v)| !call.is_empty() && base_call(v) == call)
-                .map(|(k, v)| format!("{k}={}", v.trim()))
-                .collect();
+            let hit = naming(t, &call, InbandId::Callsign.fields());
             (!hit.is_empty()).then_some((*t, hit))
         })
         .collect();
     let inband_share = (!decoded.is_empty()).then(|| inband.len() as f64 / decoded.len() as f64);
+    // The same with only RPT1/RPT2 (`inband_id = "dstar_rpt"`).
+    let rpt_n = inband
+        .iter()
+        .filter(|(_, h)| h.iter().any(|f| f.starts_with("rpt")))
+        .count();
+    let rpt_share = (!decoded.is_empty()).then(|| rpt_n as f64 / decoded.len() as f64);
+    // What the live monitor counts with the configured `id.inband_id`.
+    let live_inband: Vec<&Tx> = decoded
+        .iter()
+        .copied()
+        .filter(|t| !naming(t, &call, cs.inband_id.fields()).is_empty())
+        .collect();
     let mut m = mechanism(
         "inband",
         &inband.iter().map(|(t, _)| t.end).collect::<Vec<_>>(),
@@ -1063,15 +1079,26 @@ fn channel_report(
             "matched_fields": top(inband.iter().flat_map(|(_, h)| h.iter().cloned()), 6),
             "identity_fields_seen": fields_present,
             "rpt_fields_seen": fields_present.iter().any(|f| f.starts_with("rpt")),
+            "rpt_share_pct": rpt_share.map(|x| r1(100.0 * x)),
+            "inband_id": cs.inband_id.as_str(),
+            "live_counted": live_inband.len(),
         }),
     );
     if inband_share.is_some_and(|x| x >= INBAND_EVERY_SHARE) {
         m.class = IdClass::PerTransmission;
     }
-    if mode == "dstar" && !fields_present.iter().any(|f| f.starts_with("rpt")) {
-        m.note = "D-Star RPT1/RPT2 (the repeater's own callsign) are not in the events yet; only MY/UR are. \
-                  The repeater's in-band ID can't be seen until they are (#66)."
+    if mode == "dstar"
+        && !decoded.is_empty()
+        && !fields_present.iter().any(|f| f.starts_with("rpt"))
+    {
+        m.note = "no RPT1/RPT2 in the decoded D-Star events, only MY/UR: the repeater's own callsign can't be seen. \
+                  The decoder needs RFWatch's DSD-neo patch (patches/dsd-neo, decision 40); check the image"
             .into();
+    } else if rpt_share.is_some_and(|x| x >= INBAND_EVERY_SHARE) {
+        m.note = format!(
+            "RPT1/RPT2 name {call} in {:.0} % of the decoded headers: the repeater identifies in every transmission",
+            100.0 * rpt_share.unwrap_or(0.0)
+        );
     }
     mechs.push(m);
     // DMR roaming beacons (the monitor's heuristic) and short undecoded carriers.
@@ -1146,6 +1173,18 @@ fn channel_report(
         live_ids.extend(beacons.iter().map(|t| (t.end, "beacon")));
         live_kinds.push("beacon");
     }
+    // In-band, as the monitor counts it with the configured `id.inband_id`: at
+    // the transmission's start (see below).
+    if cs.inband_id != InbandId::Off {
+        live_ids.extend(
+            live_inband
+                .iter()
+                .filter(|t| is_traffic(t))
+                .map(|t| (t.start, "inband")),
+        );
+        live_ids.sort_by(|a, b| a.0.total_cmp(&b.0));
+        live_kinds.push("inband");
+    }
     let idle_s = f64::from(cs.id_gap_idle_s);
     let compliance_live = compliance(&traffic_tx, &live_ids, live_kinds, idle_s);
     // An in-band ID rides on the transmission itself: it resets the clock at
@@ -1158,8 +1197,11 @@ fn channel_report(
             .map(|(t, _)| (t.start, "inband")),
     );
     any_ids.sort_by(|a, b| a.0.total_cmp(&b.0));
+    any_ids.dedup();
     let mut any_kinds = compliance_live.accepted.clone();
-    any_kinds.push("inband");
+    if !any_kinds.contains(&"inband") {
+        any_kinds.push("inband");
+    }
     let compliance_any = compliance(&traffic_tx, &any_ids, any_kinds, idle_s);
 
     // --- Durations, RF, ground truth -------------------------------------------------------------------
@@ -1250,7 +1292,6 @@ fn channel_report(
     let config = config_recs(
         cs,
         &mechs,
-        &compliance_live,
         &compliance_any,
         &rf,
         &rules,
@@ -1399,7 +1440,6 @@ fn pct_sorted(v: &[f64], p: f64) -> f64 {
 fn config_recs(
     cs: &ChannelSettings,
     mechs: &[Mechanism],
-    live: &Compliance,
     any: &Compliance,
     rf: &Rf,
     rules: &[&IdRule],
@@ -1512,17 +1552,81 @@ fn config_recs(
             );
         }
     }
-    // max_tx_without_id_s: the rule's 10 min; off only when the live detector can't see the station's ID.
-    let live_blind = cw_n < 3 && inband_every;
-    let (lim, basis) = if live_blind {
+    // id.inband_id (decision 40): on when (nearly) every decoded header names the station.
+    let share = |k: &str| {
+        inband
+            .and_then(|m| m.detail.get(k))
+            .and_then(Value::as_f64)
+            .map(|p| p / 100.0)
+    };
+    let decoded_n = inband
+        .and_then(|m| m.detail.get("decoded_transmissions"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let rpt_every = share("rpt_share_pct").is_some_and(|x| x >= INBAND_EVERY_SHARE);
+    let (ib, basis) = if rpt_every && mode == "dstar" {
         (
-            0,
+            InbandId::DstarRpt,
             format!(
-                "the ID is in-band ({} decoded headers name the station) and the live id_gap detector only counts CW: \
-                 with 600 it would flag every long communication (live check: {} runs over; with in-band: {}). \
-                 Back to 600 once in-band IDs count (#66)",
-                inband.map_or(0, |m| m.count),
-                live.runs_over_limit.len(),
+                "RPT1/RPT2 name the station in {:.0} % of {decoded_n} decoded headers: the repeater's own ID, in every transmission",
+                100.0 * share("rpt_share_pct").unwrap_or(0.0)
+            ),
+        )
+    } else if inband_every {
+        (
+            InbandId::Callsign,
+            format!(
+                "decoded identity fields name the station in {:.0} % of {decoded_n} decoded transmissions{}",
+                100.0 * share("share_pct").unwrap_or(0.0),
+                if mode == "dmr" {
+                    " (talker alias: check that it is the station's own callsign, not a user's)"
+                } else {
+                    ""
+                }
+            ),
+        )
+    } else if cs.inband_id != InbandId::Off
+        && decoded_n >= 20
+        && share("share_pct").unwrap_or(0.0) < 0.5
+    {
+        (
+            InbandId::Off,
+            format!(
+                "on, but only {:.0} % of {decoded_n} decoded transmissions name the station: it doesn't identify in-band",
+                100.0 * share("share_pct").unwrap_or(0.0)
+            ),
+        )
+    } else {
+        (
+            cs.inband_id,
+            format!(
+                "{} of {decoded_n} decoded transmissions name the station in-band: not every one",
+                inband.map_or(0, |m| m.count)
+            ),
+        )
+    };
+    push(
+        "id.inband_id",
+        json!(cs.inband_id.as_str()),
+        json!(ib.as_str()),
+        basis,
+        confidence(
+            days,
+            usize::try_from(decoded_n).unwrap_or(usize::MAX),
+            MIN_ID_GAPS,
+        ),
+    );
+    // max_tx_without_id_s: the rule's 10 min. An in-band-only station keeps it too:
+    // with the recommended inband_id the live detector counts its ID (decision 40).
+    let (lim, basis) = if inband_every && cw_n < 3 {
+        (
+            600,
+            format!(
+                "Part 97.119(a), with id.inband_id = \"{}\" counting the in-band ID: {} of {} traffic transmissions \
+                 ended more than 600 s after an ID, in {} communication(s)",
+                ib.as_str(),
+                any.transmissions_over_limit,
+                any.tx_since_id_s.n,
                 any.runs_over_limit.len()
             ),
         )

@@ -126,4 +126,5 @@ a copy. See decision 39 and [data-format.md](docs/data-format.md#rfwatch-analyze
 ## License
 
 GPL-3.0-or-later. The image bundles DSD-neo and mbelib-neo (GPL / ISC, see their `LICENSE` and
-`COPYRIGHT` files under `upstream/`) and Debian's `rtl-sdr`.
+`COPYRIGHT` files under `upstream/`) and Debian's `rtl-sdr`. DSD-neo is built with RFWatch's small,
+additive patches from [`patches/dsd-neo/`](patches/dsd-neo/README.md) applied on top of the pinned commit.

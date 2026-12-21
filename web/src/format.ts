@@ -70,6 +70,8 @@ export function airDetail(e: RfEvent): string {
     parts.push(`TS${e.slot + 1}`);
   }
   if (e.cc !== undefined) parts.push(`CC${e.cc}`);
+  // D-Star: the repeater the header names (RPT1, module included; decision 40).
+  if (e.mode === "dstar" && e.rpt1?.trim()) parts.push(`via ${e.rpt1.trim().replace(/\s+/g, " ")}`);
   if (e.crc_err) parts.push("CRC error");
   return parts.join(" · ");
 }
@@ -132,6 +134,8 @@ export function idPatternText(pattern: string | null | undefined, afterTraffic: 
       return after ? `after traffic only (${after} after it ends)` : "after traffic only";
     case "deferred":
       return `periodic when idle, deferred while busy${after ? `, ${after} after traffic` : ""}`;
+    case "per_transmission":
+      return "in every transmission's header";
     default:
       return null;
   }

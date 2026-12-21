@@ -31,6 +31,10 @@ mode = "dmr"
 
 [id]
 beacon = false              # MMDVM-style roaming beacons don't apply to the XPR
+# inband_id stays "off" (the default, decision 40): DMR voice headers carry the
+# talker's radio ID, a number, never the repeater's callsign, and a radio ID is
+# not a Part 97.119(b) ID. Let `rfwatch analyze` look for a callsign talker
+# alias before turning on "callsign".
 
 [export]
 otlp_endpoint = "http://alloy:4318"   # placeholder: the site Alloy's OTLP/HTTP receiver

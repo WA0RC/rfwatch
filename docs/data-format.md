@@ -22,11 +22,11 @@ none. Stream events (`stats`) have no `channel`, and their `mode` is the channel
 | `event` | When | Fields |
 |---|---|---|
 | `rf_start` | A carrier opened | `freq_hz`, `rssi_dbfs` |
-| `rf_end` | A transmission ended (after the decoder had its chance) | `kind` (`call` / `cw_id` / `beacon` / `carrier`), `start`, `dur` (s), `freq_hz`, `rssi_dbfs` (mean), `peak_dbfs`, `floor_dbfs`, `snr_db` (peak − floor), `cfo_hz`; decoded: `src_id`, `dst_id`, `slot` (0 = TS1), `cc`, `protocol`, `crc_err`, and `src`/`dst` (YSF, M17) or `my`/`ur` (D-Star); CW: `cw_text`, `cw_match` |
+| `rf_end` | A transmission ended (after the decoder had its chance) | `kind` (`call` / `cw_id` / `beacon` / `carrier`), `start`, `dur` (s), `freq_hz`, `rssi_dbfs` (mean), `peak_dbfs`, `floor_dbfs`, `snr_db` (peak − floor), `cfo_hz`; decoded: `src_id`, `dst_id`, `slot` (0 = TS1), `cc`, `protocol`, `crc_err`, and `src`/`dst` (YSF, M17) or `my`/`ur` (D-Star), `rpt1`/`rpt2` (D-Star RPT1/RPT2 as sent, e.g. `WA0RC  B`; YSF uplink/downlink; from a DSD-neo with RFWatch's patch, decision 40), `alias` (talker alias, DMR/P25); with `id.inband_id` on, `inband_field` (the field that named the station: the transmission is an `inband` ID); CW: `cw_text`, `cw_match` |
 | `call` | DSD-neo decoded a call while no carrier was detected (weak signal) | the decoded fields above |
 | `cw_id` | A plausible CW message was decoded (implausible decodes, e.g. from 4FSK, are dropped and logged at debug) | `text`, `match` (contains `station.callsign`), `wpm`, `pitch_hz`, `dur` |
-| `id_overdue` / `id_ok` | An ID kind became overdue / recovered | `id_kind` (`cw`, `beacon`), `expected`, `late_s`, `period_s`, `id_mode`, `pattern` (once learned), `after_traffic_s` (when steady; decision 38) |
-| `id_gap` | A transmission ended more than `id.max_tx_without_id_s` (default 600 s, Part 97.119(a)) after the clock start of the current communication; once per communication (decision 37). `ts` is that transmission's end. The clock starts at the last ID when the communication began within `id.id_gap_idle_s` of it, else at the communication's first transmission (`clock_from`) | `since_id_s` (end minus clock start), `limit_s`, `last_id`, `last_id_kind` (`cw`, `cw_unmatched`, `beacon`; both absent before the first ID since start-up), `clock_start`, `clock_from` (`id` / `run_start`), `run_start` (first transmission after the ID), `tx_start`, `transmissions` and `airtime_s` (since the ID, this one included) |
+| `id_overdue` / `id_ok` | An ID kind became overdue / recovered | `id_kind` (`cw`, `beacon`; never `inband`, which is never due), `expected`, `late_s`, `period_s`, `id_mode`, `pattern` (once learned), `after_traffic_s` (when steady; decision 38) |
+| `id_gap` | A transmission ended more than `id.max_tx_without_id_s` (default 600 s, Part 97.119(a)) after the clock start of the current communication; once per communication (decision 37). `ts` is that transmission's end. The clock starts at the last ID when the communication began within `id.id_gap_idle_s` of it, else at the communication's first transmission (`clock_from`) | `since_id_s` (end minus clock start), `limit_s`, `last_id`, `last_id_kind` (`cw`, `cw_unmatched`, `beacon`, `inband`; both absent before the first ID since start-up), `clock_start`, `clock_from` (`id` / `run_start`), `run_start` (first transmission after the ID), `tx_start`, `transmissions` and `airtime_s` (since the ID, this one included) |
 | `id_gap_end` | The communication of an `id_gap` ended: an ID came (`ts` = the ID) or the channel was idle for `id.id_gap_idle_s` (`ts` = last end + idle) | `reason` (`id` / `idle`), `id_kind` (with `reason = id`), `since_id_s` (ID minus clock start; for `idle`, the worst reading), `max_since_id_s` (worst transmission end), `limit_s`, `clock_start`, `clock_from`, `run_start`, `last_tx_end`, `transmissions`, `over_limit_transmissions`, `airtime_s` |
 | `gt_missing` | The station reported a transmission (FerroSpot: a network call, or an RF call it repeats while duplex) and no carrier overlapped it within ± `groundtruth.tolerance_ms`. Judged tolerance + 1 s after its end, only if the SDR was up from its start (decision 23) | `gt_source` (`ferrospot-sse`), `gt_kind` (`network_call` / `rf_repeat`), `expected` (start, station clock), `dur` (s), `fs_mode` (FerroSpot's mode: `DMR`, `YSF`, …), `slot`, `from`, `to`, `tolerance_s`. `ts` is the expected end |
 | `gt_unexpected` | A `call` or `carrier` transmission that no station report overlaps (any FerroSpot call, also an RF call it did not repeat). Same delay; only if the ground-truth stream was up from before it. `cw_id` and `beacon` transmissions are never unexpected (FerroSpot does not report them) | `gt_source`, `rf_kind` (`call` / `carrier`), `start`, `dur`, `tolerance_s`. `ts` is the end |
@@ -99,6 +99,12 @@ stay silent.
 **Additions (decision 37).** `rfwatch_tx_since_id_seconds` and `rfwatch_id_gap_total` (per channel, `channel` label as
 in decision 28) and the `id_gap` / `id_gap_end` events are new; nothing was renamed or changed in meaning. The
 `RFWatchTxWithoutId` rule uses the gauge, so it stays silent on an older image.
+
+**Additions (decision 40).** `rf_end` / `call` fields `rpt1`, `rpt2`, `alias` and `inband_field`; the ID kind
+`inband` (`/api/v1/ids` `ids.inband`, `/api/v1/status` `ids.inband` and the `id_kind="inband"` series of the
+`rfwatch_id_*` gauges, the last two only where `id.inband_id` is on); the pattern `per_transmission`; `inband` in
+`tx_since_id.id_kinds`, `last_id_kind` and `id_kind`. Nothing was renamed or changed in meaning. `rpt1`/`rpt2` need
+the image's patched DSD-neo (`patches/dsd-neo`); with a stock DSD-neo they are absent.
 
 `/api/v1/status` has a `groundtruth` object for the selected channel (`null` when it has no feed): `source`, `url`, `up`, `up_since`, `message` (why
 the stream is down), `broker_connected` (FerroSpot's MQTT feed), `duplex`, `tolerance_s`, `clock_offset_s`,
@@ -183,25 +189,26 @@ Unidentified carriers since T: `?since=T&kind=carrier&min_dur_s=180`. Ground-tru
 
 ### `GET /api/v1/ids`
 
-`{station, channel, callsign, now, ids: {cw: {...}, beacon: {...}}, tx_since_id: {...}}` for the selected channel
-(`?channel=`). Both kinds are always present.
+`{station, channel, callsign, now, ids: {cw: {...}, beacon: {...}, inband: {...}}, tx_since_id: {...}}` for the
+selected channel (`?channel=`). All three kinds are always present (`inband` since decision 40).
 
 | Field | Meaning |
 |---|---|
-| `enabled` | the kind is detected on this channel (`id.cw`; `id.beacon` on DMR) |
+| `enabled` | the kind is detected on this channel (`id.cw`; `id.beacon` on DMR; `id.inband_id` not `off`, with the decoder on) |
 | `count` | IDs heard since start (CW: matched only) |
 | `last`, `last_ago_s` | last ID |
 | `period_s` | period in force (configured, else learned) |
 | `learned_period_s` | learned period, also when a configured one is in force |
 | `configured_period_s` | `id.expected_interval_s`, `null` when 0 (learn) |
 | `id_mode` | `learning` / `periodic` / `activity_triggered` / `configured` (as `mode` in `/status`); a `deferred` station shows `periodic` |
-| `pattern` | learned ID pattern (decision 38), also when a configured period is in force: `periodic` (steady period, traffic or not), `activity` (only after traffic), `deferred` (a period while idle, held while busy and sent a steady delay after traffic: MMDVMHost's CW ID); `null` while learning |
+| `pattern` | learned ID pattern (decision 38), also when a configured period is in force: `periodic` (steady period, traffic or not), `activity` (only after traffic), `deferred` (a period while idle, held while busy and sent a steady delay after traffic: MMDVMHost's CW ID); `per_transmission` (`inband` only: the ID rides in each transmission's header, never due and never overdue; `id_mode` `activity_triggered`, decision 40); `null` while learning |
 | `after_traffic_s` | learned delay from the end of the last transmission to the ID, when steady (always for `deferred`); else `null` |
 | `confidence` | 0-1 |
 | `expected_next`, `expected_in_s` | next ID due (`null` when none is due). With a steady `after_traffic_s`: the later of `last + period_s` and the end of traffic since the last ID + `after_traffic_s` (`now` while a carrier is on) |
 | `tolerance_s` | allowed lateness in force: from the spread of gaps (configured: `id.grace_s`); when the ID is due after traffic, at least the longest after-traffic delay seen minus the usual one (up to that delay again) |
 | `overdue`, `late_s` | as `rfwatch_id_overdue`; seconds past `expected_next + tolerance` |
-| `last_decode` (`cw` only) | last plausible CW decode, matched or not: `ts`, `text`, `wpm`, `pitch_hz`, `match`; `null` if none |
+| `last_decode` (`cw`, `inband`) | `cw`: last plausible CW decode, matched or not: `ts`, `text`, `wpm`, `pitch_hz`, `match`. `inband`: last transmission whose header named the station: `ts` (its start), `field` (`rpt1`, `rpt2`, `my`, `src`, `alias`), `value` as decoded. `null` if none |
+| `inband_id`, `fields` (`inband` only) | `id.inband_id` in force (`off`, `dstar_rpt`, `callsign`) and the event fields it reads |
 
 `/api/v1/status` `ids.<kind>` carries `pattern` and `after_traffic_s` too. `overdue` (and `rfwatch_id_overdue`) asks
 "was the channel idle long enough that an ID was due, and none came?"; transmitting too long without an ID is
@@ -214,7 +221,7 @@ ID kind that could reset it), else:
 |---|---|
 | `enabled` | `true` |
 | `limit_s`, `idle_s` | `id.max_tx_without_id_s`, `id.id_gap_idle_s` |
-| `id_kinds` | what resets the clock: `cw` (matched CW), `cw_unmatched` (`id.id_gap_unmatched_cw`), `beacon` (`id.id_gap_beacon`, DMR with beacons on) |
+| `id_kinds` | what resets the clock: `cw` (matched CW), `cw_unmatched` (`id.id_gap_unmatched_cw`), `beacon` (`id.id_gap_beacon`, DMR with beacons on), `inband` (`id.inband_id`: a decoded header naming the station, at the transmission's start, decision 40) |
 | `last_id`, `last_id_kind` | the last ID that reset the clock; `null` before the first since start-up |
 | `since_id_s` | as `rfwatch_tx_since_id_seconds` (0 with no open communication) |
 | `over_limit` | `since_id_s > limit_s` |
@@ -339,7 +346,7 @@ One object: `generated_from`, `events`, `channels` (one report per channel, by n
 | `coverage` | `first`, `last`, `span_days`, `covered_days`, `basis` (`snapshots` / `assumed` = first to last event), `outages` (`[from, to, seconds]`) |
 | `need_more_days` | days still to record before the 7-day minimum (`null` when met) |
 | `traffic` | `transmissions` (decoded calls and undecoded carriers over 15 s), `airtime_s`, `per_day`, `duty_pct`, `by_hour` (24) and `by_weekday` (Mon-Sun) buckets of `transmissions`, `airtime_s`, `covered_h`, `duty_pct`, `per_hour`, in `--utc-offset-h` local time; `busiest_hour` |
-| `mechanisms` | candidate ID mechanisms: `name` (`cw`, `cw_unmatched`, `inband`, `beacon`, `short_carrier`, `courtesy`), `count`, `per_day`, `class` (`fixed_interval`, `after_activity`, `deferred`, `per_transmission`, `irregular`, `none`), `accepted` (counts as a station ID), `period_s`, distributions `gaps_s`, `idle_gaps_s`, `busy_gaps_s`, `after_traffic_s`, `durations_s` (each `n`, `min`, `p50`, `p90`, `p99`, `max`), the learner's `learned_period_s`, `learned_after_traffic_s`, `learner_confidence`, `detail` (decoded texts, pitch, wpm; for `inband`, `share_pct`, `matched_fields`, `identity_fields_seen`, `rpt_fields_seen`), `note` |
+| `mechanisms` | candidate ID mechanisms: `name` (`cw`, `cw_unmatched`, `inband`, `beacon`, `short_carrier`, `courtesy`), `count`, `per_day`, `class` (`fixed_interval`, `after_activity`, `deferred`, `per_transmission`, `irregular`, `none`), `accepted` (counts as a station ID), `period_s`, distributions `gaps_s`, `idle_gaps_s`, `busy_gaps_s`, `after_traffic_s`, `durations_s` (each `n`, `min`, `p50`, `p90`, `p99`, `max`), the learner's `learned_period_s`, `learned_after_traffic_s`, `learner_confidence`, `detail` (decoded texts, pitch, wpm; for `inband`, `decoded_transmissions`, `share_pct`, `rpt_share_pct` (RPT1/RPT2 only), `matched_fields`, `identity_fields_seen`, `rpt_fields_seen`, `inband_id` (configured), `live_counted` (what the monitor counts with it)), `note`. In-band matching reads the transmitting side only (`rpt1`, `rpt2`, `my`, `src`, `alias`): a destination naming the station is someone calling it |
 | `id_summary` | one line, e.g. `identifies by cw (deferred, 33x, period 600 s, 150 s after traffic)` or `no station ID seen ...` |
 | `compliance_live`, `compliance_any` | Part 97.119(a) with the IDs the live `id_gap` detector counts, and with every accepted mechanism (in-band included): `accepted`, `limit_s`, `tx_since_id_s`, `transmissions_over_limit`, `runs_over_limit` (`clock_start`, `clock_from`, `run_start`, `worst_since_id_s`, `transmissions`, `over_limit_transmissions`, `airtime_s`, `ended_by`), `verdict` (`compliant` / `runs_over_limit` / `no_id_seen` / `no_traffic`) |
 | `id_gap_events` | `id_gap` events the monitor logged |
@@ -348,7 +355,7 @@ One object: `generated_from`, `events`, `channels` (one report per channel, by n
 | `ground_truth` | `gt_missing`, `gt_unexpected`, `rf_confirmed_pct` |
 | `rules` | each matching `--rules` entry with `observed_class`, `observed_period_s`, `observed_after_traffic_s`, `class_agrees` |
 | `anomalies` | strings: too little data, no ID seen, each communication over 10 min, outages over 1 h, a suspiciously long TX |
-| `config`, `alerts` | recommendations: `key` (`id.cw`, `id.expected_interval_s`, `id.grace_s`, `id.id_gap_idle_s`, `id.max_tx_without_id_s`, `id.beacon` (DMR), `channel.squelch_db`; alert names), `current`, `suggested`, `basis`, `confidence` (`high` = 7+ days and enough samples, `medium`, `low`) |
+| `config`, `alerts` | recommendations: `key` (`id.cw`, `id.expected_interval_s`, `id.grace_s`, `id.id_gap_idle_s`, `id.max_tx_without_id_s`, `id.inband_id`, `id.beacon` (DMR), `channel.squelch_db`; alert names), `current`, `suggested`, `basis`, `confidence` (`high` = 7+ days and enough samples, `medium`, `low`) |
 
 `--rules FILE` takes documented ID behaviour as TOML:
 

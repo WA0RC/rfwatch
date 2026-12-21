@@ -59,6 +59,7 @@ pub fn settings(cfg: &Config, utc_offset_h: i32, rules: Vec<IdRule>) -> Settings
             max_tx_without_id_s: id.max_tx_without_id_s,
             id_gap_idle_s: id.id_gap_idle_s,
             id_gap_beacon: id.id_gap_beacon,
+            inband_id: id.inband_id,
             squelch_db: c.squelch_db,
             min_samples: id.min_samples,
         }
