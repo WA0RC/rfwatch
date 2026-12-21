@@ -19,7 +19,7 @@ Status is against `main`: **done** (implemented and tested), **partial**, **plan
 | FR-8 | Learn the ID interval per ID kind (median of regular gaps, tolerance from spread); tell the ID pattern apart: periodic, activity-triggered, or periodic with a ceiling but deferred while busy (`pattern` in `/api/v1/ids`, decision 38); next expected ID; overdue flag, which means "idle long enough that an ID was due and none came", busy time discounted (transmitting without an ID is FR-18) | 2 | done (overnight replay of both test-bed hotspots: CW `id_overdue` 5 → 2-3 per rig in 5 h, all at start-up or on the longest gaps, decision 38) |
 | FR-9 | Allow a configured ID interval that overrides the learned one (both shown); it is the ceiling while idle, and a learned after-traffic delay still defers it while busy | 2 | done |
 | FR-10 | Events as JSON lines on stdout, field names compatible with the station's `dstar-rf` parser | 1 | done |
-| FR-11 | OTLP/HTTP logs and metrics to a collector | 1 | done (unit-tested; not yet against Alloy) |
+| FR-11 | OTLP/HTTP logs and metrics to a collector | 1 | done; logs verified against Alloy on ferro-pi5 2026-12-21 (#7), metrics there by scrape (`otlp_metrics = false`) |
 | FR-12 | Prometheus text on `/metrics` | 1 | done |
 | FR-13 | Web UI: status bar, on air, last heard (paginated, decoded identity, kind, duration, level/SNR, offset), ID cards (countdown, configured and learned period, last CW decode), signal, receiver (tuner, gain, bias tee, RF summary), totals; live via SSE; phone layout as swipeable pages | 1 | done |
 | FR-14 | Read-only JSON API: `/api/v1/status`, `/api/v1/heard`, `/api/v1/events` (SSE); query endpoints for after-the-fact checks: `/api/v1/history`, `/api/v1/ids`, `/api/v1/rf` (decision 20) | 1 | done |
