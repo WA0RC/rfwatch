@@ -1053,6 +1053,7 @@ impl Monitor {
                 "id_mode": est.mode,
                 "pattern": est.pattern,
                 "after_traffic_s": est.after_traffic_s,
+                "hidden_gaps": est.hidden_gaps,
                 "confidence": est.confidence,
                 "expected_next": est.expected_next.map(rfc3339),
                 "expected_in_s": est.expected_next.map(|x| x - now),
@@ -1145,6 +1146,7 @@ impl Monitor {
                         "mode": e.mode,
                         "pattern": e.pattern,
                         "after_traffic_s": e.after_traffic_s,
+                        "hidden_gaps": e.hidden_gaps,
                         "period_s": e.period_s,
                         "learned_period_s": e.learned_period_s,
                         "tolerance_s": e.tolerance_s,
@@ -1936,6 +1938,11 @@ mod tests {
     /// Replay one hotspot's night through the monitor as receiver and decoder
     /// events, ticking once a second; returns every event it emitted.
     fn replay_night(mon: &mut Monitor, channel: &str) -> Vec<Event> {
+        replay(mon, OVERNIGHT, NIGHT_T0, channel)
+    }
+
+    /// The same for any fixture in that format, with its times after `t0`.
+    fn replay(mon: &mut Monitor, fixture: &str, t0: f64, channel: &str) -> Vec<Event> {
         // (time, order within the line, action)
         enum Act {
             Start,
@@ -1945,7 +1952,7 @@ mod tests {
             Call,
         }
         let mut acts: Vec<(f64, usize, Act)> = Vec::new();
-        for line in OVERNIGHT.lines().filter(|l| !l.starts_with('#')) {
+        for line in fixture.lines().filter(|l| !l.starts_with('#')) {
             let col: Vec<&str> = line.split_whitespace().collect();
             if col[0] != channel {
                 continue;
@@ -1977,18 +1984,18 @@ mod tests {
         let last = acts.last().map_or(0.0, |a| a.0) + 1_500.0;
         for (t, _, act) in acts.into_iter().chain([(last, usize::MAX, Act::Call)]) {
             while next_tick <= t {
-                out.extend(mon.tick(NIGHT_T0 + next_tick));
+                out.extend(mon.tick(t0 + next_tick));
                 next_tick += 1.0;
             }
             if t >= last {
                 break;
             }
-            let now = NIGHT_T0 + t;
+            let now = t0 + t;
             out.extend(match act {
-                Act::Start => mon.on_rx(0, start(t), NIGHT_T0, now),
+                Act::Start => mon.on_rx(0, start(t), t0, now),
                 Act::Decode | Act::Call => mon.on_decoded(0, decode(), now),
-                Act::End(t_on) => mon.on_rx(0, end(t_on, t), NIGHT_T0, now),
-                Act::Cw(text) => mon.on_rx(0, cw(t, &text), NIGHT_T0, now),
+                Act::End(t_on) => mon.on_rx(0, end(t_on, t), t0, now),
+                Act::Cw(text) => mon.on_rx(0, cw(t, &text), t0, now),
             });
         }
         out
@@ -2081,20 +2088,23 @@ mod tests {
         // over 660 s went overdue: 5 per rig in the window. Now the ID is due
         // after traffic, and what is left is start-up (nothing learned yet), one
         // first-of-its-kind late ID on pi5, and the replay's last 1 500 s, where
-        // the IDs really stop while the channel is idle.
+        // the IDs really stop while the channel is idle. (Decision 41: each
+        // rig's first start-up one, 2w 06:33:46 and pi5 06:25:54, fell due in
+        // a run of calls and is gone: an ID is never judged missing with a
+        // carrier on the air.)
         let cases = [
             (
                 "2w",
                 "ysf",
                 "expected_interval_s = 600",
-                vec!["06:33:46", "06:56:49", "11:10:36"],
+                vec!["06:56:49", "11:10:36"],
             ),
             ("2w", "ysf", "", vec!["11:10:36"]),
             (
                 "pi5",
                 "dmr",
                 "expected_interval_s = 600",
-                vec!["06:25:54", "06:56:53", "07:55:38", "11:11:10"],
+                vec!["06:56:53", "07:55:38", "11:11:10"],
             ),
             ("pi5", "dmr", "", vec!["11:11:10"]),
         ];
@@ -2127,6 +2137,69 @@ mod tests {
             let status = m.status(NIGHT_T0 + 18_000.0);
             assert_eq!(status["ids"]["cw"]["pattern"], "deferred");
         }
+    }
+
+    /// ferro-pi5's event log of 2026-12-21 06:13-16:23 UTC (#61): seconds after this.
+    const DAY_T0: f64 = 1_797_832_800.0; // 2026-12-21T06:00:00Z
+    const BUSY_DAY: &str = include_str!("testdata/beacon-busy-day.txt");
+
+    #[test]
+    fn beacons_due_in_traffic_are_not_overdue() {
+        // #61, decision 41. ferro-pi5's DMR beacon comes every 600 s; when it
+        // falls due during a call, MMDVMHost sends it straight after the call,
+        // RFWatch hears one carrier, and the next beacon is 600 s after that
+        // carrier's end. Before, each such gap raised `id_overdue`: beacon
+        // `id_overdue` overnight 2 (learned) and 4 (`expected_interval_s =
+        // 600`, as on the rig), on the busy day 7 and 9 (the rig's live log
+        // has the same 9, each within a second). Now 1, 1, 4 and 5, and all
+        // of them were idle at the due time:
+        // - both: the replay's silent tail, where the beacons really stop
+        //   (due 600 s after the last one, overdue one tolerance later);
+        // - busy day: two beacons 61-70 s late while idle (09:35 after a CW
+        //   ID; 08:34 a 2 s blip, as a beacon counts once its carrier ends),
+        //   one 670 s gap during learning (07:33, configured only) and one
+        //   gap the walk doesn't explain (12:27, idle at the re-phased due
+        //   time; on main it went overdue 10 min earlier, at 12:17).
+        let day = |t: &str| format!("2026-12-21T{t}.000Z");
+        let tail = vec!["2026-12-20T11:17:03.000Z".to_string()];
+        let cases = [
+            (OVERNIGHT, NIGHT_T0, "", tail.clone(), 3),
+            (OVERNIGHT, NIGHT_T0, "expected_interval_s = 600", tail, 3),
+            (
+                BUSY_DAY,
+                DAY_T0,
+                "",
+                ["08:34:11", "09:35:10", "12:27:28", "16:30:17"]
+                    .map(day)
+                    .to_vec(),
+                4,
+            ),
+            (
+                BUSY_DAY,
+                DAY_T0,
+                "expected_interval_s = 600",
+                ["07:33:00", "08:34:11", "09:35:10", "12:27:28", "16:30:17"]
+                    .map(day)
+                    .to_vec(),
+                4,
+            ),
+        ];
+        let mut got = Vec::new();
+        let mut want_all = Vec::new();
+        for (fixture, t0, id, want, hidden) in cases {
+            let mut m = Monitor::new(&cfg_with("dmr", id), t0);
+            let out = replay(&mut m, fixture, t0, "pi5");
+            // `hidden_gaps`: the long gaps the walk explains, in the API.
+            let b = &m.ids(0, t0 + 40_000.0)["ids"]["beacon"];
+            let s = &m.status(t0 + 40_000.0)["ids"]["beacon"];
+            got.push((
+                overdue_ts(&out, "beacon"),
+                b["hidden_gaps"].clone(),
+                s["hidden_gaps"].clone(),
+            ));
+            want_all.push((want, json!(hidden), json!(hidden)));
+        }
+        assert_eq!(got, want_all);
     }
 
     #[test]

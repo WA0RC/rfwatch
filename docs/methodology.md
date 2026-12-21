@@ -44,6 +44,13 @@ GitHub issues, one milestone per phase (0 spike on real RF, 1 MVP, 2 ID learning
   one ID on pi5 that came 93 s later than the learned after-traffic delay, and the replay's silent last 25 min,
   where the IDs really stop. Recording events instead of IQ keeps a night in 13 KB; take a
   new dump with `GET /api/v1/history?since=...&limit=5000` when a detector needs the timing of real traffic.
+  `crates/rfwatch/src/testdata/beacon-busy-day.txt` (same format) is ferro-pi5's busy 2026-12-21, 06:13-16:23
+  UTC, taken from the rig's event log (`[record]`, decision 39) for one uninterrupted run between two
+  restarts. Replayed with the rig's `expected_interval_s = 600` it reproduces the live instance's 9 beacon
+  `id_overdue`, each within a second, before the change. It pins decision 41 (an ID due in traffic may be inside
+  it): beacon `id_overdue` 9 → 5, plus 4 → 1 on the overnight fixture, and every one left was idle at the due time.
+  The first CW start-up overdue on each rig went as well, because it fell due during a run of calls. Cut a new
+  fixture from the event log by run (between `stats` `change: sdr_up` lines), because a restart resets the learners.
 - **Real RF (phase 0):** record IQ from the home rigs with `rtl_sdr`, keep the captures as fixtures, and check the
   decoder path against what the rigs logged (FerroSpot MQTT `received network` lines = transmitted to RF).
 

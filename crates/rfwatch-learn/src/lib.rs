@@ -18,6 +18,13 @@
 //! transmission itself (a D-Star repeater's RPT1/RPT2, decision 40). No
 //! transmission needs no ID, so such an ID is never due and never overdue.
 //!
+//! An ID that falls due while the channel is busy may also be sent back to
+//! back with the traffic, so the receiver hears one carrier and no ID, and the
+//! period restarts from there (`MMDVMHost`'s DMR beacon, decision 41). So an ID
+//! is never judged missing at a due time with a carrier on the air: the due
+//! time moves to that carrier's end plus the period, as often as it takes.
+//! `hidden_gaps` counts the long gaps that this explains.
+//!
 //! `estimate(now)` then gives the next expected ID and whether it is overdue.
 //! For a station with a steady after-traffic delay (deferred, or activity), the
 //! ID is due at the later of `last ID + period` and `end of the last
@@ -45,6 +52,9 @@ const MIN_DELAYS: usize = 3;
 const DELAY_SHARE: f64 = 0.6;
 /// Confidence cap of a deferred station whose idle ceiling no two gaps agree on yet.
 const UNCONFIRMED_CONFIDENCE: f64 = 0.5;
+/// A carrier on the air within this many seconds of the due time may carry the
+/// ID (decision 41): the receiver merges carriers a few seconds apart.
+const HIDE_MARGIN_S: f64 = 10.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LearnerConfig {
@@ -116,11 +126,18 @@ pub struct Estimate {
     pub late_s: f64,
     /// Period learned from observation, also when a configured one is in force (for comparison).
     pub learned_period_s: Option<f64>,
+    /// Long gaps explained by an ID sent inside the traffic on the air when it
+    /// fell due, the period restarting at that traffic's end (decision 41).
+    /// Counted for `periodic` and `activity` without a steady after-traffic
+    /// delay; 0 otherwise.
+    pub hidden_gaps: usize,
 }
 
 /// One gap between consecutive IDs.
 #[derive(Debug, Clone, Copy)]
 struct Gap {
+    /// The ID that opened the gap.
+    start: f64,
     len: f64,
     /// Seconds from the end of the gap's last transmission to the ID that closed
     /// it; `None` when the channel stayed idle. Negative when the ID came while
@@ -138,6 +155,8 @@ struct Learned {
     after_traffic: Option<f64>,
     /// Tolerance of an ID due after traffic.
     after_tol: f64,
+    /// Long gaps an ID sent inside traffic explains (decision 41).
+    hidden: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -220,6 +239,7 @@ impl IdLearner {
                         .map(|&(_, e)| e),
                 );
                 Gap {
+                    start: a,
                     len: b - a,
                     delay: last_end.map(|e| b - e),
                 }
@@ -259,6 +279,7 @@ impl IdLearner {
             confidence,
             after_traffic: None,
             after_tol: tol,
+            hidden: 0,
         };
         // A steady delay from the end of traffic to the ID?
         let delays: Vec<f64> = gaps.iter().filter_map(|g| g.delay).collect();
@@ -283,7 +304,25 @@ impl IdLearner {
             } else {
                 IdPattern::Activity
             };
-            return Some(fit(pattern));
+            // Long gaps whose ID came no later than walking past the traffic on
+            // the air at each due time allows: the ID hid in that traffic. (A
+            // beacon on a busy channel has traffic before most IDs and is
+            // classed `activity`; the walk applies to it all the same.)
+            let hidden = gaps
+                .iter()
+                .filter(|g| g.len > 1.2 * period && g.len > period + tol)
+                .filter(|g| {
+                    let next = g.start + g.len;
+                    next <= self.due_past_traffic(g.start, period, next, None) + tol
+                })
+                .count();
+            let n = gaps.len();
+            return Some(Learned {
+                confidence: (confidence + hidden as f64 / n as f64 * self.ramp(n))
+                    .min(self.ramp(n)),
+                hidden,
+                ..fit(pattern)
+            });
         };
         let idle: Vec<f64> = gaps
             .iter()
@@ -329,7 +368,43 @@ impl IdLearner {
             },
             after_traffic: Some(h),
             after_tol: after_tol(h, tol),
+            hidden: 0,
         })
+    }
+
+    /// When an ID last sent at `last` is due if one falling due in traffic is
+    /// sent inside it (decision 41): from `last + period`, every carrier on the
+    /// air at the due time (within [`HIDE_MARGIN_S`]) moves it to that
+    /// carrier's end plus the period. Only carriers that start before `before`
+    /// count; `on_air` is a carrier still on, with `now` as its end.
+    fn due_past_traffic(
+        &self,
+        last: f64,
+        period: f64,
+        before: f64,
+        on_air: Option<(f64, f64)>,
+    ) -> f64 {
+        let mut due = last + period;
+        for _ in 0..=KEEP_ACTIVITY {
+            let covering = latest(
+                self.activity
+                    .iter()
+                    .copied()
+                    .chain(on_air)
+                    .filter(|&(s, e)| {
+                        s < before
+                            && e > last
+                            && s <= due + HIDE_MARGIN_S
+                            && e >= due - HIDE_MARGIN_S
+                    })
+                    .map(|(_, e)| e),
+            );
+            match covering {
+                Some(e) if e + period > due => due = e + period,
+                _ => break,
+            }
+        }
+        due
     }
 
     /// Share of IDs (after the first) with no activity in the period before them.
@@ -382,6 +457,7 @@ impl IdLearner {
                 overdue: false,
                 late_s: 0.0,
                 learned_period_s: None,
+                hidden_gaps: 0,
             };
         }
         let learned = self.learned();
@@ -416,7 +492,12 @@ impl IdLearner {
                     let at = learned.map_or(tol, |x| x.after_tol).max(tol);
                     Some((end + h, at))
                 }
-                _ => Some((l + p, tol)),
+                // Never missing at a due time with a carrier on the air: the
+                // ID may have been sent inside it (decision 41).
+                _ => {
+                    let on_air = self.on_air.map(|s| (s, now.max(s)));
+                    Some((self.due_past_traffic(l, p, f64::INFINITY, on_air), tol))
+                }
             },
             _ => None,
         };
@@ -441,6 +522,7 @@ impl IdLearner {
                 0.0
             },
             learned_period_s: learned.map(|l| l.period),
+            hidden_gaps: learned.map_or(0, |l| l.hidden),
         }
     }
 }
@@ -567,7 +649,8 @@ mod tests {
     #[test]
     fn periodic_ids_with_unrelated_traffic_stay_periodic() {
         // A beacon every 600 s, traffic at arbitrary moments in every third gap:
-        // no steady delay after traffic, so busy time is not discounted.
+        // no steady delay after traffic, so busy time is not discounted, only
+        // a carrier on the air at the due time (decision 41).
         let mut l = learner(0.0);
         for i in 0..12_usize {
             let t = 600.0 * i as f64;
@@ -581,9 +664,113 @@ mod tests {
         assert_eq!(e.pattern, Some(IdPattern::Periodic));
         assert_eq!(e.mode, IdMode::Periodic);
         assert!((e.period_s.unwrap() - 600.0).abs() < 1e-6);
-        l.set_on_air(Some(7_000.0));
+        assert_eq!(e.hidden_gaps, 0);
+        // Traffic that ended before the due time, or began after it: due as ever.
+        l.record_activity(7_000.0, 7_100.0);
         assert!(!l.estimate(7_259.0).overdue);
-        assert!(l.estimate(7_261.0).overdue, "on the air or not");
+        assert!(l.estimate(7_261.0).overdue);
+        l.set_on_air(Some(7_230.0));
+        assert!(
+            l.estimate(7_261.0).overdue,
+            "on the air since after the due time"
+        );
+        // On the air at the due time: not missing while it lasts, then due a
+        // period after its end.
+        l.set_on_air(Some(7_150.0));
+        assert!(!l.estimate(7_400.0).overdue);
+        l.set_on_air(None);
+        l.record_activity(7_150.0, 7_400.0);
+        assert_eq!(l.estimate(7_401.0).expected_next, Some(8_000.0));
+    }
+
+    /// A 600 s beacon that, when it falls due during a call, is sent back to
+    /// back with it (one carrier, no beacon heard) and re-phases from the
+    /// call's end (decision 41). `hide` gaps of that kind among 12 plain ones.
+    /// Returns the last beacon.
+    fn beacon_hiding_in_calls(l: &mut IdLearner, hide: usize) -> f64 {
+        let mut t = 0.0;
+        l.record_id(t);
+        for i in 0..12 {
+            if i % 4 == 1 && i / 4 < hide {
+                // A call from 500 to 820 s: the beacon due at 600 rides on its end.
+                l.record_activity(t + 500.0, t + 820.0);
+                t += 820.0 + 600.0;
+            } else {
+                // Idle, or short traffic at no steady delay before the due
+                // time: the beacon comes on time.
+                if i % 2 == 1 {
+                    let s = 100.0 + 30.0 * i as f64;
+                    l.record_activity(t + s, t + s + 20.0);
+                }
+                t += 600.0;
+            }
+            l.record_id(t);
+        }
+        t
+    }
+
+    #[test]
+    fn a_periodic_id_due_in_traffic_restarts_after_it() {
+        let mut l = learner(0.0);
+        let t = beacon_hiding_in_calls(&mut l, 3);
+        let e = l.estimate(t + 1.0);
+        assert_eq!(e.pattern, Some(IdPattern::Periodic));
+        assert_eq!(e.hidden_gaps, 3, "{e:?}");
+        assert!((e.period_s.unwrap() - 600.0).abs() < 1e-6);
+        assert!(e.confidence >= 0.9, "{}", e.confidence);
+        // Idle at the due time: overdue one tolerance after it, as before.
+        assert_eq!(e.expected_next, Some(t + 600.0));
+        assert!(!l.estimate(t + 659.0).overdue);
+        assert!(l.estimate(t + 661.0).overdue);
+        // On the air at the due time: not overdue while it lasts.
+        l.set_on_air(Some(t + 550.0));
+        assert!(!l.estimate(t + 900.0).overdue);
+        l.set_on_air(None);
+        // It ended at 950: due 600 s later, overdue one tolerance after that.
+        l.record_activity(t + 550.0, t + 950.0);
+        let e = l.estimate(t + 1_000.0);
+        assert_eq!(e.expected_next, Some(t + 1_550.0));
+        assert!(!l.estimate(t + 1_609.0).overdue);
+        assert!(l.estimate(t + 1_611.0).overdue);
+        // Busy again at that due time (a gap of 8 s between carriers counts as
+        // one): the walk goes on.
+        l.record_activity(t + 1_500.0, t + 1_542.0);
+        l.record_activity(t + 1_550.0, t + 1_700.0);
+        assert_eq!(l.estimate(t + 1_710.0).expected_next, Some(t + 2_300.0));
+        // Traffic that starts after the due time doesn't move it.
+        let mut l = learner(0.0);
+        let t = beacon_hiding_in_calls(&mut l, 3);
+        l.record_activity(t + 615.0, t + 700.0);
+        assert_eq!(l.estimate(t + 701.0).expected_next, Some(t + 600.0));
+        assert!(l.estimate(t + 701.0).overdue);
+        // The configured period walks the same way.
+        let mut l = learner(600.0);
+        let t = beacon_hiding_in_calls(&mut l, 3);
+        l.record_activity(t + 550.0, t + 950.0);
+        let e = l.estimate(t + 1_000.0);
+        assert_eq!(e.mode, IdMode::Configured);
+        assert_eq!(e.expected_next, Some(t + 1_550.0));
+    }
+
+    #[test]
+    fn a_busy_due_time_is_walked_before_any_hidden_id_was_seen() {
+        // No gap explained that way yet: the due time still moves past a
+        // carrier on the air (the ID can't be judged missing there).
+        let mut l = learner(0.0);
+        let t = beacon_hiding_in_calls(&mut l, 0);
+        let e = l.estimate(t + 1.0);
+        assert_eq!((e.pattern, e.hidden_gaps), (Some(IdPattern::Periodic), 0));
+        l.record_activity(t + 550.0, t + 950.0);
+        assert_eq!(l.estimate(t + 1_000.0).expected_next, Some(t + 1_550.0));
+        // Nothing learned, configured period: the same.
+        let mut l = learner(600.0);
+        l.record_id(0.0);
+        l.record_activity(590.0, 700.0);
+        let e = l.estimate(800.0);
+        assert_eq!((e.mode, e.pattern), (IdMode::Configured, None));
+        assert_eq!(e.expected_next, Some(1_300.0));
+        assert!(!e.overdue);
+        assert!(l.estimate(1_361.0).overdue);
     }
 
     #[test]
