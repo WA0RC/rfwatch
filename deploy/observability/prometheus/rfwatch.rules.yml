@@ -1,10 +1,12 @@
 # RFWatch alert rules (FR-17, issue #13). Names and labels: docs/data-format.md.
 # Validate: scripts/check-observability.sh (promtool check rules + promtool test rules + dashboard lint).
 #
-# Every RFWatch series carries `station` (the watched hotspot or repeater) and `site`; the scrape adds `job` and
-# `instance` (and the rigs' Alloy adds `cluster`). Per-stream series (sdr_up, clipping, lag) have no `channel`
-# label, per-channel ones do (#28). Joins to a per-stream series use `and on (station, site)` (set operations match
-# many-to-many); joins between per-channel series add `channel`.
+# Every RFWatch series carries `station` (the monitor instance: one receiver, one dongle) and `site`; the scrape
+# adds `job` and `instance` (and the rigs' Alloy adds `cluster`). Per-channel series also carry `channel` (the
+# watched hotspot or repeater, decision 44); per-stream series (sdr_up, clipping, lag) don't (#28). Joins to a
+# per-stream series use `and on (station, site)` (set operations match many-to-many); joins between per-channel
+# series add `channel`. Alerts about a watched station name the channel first: "<channel> (<station>, <site>)",
+# shortened to "<channel> (<site>)" on a single-channel monitor, where the channel is named after the station.
 #
 # Thresholds are first guesses until 1-2 weeks of baseline are in (issue #13); the README lists what to revisit.
 groups:
@@ -64,7 +66,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "RFWatch {{ $labels.station }} ({{ $labels.site }}): decoder down"
+          summary: "RFWatch {{ $labels.station }} ({{ $labels.site }}): decoder down on {{ $labels.channel }}"
           description: >-
             DSD-neo has not been running (or its API is disconnected) for 5 minutes on channel {{ $labels.channel }}
             of the {{ $labels.station }} monitor at {{ $labels.site }}, while the SDR is up. Carriers are still seen
@@ -123,10 +125,11 @@ groups:
           severity: critical
           reason: undecoded
         annotations:
-          summary: "{{ $labels.station }} ({{ $labels.site }}): carrier stuck on ({{ $value | humanizeDuration }} with nothing decoded)"
+          summary: "{{ $labels.channel }} ({{ if ne $labels.channel $labels.station }}{{ $labels.station }}, {{ end }}{{ $labels.site }}): carrier stuck on ({{ $value | humanizeDuration }} with nothing decoded)"
           description: >-
-            {{ $labels.station }} at {{ $labels.site }} has transmitted for over 3.5 minutes without a decoded call
-            (fires during the TX). A hotspot or repeater stuck in transmit; check its PTT/modem and stop it if
+            {{ $labels.channel }} at {{ $labels.site }}{{ if ne $labels.channel $labels.station }} (monitor
+            {{ $labels.station }}){{ end }} has transmitted for over 3.5 minutes without a decoded call (fires
+            during the TX). A hotspot or repeater stuck in transmit; check its PTT/modem and stop it if
             needed. /api/v1/status on_air has the carrier's start.
 
       - alert: RFWatchStuckCarrier
@@ -139,26 +142,29 @@ groups:
           severity: critical
           reason: long
         annotations:
-          summary: "{{ $labels.station }} ({{ $labels.site }}): carrier on for {{ $value | humanizeDuration }} (still decoding)"
+          summary: "{{ $labels.channel }} ({{ if ne $labels.channel $labels.station }}{{ $labels.station }}, {{ end }}{{ $labels.site }}): carrier on for {{ $value | humanizeDuration }} (still decoding)"
           description: >-
-            {{ $labels.station }} at {{ $labels.site }} has kept one carrier up for over 30 minutes while calls
-            still decode on it: a network loop or a talkgroup that never rests keeps the transmitter keyed. Check
+            {{ $labels.channel }} at {{ $labels.site }}{{ if ne $labels.channel $labels.station }} (monitor
+            {{ $labels.station }}){{ end }} has kept one carrier up for over 30 minutes while calls still decode on
+            it: a network loop or a talkgroup that never rests keeps the transmitter keyed. Check
             the station's network traffic and hang time; /api/v1/status on_air has the latest decode.
 
       - alert: RFWatchIDOverdue
         # rfwatch_id_overdue already includes the learned tolerance; gate on the SDR so a deaf monitor doesn't
-        # page as a missing ID.
+        # page as a missing ID. One alert per watched channel (#78): on a multi-channel monitor each channel is its
+        # own hotspot with its own ID clock, so `by (station)` alone would merge them.
         expr: |
-          max by (station, site, id_kind) (rfwatch_id_overdue) == 1
+          max by (station, site, channel, id_kind) (rfwatch_id_overdue) == 1
             and on (station, site) rfwatch_sdr_up == 1
         for: 2m
         labels:
           severity: warning
         annotations:
-          summary: "{{ $labels.station }} ({{ $labels.site }}): {{ $labels.id_kind }} ID overdue"
+          summary: "{{ $labels.channel }} ({{ if ne $labels.channel $labels.station }}{{ $labels.station }}, {{ end }}{{ $labels.site }}): {{ $labels.id_kind }} ID overdue"
           description: >-
-            No {{ $labels.id_kind }} ID heard from {{ $labels.station }} at {{ $labels.site }} past its expected
-            time plus tolerance, while the monitor is receiving. /api/v1/ids shows the period, last ID and lateness.
+            No {{ $labels.id_kind }} ID heard from {{ $labels.channel }} at {{ $labels.site }}{{ if ne $labels.channel $labels.station }}
+            (monitor {{ $labels.station }}){{ end }} past its expected time plus tolerance, while the monitor is
+            receiving. /api/v1/ids?channel={{ $labels.channel }} shows the period, last ID and lateness.
 
       - alert: RFWatchTxWithoutId
         # Part 97.119(a): an ID at least every 10 minutes during a communication (decision 37). The gauge is the time
@@ -173,7 +179,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "{{ $labels.station }} ({{ $labels.site }}): transmitting {{ $value | humanizeDuration }} after its last ID"
+          summary: "{{ $labels.channel }} ({{ if ne $labels.channel $labels.station }}{{ $labels.station }}, {{ end }}{{ $labels.site }}): transmitting {{ $value | humanizeDuration }} after its last ID"
           description: >-
             {{ $labels.station }} at {{ $labels.site }} (channel {{ $labels.channel }}) ended a transmission more
             than 10 minutes after its last ID heard on RF, while a communication was going on. MMDVM hotspots defer
@@ -190,11 +196,12 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "{{ $labels.station }} ({{ $labels.site }}): frequency offset {{ $value | printf \"%.0f\" }} Hz"
+          summary: "{{ $labels.channel }} ({{ if ne $labels.channel $labels.station }}{{ $labels.station }}, {{ end }}{{ $labels.site }}): frequency offset {{ $value | printf \"%.0f\" }} Hz"
           description: >-
-            The median carrier offset of {{ $labels.station }} at {{ $labels.site }} over the last hour is beyond
-            ±1.5 kHz. Either the station's TX is off frequency or the monitor's sdr.ppm is wrong; compare with the
-            other station on the same dongle. /api/v1/rf has the per-transmission figures.
+            The median carrier offset of {{ $labels.channel }} at {{ $labels.site }}{{ if ne $labels.channel $labels.station }}
+            (monitor {{ $labels.station }}){{ end }} over the last hour is beyond ±1.5 kHz. Either the station's TX
+            is off frequency or the monitor's sdr.ppm is wrong; compare with the other channels on the same dongle.
+            /api/v1/rf has the per-transmission figures.
 
       - alert: RFWatchFrequencyOffset
         expr: |
@@ -204,52 +211,57 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: "{{ $labels.station }} ({{ $labels.site }}): frequency offset {{ $value | printf \"%.0f\" }} Hz"
+          summary: "{{ $labels.channel }} ({{ if ne $labels.channel $labels.station }}{{ $labels.station }}, {{ end }}{{ $labels.site }}): frequency offset {{ $value | printf \"%.0f\" }} Hz"
           description: >-
-            The median carrier offset of {{ $labels.station }} at {{ $labels.site }} over the last hour is beyond
-            ±3 kHz, enough to hurt decoding on a 12.5 kHz channel. Check the station's TX frequency and the
-            monitor's sdr.ppm.
+            The median carrier offset of {{ $labels.channel }} at {{ $labels.site }}{{ if ne $labels.channel $labels.station }}
+            (monitor {{ $labels.station }}){{ end }} over the last hour is beyond ±3 kHz, enough to hurt decoding
+            on a 12.5 kHz channel. Check the station's TX frequency and the monitor's sdr.ppm.
 
       # --- Ground truth (FR-16; series exist only when groundtruth.source is set) ----------------------------
+      # Ground truth is per channel (decision 30): every rfwatch_groundtruth_* series carries `channel`, so the gate
+      # on the stream joins `on (station, site, channel)`. A channel without a feed (ferro-pi5-rx, an uplink the rig
+      # doesn't report as TX, decision 44) has none of these series and is never judged.
       - alert: RFWatchGroundTruthDown
         expr: rfwatch_groundtruth_up == 0
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "RFWatch {{ $labels.station }} ({{ $labels.site }}): ground-truth stream down"
+          summary: "RFWatch {{ $labels.station }} ({{ $labels.site }}): ground-truth stream down for {{ $labels.channel }}"
           description: >-
-            The {{ $labels.station }} monitor at {{ $labels.site }} has been disconnected from the station's
-            ground-truth stream for 5 minutes, so gt_missing / gt_unexpected are not judged. /api/v1/status
-            groundtruth.message says why.
+            The {{ $labels.station }} monitor at {{ $labels.site }} has been disconnected from the ground-truth
+            stream of channel {{ $labels.channel }} for 5 minutes, so gt_missing / gt_unexpected are not judged
+            there. /api/v1/status?channel={{ $labels.channel }} groundtruth.message says why.
 
       - alert: RFWatchGroundTruthMissing
         expr: |
           increase(rfwatch_groundtruth_events_total{result="missing"}[15m]) > 0
             and on (station, site) rfwatch_sdr_up == 1
-            and on (station, site) rfwatch_groundtruth_up == 1
+            and on (station, site, channel) rfwatch_groundtruth_up == 1
         labels:
           severity: warning
         annotations:
-          summary: "{{ $labels.station }} ({{ $labels.site }}): reported TX not heard on RF"
+          summary: "{{ $labels.channel }} ({{ if ne $labels.channel $labels.station }}{{ $labels.station }}, {{ end }}{{ $labels.site }}): reported TX not heard on RF"
           description: >-
-            {{ $labels.station }} at {{ $labels.site }} reported transmissions in the last 15 minutes that the
-            monitor did not hear, with both the SDR and the ground-truth stream up: the station may not be
-            putting RF out. gt_missing events in Loki have the details.
+            {{ $labels.channel }} at {{ $labels.site }}{{ if ne $labels.channel $labels.station }} (monitor
+            {{ $labels.station }}){{ end }} reported transmissions in the last 15 minutes that the monitor did not
+            hear, with both the SDR and the ground-truth stream up: the station may not be putting RF out.
+            gt_missing events in Loki have the details.
 
       - alert: RFWatchGroundTruthUnexpected
         expr: |
           increase(rfwatch_groundtruth_events_total{result="unexpected"}[15m]) > 0
             and on (station, site) rfwatch_sdr_up == 1
-            and on (station, site) rfwatch_groundtruth_up == 1
+            and on (station, site, channel) rfwatch_groundtruth_up == 1
         labels:
           severity: warning
         annotations:
-          summary: "{{ $labels.station }} ({{ $labels.site }}): RF heard that the station did not report"
+          summary: "{{ $labels.channel }} ({{ if ne $labels.channel $labels.station }}{{ $labels.station }}, {{ end }}{{ $labels.site }}): RF heard that the station did not report"
           description: >-
-            The monitor heard carriers or calls on the {{ $labels.station }} channel at {{ $labels.site }} in the
-            last 15 minutes that no station report explains: another transmitter on the frequency, or a station
-            transmitting without knowing it. gt_unexpected events in Loki have the details.
+            The monitor heard carriers or calls on the {{ $labels.channel }} channel at {{ $labels.site }}{{ if ne $labels.channel $labels.station }}
+            (monitor {{ $labels.station }}){{ end }} in the last 15 minutes that no station report explains:
+            another transmitter on the frequency, or a station transmitting without knowing it. gt_unexpected
+            events in Loki have the details.
 
       - alert: RFWatchClockOffset
         expr: abs(rfwatch_groundtruth_clock_offset_seconds) > 2
@@ -257,7 +269,8 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "RFWatch {{ $labels.station }} ({{ $labels.site }}): clock offset {{ $value | printf \"%.1f\" }} s"
+          summary: "RFWatch {{ $labels.station }} ({{ $labels.site }}): {{ $labels.channel }} clock offset {{ $value | printf \"%.1f\" }} s"
           description: >-
-            The station's clock and the {{ $labels.station }} monitor's differ by more than 2 s (network delay
-            included), which eats into the ground-truth tolerance at {{ $labels.site }}. Check NTP on both hosts.
+            The clock of {{ $labels.channel }} and the {{ $labels.station }} monitor's differ by more than 2 s
+            (network delay included), which eats into the ground-truth tolerance at {{ $labels.site }}. Check NTP
+            on both hosts.
