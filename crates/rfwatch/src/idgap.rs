@@ -18,6 +18,12 @@
 //!   the run an ID gap: one `id_gap` per run, then one `id_gap_end` when an ID
 //!   comes (`reason = "id"`) or the run goes idle (`reason = "idle"`).
 //!
+//! - The **carrier on the air** counts too, with the current time as its end,
+//!   once it has been up for [`ON_AIR_GRACE_S`] (longer than a CW ID or a
+//!   beacon, which may still turn out to be the ID) and unless an ID was heard
+//!   on it: one hour-long carrier reports its `id_gap` when it crosses the
+//!   limit, not when it drops (decision 45, #80).
+//!
 //! What counts as an ID is the caller's choice (decoded CW that matches the
 //! callsign; optionally unmatched plausible CW and DMR beacons). Pure and
 //! clock-free like the rest of the monitor: every call takes the time.
@@ -25,6 +31,19 @@
 use serde_json::{Map, Value, json};
 
 use crate::timefmt::rfc3339;
+
+/// Seconds a carrier must be on the air before it counts as a transmission
+/// without an ID (decision 45): a CW ID or a DMR beacon is shorter, so the
+/// carrier that turns out to be the ID never flags while it is told apart.
+pub const ON_AIR_GRACE_S: f64 = 30.0;
+
+/// The carrier on the air, not yet reported by [`IdGap::on_tx`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OnAir {
+    start: f64,
+    /// Set once the carrier dropped (it may still wait for its decode).
+    end: Option<f64>,
+}
 
 /// Settings of one channel's tracker (`[id]` / `[channel.id]`).
 #[derive(Debug, Clone, PartialEq)]
@@ -71,6 +90,7 @@ pub struct IdGap {
     cfg: IdGapConfig,
     last_id: Option<(f64, &'static str)>,
     run: Option<Run>,
+    on_air: Option<OnAir>,
     gaps: u64,
 }
 
@@ -81,8 +101,44 @@ impl IdGap {
             cfg,
             last_id: None,
             run: None,
+            on_air: None,
             gaps: 0,
         }
+    }
+
+    /// A carrier came up at `start`.
+    pub fn carrier_start(&mut self, start: f64) {
+        self.on_air = Some(OnAir { start, end: None });
+    }
+
+    /// The carrier on the air dropped at `end`; it counts up to `end` until
+    /// [`Self::on_tx`] (or an ID) reports it.
+    pub fn carrier_end(&mut self, end: f64) {
+        if let Some(a) = &mut self.on_air {
+            a.end = Some(end);
+        }
+    }
+
+    /// Clock start and source for a transmission beginning at `s`.
+    fn clock_for(&self, s: f64) -> (f64, &'static str) {
+        match &self.run {
+            Some(r) if s - r.last_end <= self.cfg.idle_s => (r.clock, r.clock_from),
+            _ => match self.last_id {
+                Some((l, _)) if s - l <= self.cfg.idle_s => (l, "id"),
+                _ => (s, "run_start"),
+            },
+        }
+    }
+
+    /// The carrier on the air, if it counts now: (its start, reading time, clock, clock source).
+    fn live(&self, now: f64) -> Option<(f64, f64, f64, &'static str)> {
+        let a = self.on_air?;
+        let t = a.end.map_or(now, |e| e.min(now));
+        if t - a.start < ON_AIR_GRACE_S || self.last_id.is_some_and(|(l, _)| a.start < l) {
+            return None;
+        }
+        let (clock, from) = self.clock_for(a.start);
+        Some((a.start, t, clock, from))
     }
 
     /// `true` if an ID of `kind` (`cw`, `cw_unmatched`, `beacon`) resets the clock.
@@ -98,16 +154,31 @@ impl IdGap {
     }
 
     /// `rfwatch_tx_since_id_seconds`: clock reading at the end of the latest
-    /// transmission of the open run, 0 when no run is open.
+    /// transmission of the open run, or at `now` while a carrier of it counts
+    /// on the air (decision 45); 0 when no run is open.
     #[must_use]
-    pub fn since_s(&self) -> f64 {
-        self.run.as_ref().map_or(0.0, |r| r.since_s)
+    pub fn since_s(&self, now: f64) -> f64 {
+        match self.live(now) {
+            Some((_, t, clock, _)) => (t - clock).max(0.0),
+            None => self.run.as_ref().map_or(0.0, |r| r.since_s),
+        }
     }
 
     /// An ID of `kind` at `t`: ends the run.
     pub fn on_id(&mut self, t: f64, kind: &'static str) -> Option<GapReport> {
         if self.last_id.is_some_and(|(l, _)| t < l) {
             return None; // out of order; the newer ID already reset the clock
+        }
+        if self
+            .last_id
+            .is_some_and(|(l, k)| k == kind && (t - l).abs() < 1e-9)
+        {
+            return None; // the same ID again (an in-band ID seen on air, then at the carrier's end)
+        }
+        // An ID heard on the carrier after it came up: that carrier carried
+        // the ID and doesn't extend the run (an in-band ID at its start does).
+        if self.on_air.is_some_and(|a| a.start < t) {
+            self.on_air = None;
         }
         let report = self.close(t, "id", Some(kind));
         self.last_id = Some((t, kind));
@@ -118,6 +189,9 @@ impl IdGap {
     /// that carried no ID.
     pub fn on_tx(&mut self, start: f64, end: f64, airtime_s: f64) -> Vec<GapReport> {
         let mut out = Vec::new();
+        if self.on_air.is_some_and(|a| start >= a.start) {
+            self.on_air = None; // reported now
+        }
         if self.last_id.is_some_and(|(l, _)| end <= l) {
             return out; // ended before the ID that has already reset the clock
         }
@@ -173,6 +247,7 @@ impl IdGap {
                 f.insert("tx_start".into(), json!(rfc3339(start)));
                 f.insert("transmissions".into(), json!(run.transmissions));
                 f.insert("airtime_s".into(), json!(round1(run.airtime_s)));
+                f.insert("on_air".into(), json!(false));
                 out.push(GapReport {
                     name: "id_gap",
                     t: end,
@@ -183,13 +258,68 @@ impl IdGap {
         out
     }
 
-    /// Periodic check: a run with no transmission for `idle_s` is over.
-    pub fn tick(&mut self, now: f64) -> Option<GapReport> {
-        let at = self.run.as_ref()?.last_end + self.cfg.idle_s;
-        if now < at {
-            return None;
+    /// Periodic check: a run with no transmission for `idle_s` is over (not
+    /// while a carrier that began within that time is still on the air), and
+    /// a carrier on the air that crosses the limit makes the run an ID gap
+    /// (decision 45).
+    pub fn tick(&mut self, now: f64) -> Vec<GapReport> {
+        let mut out = Vec::new();
+        if let Some(r) = &self.run {
+            let at = r.last_end + self.cfg.idle_s;
+            let held = self
+                .on_air
+                .is_some_and(|a| a.start <= at && self.last_id.is_none_or(|(l, _)| a.start >= l));
+            if now >= at && !held {
+                out.extend(self.close(at, "idle", None));
+            }
         }
-        self.close(at, "idle", None)
+        let Some((s, t, clock, clock_from)) = self.live(now) else {
+            return out;
+        };
+        let limit = self.cfg.limit_s;
+        let last_id = self.last_id;
+        let run = self.run.get_or_insert(Run {
+            start: s,
+            clock,
+            clock_from,
+            last_end: s,
+            transmissions: 0,
+            airtime_s: 0.0,
+            over: 0,
+            since_s: 0.0,
+            max_since_s: 0.0,
+            flagged: false,
+        });
+        run.max_since_s = run.max_since_s.max(t - clock);
+        if run.flagged || t - clock <= limit {
+            return out;
+        }
+        // The first moment the carrier counted past the limit.
+        let at = (clock + limit).max(s + ON_AIR_GRACE_S);
+        run.flagged = true;
+        self.gaps += 1;
+        let mut f = Map::new();
+        f.insert("since_id_s".into(), json!(round1(at - clock)));
+        f.insert("limit_s".into(), json!(limit));
+        f.insert("last_id".into(), json!(last_id.map(|(l, _)| rfc3339(l))));
+        f.insert("last_id_kind".into(), json!(last_id.map(|(_, k)| k)));
+        f.insert("clock_start".into(), json!(rfc3339(run.clock)));
+        f.insert("clock_from".into(), json!(run.clock_from));
+        f.insert("run_start".into(), json!(rfc3339(run.start)));
+        f.insert("tx_start".into(), json!(rfc3339(s)));
+        // The finished transmissions and the one on the air.
+        f.insert("transmissions".into(), json!(run.transmissions + 1));
+        f.insert(
+            "airtime_s".into(),
+            json!(round1(run.airtime_s + (at - s).max(0.0))),
+        );
+        f.insert("on_air".into(), json!(true));
+        out.push(GapReport {
+            name: "id_gap",
+            t: at,
+            fields: f,
+        });
+        out
     }
 
     /// End the open run at `t`; an `id_gap_end` if it was an ID gap.
@@ -232,6 +362,9 @@ impl IdGap {
     /// The `tx_since_id` block of `/api/v1/ids`.
     #[must_use]
     pub fn summary(&self, now: f64) -> Value {
+        let live = self.live(now);
+        // While a carrier of the run is on the air, the run can't go idle.
+        let last_end = |r: &Run| live.map_or(r.last_end, |(_, t, _, _)| r.last_end.max(t));
         json!({
             "enabled": true,
             "limit_s": self.cfg.limit_s,
@@ -239,8 +372,9 @@ impl IdGap {
             "id_kinds": self.cfg.id_kinds,
             "last_id": self.last_id.map(|(l, _)| rfc3339(l)),
             "last_id_kind": self.last_id.map(|(_, k)| k),
-            "since_id_s": round1(self.since_s()),
-            "over_limit": self.since_s() > self.cfg.limit_s,
+            "since_id_s": round1(self.since_s(now)),
+            "over_limit": self.since_s(now) > self.cfg.limit_s,
+            "on_air": live.is_some(),
             "gaps": self.gaps,
             "run": self.run.as_ref().map(|r| json!({
                 "start": rfc3339(r.start),
@@ -252,7 +386,7 @@ impl IdGap {
                 "over_limit_transmissions": r.over,
                 "max_since_id_s": round1(r.max_since_s),
                 "flagged": r.flagged,
-                "ends_in_s": round1((r.last_end + self.cfg.idle_s - now).max(0.0)),
+                "ends_in_s": round1((last_end(r) + self.cfg.idle_s - now).max(0.0)),
             })),
         })
     }
@@ -294,7 +428,7 @@ mod tests {
         }
         assert!(out.is_empty(), "{out:?}");
         assert_eq!(g.gaps(), 0);
-        assert!((g.since_s() - 590.0).abs() < 1e-9);
+        assert!((g.since_s(11_400.0) - 590.0).abs() < 1e-9);
     }
 
     #[test]
@@ -318,7 +452,7 @@ mod tests {
         assert_eq!(e.fields["clock_from"], "id");
         assert_eq!(e.fields["run_start"], rfc3339(105.0));
         assert_eq!(g.gaps(), 1);
-        assert!((g.since_s() - 995.0).abs() < 1e-9);
+        assert!((g.since_s(1100.0) - 995.0).abs() < 1e-9);
         assert_eq!(g.summary(1110.0)["over_limit"], true);
         let end = g.on_id(1110.0, "cw").unwrap();
         assert_eq!(end.name, "id_gap_end");
@@ -326,7 +460,7 @@ mod tests {
         assert_eq!(end.fields["since_id_s"], 1010.0);
         assert_eq!(end.fields["max_since_id_s"], 995.0);
         assert_eq!(end.fields["over_limit_transmissions"], 8);
-        assert_eq!(g.since_s(), 0.0);
+        assert_eq!(g.since_s(2000.0), 0.0);
         assert_eq!(g.summary(1111.0)["run"], Value::Null);
     }
 
@@ -335,18 +469,18 @@ mod tests {
         let mut g = tracker();
         g.on_id(0.0, "cw");
         assert_eq!(g.on_tx(10.0, 650.0, 640.0).len(), 1, "one 640 s over");
-        assert!(g.tick(1249.0).is_none());
-        let end = g.tick(1300.0).unwrap();
+        assert_eq!(g.tick(1249.0), Vec::<GapReport>::new());
+        let end = g.tick(1300.0).pop().unwrap();
         assert_eq!(end.fields["reason"], "idle");
         assert!((end.t - 1250.0).abs() < 1e-9);
         assert_eq!(end.fields["since_id_s"], 650.0);
-        assert_eq!(g.since_s(), 0.0);
+        assert_eq!(g.since_s(2000.0), 0.0);
         // 30 min after the ID: a new communication, clocked from its own start.
         assert_eq!(g.on_tx(1800.0, 1830.0, 30.0), Vec::<GapReport>::new());
         assert_eq!(g.summary(1830.0)["run"]["clock_from"], "run_start");
-        assert!((g.since_s() - 30.0).abs() < 1e-9);
+        assert!((g.since_s(1830.0) - 30.0).abs() < 1e-9);
         // Unflagged runs end silently.
-        assert!(g.tick(5000.0).is_none());
+        assert_eq!(g.tick(5000.0), Vec::<GapReport>::new());
     }
 
     #[test]
@@ -380,8 +514,115 @@ mod tests {
         let mut g = tracker();
         g.on_id(1000.0, "beacon");
         assert_eq!(g.on_tx(990.0, 999.0, 9.0), Vec::<GapReport>::new());
-        assert_eq!(g.since_s(), 0.0);
+        assert_eq!(g.since_s(2000.0), 0.0);
         assert!(g.on_id(900.0, "cw").is_none(), "older ID ignored");
         assert_eq!(g.summary(1000.0)["last_id_kind"], "beacon");
+    }
+
+    /// Ticks every second over `from..=to`, collecting the reports.
+    fn ticks(g: &mut IdGap, from: u32, to: u32) -> Vec<GapReport> {
+        (from..=to).flat_map(|s| g.tick(f64::from(s))).collect()
+    }
+
+    #[test]
+    fn a_long_carrier_flags_on_the_air_when_it_crosses_the_limit() {
+        // #80: one 4 112 s DMR carrier 88 s after a CW ID (ferro-pi5, 2026-12-22).
+        let mut g = tracker();
+        g.on_id(0.0, "cw");
+        g.carrier_start(88.0);
+        assert_eq!(ticks(&mut g, 88, 599), Vec::<GapReport>::new());
+        assert!((g.since_s(599.0) - 599.0).abs() < 1e-9, "the gauge runs");
+        let out = ticks(&mut g, 600, 601);
+        assert_eq!(out.len(), 1, "{out:?}");
+        let e = &out[0];
+        assert_eq!(e.name, "id_gap");
+        assert!((e.t - 600.0).abs() < 1e-9, "at the crossing, not the end");
+        assert_eq!(e.fields["since_id_s"], 600.0);
+        assert_eq!(e.fields["tx_start"], rfc3339(88.0));
+        assert_eq!(e.fields["on_air"], true);
+        assert_eq!(e.fields["transmissions"], 1);
+        assert_eq!(e.fields["airtime_s"], 512.0);
+        // Still on the air past the idle time: the run stays open and the gauge runs.
+        assert_eq!(ticks(&mut g, 602, 4_200), Vec::<GapReport>::new());
+        let s = g.summary(3_000.0);
+        assert_eq!(s["since_id_s"], 3_000.0);
+        assert_eq!(s["over_limit"], true);
+        assert_eq!(s["on_air"], true);
+        assert_eq!(s["run"]["flagged"], true);
+        assert_eq!(s["run"]["ends_in_s"], 600.0);
+        // The carrier drops: counted to its end, no second `id_gap`.
+        g.carrier_end(4_200.0);
+        assert!((g.since_s(4_201.0) - 4_200.0).abs() < 1e-9);
+        assert_eq!(g.on_tx(88.0, 4_200.0, 4_112.0), Vec::<GapReport>::new());
+        assert!((g.since_s(4_210.0) - 4_200.0).abs() < 1e-9);
+        assert_eq!(g.gaps(), 1);
+        let end = g.on_id(4_265.0, "cw").unwrap();
+        assert_eq!(end.name, "id_gap_end");
+        assert_eq!(end.fields["since_id_s"], 4_265.0);
+        assert_eq!(end.fields["max_since_id_s"], 4_200.0);
+        assert_eq!(end.fields["transmissions"], 1);
+    }
+
+    #[test]
+    fn an_id_carrier_near_the_limit_is_not_a_gap() {
+        // Calls to 580 s, then the CW ID carrier from 595 s (decoded 598 s, up 12 s).
+        let mut g = tracker();
+        g.on_id(0.0, "cw");
+        assert_eq!(g.on_tx(100.0, 580.0, 480.0), Vec::<GapReport>::new());
+        g.carrier_start(595.0);
+        assert_eq!(ticks(&mut g, 595, 597), Vec::<GapReport>::new());
+        assert!(g.on_id(598.0, "cw").is_none());
+        assert_eq!(ticks(&mut g, 598, 607), Vec::<GapReport>::new());
+        g.carrier_end(607.0);
+        assert_eq!(ticks(&mut g, 608, 2_000), Vec::<GapReport>::new());
+        assert_eq!(g.gaps(), 0);
+        assert_eq!(g.since_s(2_000.0), 0.0);
+        // A long carrier that carried the ID never counts on the air either.
+        g.carrier_start(2_100.0);
+        assert!(g.on_id(2_105.0, "cw").is_none());
+        assert_eq!(ticks(&mut g, 2_106, 3_500), Vec::<GapReport>::new());
+        assert_eq!(g.gaps(), 0);
+    }
+
+    #[test]
+    fn a_carrier_counts_only_after_the_grace() {
+        // The run's clock passes the limit 5 s into a carrier: it counts from 30 s.
+        let mut g = tracker();
+        g.on_id(0.0, "cw");
+        assert_eq!(g.on_tx(10.0, 590.0, 580.0), Vec::<GapReport>::new());
+        g.carrier_start(595.0);
+        assert_eq!(ticks(&mut g, 595, 624), Vec::<GapReport>::new());
+        assert!((g.since_s(624.0) - 590.0).abs() < 1e-9, "not yet");
+        let out = ticks(&mut g, 625, 625);
+        assert_eq!(out.len(), 1);
+        assert!((out[0].t - 625.0).abs() < 1e-9);
+        assert_eq!(out[0].fields["since_id_s"], 625.0);
+        assert_eq!(out[0].fields["transmissions"], 2);
+        assert_eq!(out[0].fields["airtime_s"], 610.0);
+    }
+
+    #[test]
+    fn an_inband_id_at_the_carrier_start_clocks_it_from_there() {
+        let mut g = IdGap::new(IdGapConfig {
+            limit_s: 600.0,
+            idle_s: 600.0,
+            id_kinds: vec!["inband"],
+        });
+        assert_eq!(g.on_tx(0.0, 30.0, 30.0), Vec::<GapReport>::new());
+        g.carrier_start(500.0);
+        assert!(
+            g.on_id(500.0, "inband").is_none(),
+            "header decoded on the air"
+        );
+        assert_eq!(ticks(&mut g, 500, 1_100), Vec::<GapReport>::new());
+        let out = ticks(&mut g, 1_101, 1_101);
+        assert_eq!(out.len(), 1);
+        assert!((out[0].t - 1_100.0).abs() < 1e-9);
+        assert_eq!(out[0].fields["clock_from"], "id");
+        // The same ID again at the carrier's end changes nothing.
+        assert!(g.on_id(500.0, "inband").is_none());
+        assert_eq!(g.on_tx(500.0, 1_200.0, 700.0), Vec::<GapReport>::new());
+        assert_eq!(g.gaps(), 1);
+        assert!((g.since_s(1_300.0) - 700.0).abs() < 1e-9);
     }
 }

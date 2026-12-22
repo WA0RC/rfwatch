@@ -182,7 +182,7 @@ feed (ferro-pi5-rx) simply has no rows in those panels.
 | `RFWatchStuckCarrier` (`reason=undecoded`) | `rfwatch_carrier_undecoded_seconds > 180`: a carrier still up with nothing decoded on it for 3 min (fires during the TX; a busy duplex hotspot decodes every call and doesn't fire, decision 42). Monitors without the gauge: `rfwatch_carrier_duration_seconds > 180` | 30s | critical |
 | `RFWatchStuckCarrier` (`reason=long`) | `rfwatch_carrier_duration_seconds > 1800` on a carrier that still decodes (network loop, a talkgroup that never rests) | 30s | critical |
 | `RFWatchIDOverdue` | `rfwatch_id_overdue == 1` while the SDR is up, per channel and `id_kind` (#78) | 2m | warning |
-| `RFWatchTxWithoutId` | `rfwatch_tx_since_id_seconds > 600` (a transmission ended more than 10 min after the last ID during a communication, Part 97.119(a)), SDR up; resolves with the ID (decision 37) | 0 | warning |
+| `RFWatchTxWithoutId` | `rfwatch_tx_since_id_seconds > 600` (a transmission ended, or a carrier is still on the air, more than 10 min after the last ID during a communication, Part 97.119(a)), SDR up; resolves with the ID (decisions 37, 45) | 0 | warning |
 | `RFWatchADCClipping` | clipped share over 15 min (`rate(clipped) / (2 × rate(samples))`) > 0.1 % | 5m | warning |
 | `RFWatchStreamLagGrowing` | stream lag rising > 1 ms/s and > 1 s, SDR up | 15m | warning |
 | `RFWatchFrequencyOffset` | 1 h median of `rfwatch_cfo_hz` beyond ±1.5 kHz / ±3 kHz (≥ 4 samples) | 5m | warning / critical |

@@ -311,10 +311,10 @@ tests:
             exp_annotations:
               summary: "ferro-2w (home): transmitting 10m 4s after its last ID"
               description: >-
-                ferro-2w at home (channel ferro-2w) ended a transmission more than 10 minutes after its last ID
-                heard on RF, while a communication was going on. MMDVM hotspots defer the CW ID while network
-                traffic keeps the modem busy. id_gap events in Loki and /api/v1/ids tx_since_id have the run:
-                start, transmissions and airtime since the ID.
+                ferro-2w at home (channel ferro-2w) ended a transmission, or is still transmitting, more than 10
+                minutes after its last ID heard on RF, while a communication was going on. MMDVM hotspots defer
+                the CW ID while network traffic keeps the modem busy. id_gap events in Loki and /api/v1/ids
+                tx_since_id have the run: start, transmissions and airtime since the ID.
       - eval_time: 16m
         alertname: RFWatchTxWithoutId
         exp_alerts:
@@ -329,10 +329,10 @@ tests:
             exp_annotations:
               summary: "ferro-2w (home): transmitting 20m 30s after its last ID"
               description: >-
-                ferro-2w at home (channel ferro-2w) ended a transmission more than 10 minutes after its last ID
-                heard on RF, while a communication was going on. MMDVM hotspots defer the CW ID while network
-                traffic keeps the modem busy. id_gap events in Loki and /api/v1/ids tx_since_id have the run:
-                start, transmissions and airtime since the ID.
+                ferro-2w at home (channel ferro-2w) ended a transmission, or is still transmitting, more than 10
+                minutes after its last ID heard on RF, while a communication was going on. MMDVM hotspots defer
+                the CW ID while network traffic keeps the modem busy. id_gap events in Loki and /api/v1/ids
+                tx_since_id have the run: start, transmissions and airtime since the ID.
       # The ID came at 20m: resolved.
       - eval_time: 21m
         alertname: RFWatchTxWithoutId

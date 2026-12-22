@@ -796,7 +796,8 @@ fn compliance(
             Act::Id(k) => reports.extend(tracker.on_id(*t, k)),
             Act::Tx(t) => {
                 reports.extend(tracker.on_tx(t.start, t.end, t.end - t.start));
-                let s = tracker.since_s();
+                // Finished transmissions only (no carrier on the air offline).
+                let s = tracker.since_s(t.end);
                 since.push(s);
                 if s > ID_LIMIT_S {
                     over += 1;

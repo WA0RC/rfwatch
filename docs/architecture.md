@@ -173,6 +173,8 @@ decisions 17 and 28).
   header ID (`id.inband_id`, at the transmission's start; that transmission then counts from it). Every
   other finished transmission (`rf_end` of any kind, also uncounted beacons, and carrier-less `call`s) extends the
   run; the first to end past `id.max_tx_without_id_s` emits `id_gap`, the ID or the idle timeout `id_gap_end`.
+  The carrier on the air counts with now as its end once it has been up 30 s with no ID heard on it, so one
+  hour-long carrier emits `id_gap` when it crosses the limit, not when it drops (decision 45).
   Exposed as `rfwatch_tx_since_id_seconds`, `rfwatch_id_gap_total` and `/api/v1/ids` `tx_since_id`.
 - **Ground truth** (FR-16, decision 23; off unless `groundtruth.source` is set): a client task reads FerroSpot's
   typed SSE stream (`/api/v1/stream?topics=calls,modem,health`, anonymous, HTTPS through rustls/ring with the
