@@ -301,8 +301,99 @@ fn open_windows_and_old_heard_are_bounded() {
     );
     quiet(&run(&mut c, 900.0, 912.0)); // dropped silently
     assert_eq!(c.windows.len(), 0);
+    // The carrier is still open and the SDR has watched since before it: kept (#81).
     c.tick(T0 + 2_000.0, Some(T0));
+    assert_eq!(c.heard.len(), 1);
+    // Ended and judged: dropped HEARD_KEEP_S after its end.
+    rf_end(&mut c, 500.0, 2_010.0, "call");
+    c.tick(T0 + 2_020.0, Some(T0));
+    assert_eq!(c.heard.len(), 1);
+    c.tick(T0 + 2_011.0 + HEARD_KEEP_S, Some(T0));
     assert_eq!(c.heard.len(), 0);
+}
+
+#[test]
+fn an_open_carrier_is_dropped_once_the_sdr_was_not_watching() {
+    // The SDR restarts while a carrier is open: its rf_end never comes, so it must
+    // not explain later calls.
+    let mut c = corr(true);
+    rf_start(&mut c, 100.0);
+    c.tick(T0 + 200.0, Some(T0));
+    assert_eq!(c.heard.len(), 1);
+    c.tick(T0 + 201.0, None); // SDR down
+    assert_eq!(c.heard.len(), 0);
+    let mut c = corr(true);
+    rf_start(&mut c, 100.0);
+    c.tick(T0 + 300.0, Some(T0 + 250.0)); // came back up after the carrier began
+    assert_eq!(c.heard.len(), 0);
+    fs_call(&mut c, "network", 310.0, Some(1.0), 311.1);
+    let evs = c.tick(T0 + 316.0, Some(T0 + 250.0));
+    assert_eq!(names(&evs), ["gt_missing"]);
+}
+
+/// The #81 window: one DMR carrier of 4112 s on ferro-pi5 with 3807 short
+/// network calls inside it that the live instance scored as missing.
+#[test]
+fn calls_inside_one_long_duplex_carrier_match() {
+    const FIXTURE: &str = include_str!("../testdata/gt-long-carrier.txt");
+    let base = parse_time("2026-12-22T12:00:00Z").expect("base");
+    let mut rf = Vec::new();
+    let mut gt = Vec::new();
+    for line in FIXTURE.lines().filter(|l| !l.starts_with('#')) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let num = |s: &str| base + s.parse::<f64>().expect("number");
+        match f[0] {
+            "rf" => rf.push((num(f[2]), num(f[3]), f[1].to_string())),
+            "gt" => gt.push((num(f[1]), num(f[2]))),
+            other => panic!("unknown fixture line {other}"),
+        }
+    }
+    assert_eq!((rf.len(), gt.len()), (1, 3807));
+    let mut c = Correlator::new(labels(), &cfg());
+    let sdr = Some(base);
+    c.on_msg(GtMsg::Up, base);
+    c.on_update(FsUpdate::Duplex(true), base);
+    let (rf_s, rf_e, kind) = rf[0].clone();
+    let mut gts = gt.iter().peekable();
+    let mut evs = Vec::new();
+    let mut started = false;
+    let mut ended = false;
+    // A FerroSpot call arrives at its end; tick every 0.5 s as the monitor does.
+    let mut now = rf_s - 30.0;
+    while now <= rf_e + 60.0 {
+        if !started && now >= rf_s {
+            c.observe(&Event::new(&labels(), "rf_start", rf_s));
+            started = true;
+        }
+        while let Some(&&(s, e)) = gts.peek() {
+            if e > now {
+                break;
+            }
+            let data = json!({"action": "end", "call": {
+                "mode": "DMR", "slot": 2, "source": "network", "from": "N0AAA",
+                "to": "TG 313136", "started": rfc3339(s), "state": "end",
+                "duration_s": e - s }});
+            c.on_msg(GtMsg::Event(ev("call", &data.to_string())), now);
+            gts.next();
+        }
+        if !ended && now >= rf_e {
+            let end = Event::new(&labels(), "rf_end", rf_e)
+                .with("kind", kind.as_str())
+                .with("start", rfc3339(rf_s))
+                .with("dur", rf_e - rf_s);
+            c.observe(&end);
+            ended = true;
+        }
+        evs.extend(c.tick(now, sdr));
+        now += 0.5;
+    }
+    assert!(gts.next().is_none(), "every call fed");
+    assert_eq!(
+        names(&evs).iter().filter(|n| **n == "gt_missing").count(),
+        0,
+        "no call inside the carrier is missing"
+    );
+    assert_eq!(c.counts(), (3807, 0, 0));
 }
 
 #[test]

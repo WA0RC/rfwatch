@@ -183,9 +183,10 @@ decisions 17 and 28).
   for 20 s. Each FerroSpot call is a window `[started, started + duration_s]` on the hotspot's clock; each carrier
   (from `rf_start`, closed by `rf_end`) or carrier-less decoded `call` is a heard interval. A window matches a heard
   interval when they overlap after widening the window by `tolerance_ms` each way, so one long DMR carrier can cover
-  several network calls. Expected on air: network calls, and RF calls while FerroSpot reports `radio.duplex`
-  (`rejected` calls never). Judged on `tick` at end + tolerance + 1 s: an expected window without a match is
-  `gt_missing` (only if the SDR was up since the window began); a `call`/`carrier` transmission that no call of
+  several network calls. A carrier still open explains calls for as long as the SDR has been up since it began,
+  however long (decision 46); ended ones are kept 15 min after their end. Expected on air: network calls, and RF
+  calls while FerroSpot reports `radio.duplex` (`rejected` calls never). Judged on `tick` at end + tolerance + 1 s:
+  an expected window without a match is `gt_missing` (only if the SDR was up since the window began); a `call`/`carrier` transmission that no call of
   either source overlaps is `gt_unexpected` (only if the stream was up since before it; `cw_id` and `beacon` are
   exempt, since FerroSpot reports neither). Snapshots open windows for active calls and close known ones, but
   ended calls in them are not judged (they may predate RFWatch). Windows without an end are dropped after 15 min.

@@ -7,7 +7,8 @@
 //! decoded `call` without a carrier) becomes a *heard* interval. A window and a
 //! heard interval match when they overlap after widening the window by
 //! `groundtruth.tolerance_ms` on both sides (clock offset, MQTT and SSE delay,
-//! squelch and hang time).
+//! squelch and hang time). A carrier still open overlaps every later window, for
+//! as long as the SDR has watched since it began (decision 46, #81).
 //!
 //! - A window the hotspot transmitted (network call; RF call when duplex) with
 //!   a matching carrier counts as `matched`.
@@ -348,10 +349,17 @@ impl Correlator {
                     .with("tolerance_s", tol),
             );
         }
-        while self.heard.front().is_some_and(|h| match h.end {
-            Some(e) => h.judged && now - e > HEARD_KEEP_S,
-            None => now - h.start > HEARD_KEEP_S,
-        }) {
+        // A carrier still open is on the air for as long as the SDR has watched since it
+        // began (the monitor ends it with `rf_end`), however long that is (#81): one
+        // duplex DMR carrier can hold an hour of network calls. Only an SDR outage or
+        // restart since its start orphans it, since its `rf_end` will never come.
+        self.heard
+            .retain(|h| h.end.is_some() || sdr_up_since.is_some_and(|s| s <= h.start));
+        while self
+            .heard
+            .front()
+            .is_some_and(|h| h.end.is_some_and(|e| h.judged && now - e > HEARD_KEEP_S))
+        {
             self.heard.pop_front();
         }
         out
