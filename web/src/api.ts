@@ -194,6 +194,8 @@ export interface TxSinceId {
   /** 0 when no communication is open. */
   since_id_s?: number;
   over_limit?: boolean;
+  /** A carrier on the air counts towards since_id_s (decision 45). */
+  on_air?: boolean;
   /** `id_gap` events since start-up. */
   gaps?: number;
   run?: {

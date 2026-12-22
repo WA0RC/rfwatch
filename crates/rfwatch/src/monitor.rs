@@ -346,6 +346,21 @@ impl Channel {
         Event::new(&self.labels, name, t)
     }
 
+    /// A carrier came up at `start` (`end` `None`) or dropped at `end`: the ID
+    /// learners hold it while it is up (decision 41), and the `id_gap` clock
+    /// counts it until it is reported (decision 45).
+    fn set_on_air(&mut self, start: f64, end: Option<f64>) {
+        for l in self.learners.values_mut() {
+            l.set_on_air(end.is_none().then_some(start));
+        }
+        if let Some(g) = self.idgap.as_mut() {
+            match end {
+                None => g.carrier_start(start),
+                Some(e) => g.carrier_end(e),
+            }
+        }
+    }
+
     fn on_rx(&mut self, e: RxEvent, t0: f64, now: f64) -> Vec<Event> {
         let mut out = Vec::new();
         match e {
@@ -360,9 +375,7 @@ impl Channel {
                     rssi: rssi_dbfs,
                     ..Tx::default()
                 });
-                for l in self.learners.values_mut() {
-                    l.set_on_air(Some(start));
-                }
+                self.set_on_air(start, None);
                 // It may be a beacon until it outlasts one (decision 43).
                 self.beacon_pending(Some((start, now.max(start) + BEACON_DUR.end())));
                 self.last_heard = Some(start);
@@ -432,9 +445,7 @@ impl Channel {
                     ..Tx::default()
                 });
                 tx.end = Some(t0 + t_end_s);
-                for l in self.learners.values_mut() {
-                    l.set_on_air(None);
-                }
+                self.set_on_air(tx.start, tx.end);
                 tx.rssi = mean_dbfs;
                 tx.peak = peak_dbfs;
                 tx.floor = floor_dbfs;
@@ -455,9 +466,23 @@ impl Channel {
         if let Some(tx) = &mut self.open {
             merge(&mut tx.decoded, d);
             tx.last_decode = Some(now);
+            let start = tx.start;
             // A call, not a beacon (decision 43).
             self.beacon_pending(None);
-            return Vec::new();
+            // A header naming the station is its ID at the carrier's start: the
+            // id_gap clock takes it now, so the carrier counts from there while
+            // it stays on the air (decision 45). The learner and `inband_field`
+            // follow at its end, where the same ID is a no-op for the tracker.
+            let named = self
+                .open
+                .as_ref()
+                .and_then(|t| t.decoded.as_ref())
+                .is_some_and(|d| self.inband_match(d).is_some());
+            let r = match self.idgap.as_mut() {
+                Some(g) if named => g.on_id(start, "inband"),
+                _ => None,
+            };
+            return self.gap_events(r);
         }
         if let Some((mut tx, _)) = self.closing.take() {
             merge(&mut tx.decoded, d);
@@ -499,7 +524,7 @@ impl Channel {
         {
             out.extend(self.finalize(&tx));
         }
-        let r = self.idgap.as_mut().and_then(|g| g.tick(now));
+        let r = self.idgap.as_mut().map_or_else(Vec::new, |g| g.tick(now));
         out.extend(self.gap_events(r));
         let kinds: Vec<&'static str> = self.learners.keys().copied().collect();
         for kind in kinds {
@@ -1383,8 +1408,8 @@ impl Monitor {
             if let Some(gap) = &c.idgap {
                 m.push(cg(
                     "rfwatch_tx_since_id_seconds",
-                    "Seconds from the last ID to the end of the latest transmission of the current communication, 0 when none is open",
-                    gap.since_s(),
+                    "Seconds from the last ID to the end of the latest transmission of the current communication (to now while a carrier of it is on the air), 0 when none is open",
+                    gap.since_s(now),
                 ));
                 m.push(Metric {
                     counter: true,
@@ -2104,11 +2129,16 @@ mod tests {
             [
                 "2026-12-20T06:32:50.373Z",
                 "2026-12-20T06:56:07.293Z",
-                "2026-12-20T07:49:37.973Z",
-                "2026-12-20T08:47:52.143Z",
+                // Decision 45: these two crossed the limit on the air (carriers
+                // 6540.4-6578.0 s, 30 s in; 9963.3-10072.1 s, at the limit), not
+                // at their ends 07:49:37.973 / 08:47:52.143.
+                "2026-12-20T07:49:30.353Z",
+                "2026-12-20T08:46:34.333Z",
                 "2026-12-20T09:17:43.003Z",
             ]
         );
+        let on_air: Vec<bool> = g.iter().map(|e| e.fields["on_air"] == true).collect();
+        assert_eq!(on_air, [false, false, true, true, false]);
         let first = &g[0].fields;
         assert_eq!(first["since_id_s"], 604.5);
         assert_eq!(first["transmissions"], 14);
@@ -2427,12 +2457,16 @@ mod tests {
         assert_eq!(g[0].ts, "2026-12-20T06:25:06.675Z");
 
         // Beacons as IDs: only the two runs where even the beacon was 11+ min late,
-        // 4 transmissions over (the vault note's count).
+        // 4 transmissions over (the vault note's count). Both crossed the limit on
+        // the air, inside long carriers (2404.0-2602.0 s, 9788.2-10075.0 s), and
+        // report then, not at those carriers' ends 06:43:21.995 / 08:47:55.025
+        // (decision 45).
         let mut m = Monitor::new(&cfg_with("dmr", "id_gap_beacon = true"), NIGHT_T0);
         let out = replay_night(&mut m, "pi5");
         let g = gaps(&out, "id_gap");
         let ts: Vec<&str> = g.iter().map(|e| e.ts.as_str()).collect();
-        assert_eq!(ts, ["2026-12-20T06:43:21.995Z", "2026-12-20T08:47:55.025Z"]);
+        assert_eq!(ts, ["2026-12-20T06:42:22.965Z", "2026-12-20T08:46:36.125Z"]);
+        assert!(g.iter().all(|e| e.fields["on_air"] == true));
         let e = gaps(&out, "id_gap_end");
         assert_eq!(e[1].fields["id_kind"], "beacon");
         let over: u64 = e
@@ -3106,11 +3140,16 @@ mod tests {
         let mut m2 = m;
         let s = 1_100.0;
         m2.on_rx(0, start(s), 0.0, s);
-        m2.on_decoded(0, dstar("KD0JWD", "WA0RC  B", "WA0RC  G"), s + 0.2);
+        // At the header's decode, while the carrier is still up (decision 45).
+        let out = m2.on_decoded(0, dstar("KD0JWD", "WA0RC  B", "WA0RC  G"), s + 0.2);
+        assert_eq!(names(&out), ["id_gap_end"]);
+        assert_eq!(out[0].ts, rfc3339(s));
+        assert_eq!(out[0].fields["reason"], "id");
+        assert_eq!(out[0].fields["id_kind"], "inband");
         let out = m2.on_rx(0, end(s, s + 10.0), 0.0, s + 10.0);
-        assert_eq!(names(&out), ["rf_end", "id_gap_end"]);
-        assert_eq!(out[1].fields["reason"], "id");
-        assert_eq!(out[1].fields["id_kind"], "inband");
+        assert_eq!(names(&out), ["rf_end"]);
+        assert_eq!(out[0].fields["inband_field"], "rpt1");
+        assert_eq!(m2.ids(0, s + 11.0)["ids"]["inband"]["count"], 1);
     }
 
     #[test]
@@ -3164,5 +3203,76 @@ mod tests {
         assert_eq!(out[0].fields["inband_field"], "rpt1");
         assert_eq!(out[0].fields["my"], "K0ABC");
         assert_eq!(m.ids(0, 60.0)["tx_since_id"]["last_id_kind"], "inband");
+    }
+
+    #[test]
+    fn one_long_carrier_reports_its_id_gap_while_on_the_air() {
+        // #80 (decision 45): ferro-pi5, 2026-12-22. CW ID 12:08:59.6Z, one DMR
+        // carrier 12:10:27.1-13:18:59.3Z (decoding all along), next ID 13:20:04.6Z.
+        const T0: f64 = 1_797_941_280.0; // 2026-12-22T12:08:00Z
+        let mut m = Monitor::new(&cfg_with("dmr", ""), T0);
+        let mut out = Vec::new();
+        let tick_to = |m: &mut Monitor, out: &mut Vec<Event>, from: u32, to: u32| {
+            for s in from..=to {
+                out.extend(m.tick(T0 + f64::from(s)));
+            }
+        };
+        out.extend(m.on_rx(0, start(55.0), T0, T0 + 55.0));
+        out.extend(m.on_rx(0, cw(59.6, "NZ0P"), T0, T0 + 62.0));
+        out.extend(m.on_rx(0, end(55.0, 63.0), T0, T0 + 63.0));
+        tick_to(&mut m, &mut out, 63, 147);
+        out.extend(m.on_rx(0, start(147.1), T0, T0 + 147.1));
+        let d = Decoded {
+            src_id: Some(1),
+            dst_id: Some(9),
+            ..Decoded::default()
+        };
+        out.extend(m.on_decoded(0, d.clone(), T0 + 148.0));
+        tick_to(&mut m, &mut out, 148, 659);
+        assert_eq!(gaps(&out, "id_gap"), Vec::<Event>::new());
+        tick_to(&mut m, &mut out, 660, 2_000);
+        let g = gaps(&out, "id_gap");
+        assert_eq!(g.len(), 1, "{:?}", names(&out));
+        assert_eq!(
+            g[0].ts,
+            rfc3339(T0 + 659.6),
+            "12:18:59.6Z, 10 min after the ID"
+        );
+        assert_eq!(g[0].fields["since_id_s"], 600.0);
+        assert_eq!(g[0].fields["on_air"], true);
+        assert_eq!(g[0].fields["tx_start"], rfc3339(T0 + 147.1));
+        assert_eq!(g[0].fields["clock_from"], "id");
+        // The gauge the alert reads runs while the carrier is up.
+        let ids = m.ids(0, T0 + 2_000.0);
+        assert_eq!(ids["tx_since_id"]["since_id_s"], 1_940.4);
+        assert_eq!(ids["tx_since_id"]["over_limit"], true);
+        assert_eq!(ids["tx_since_id"]["on_air"], true);
+        assert!(
+            m.prometheus(T0 + 2_000.0)
+                .contains("rfwatch_id_gap_total{station=\"t\",site=\"default\",channel=\"t\"} 1\n")
+        );
+        let gauge = m
+            .metrics(T0 + 2_000.0)
+            .into_iter()
+            .find(|x| x.name == "rfwatch_tx_since_id_seconds")
+            .unwrap();
+        assert!((gauge.value - 1_940.4).abs() < 1e-6);
+        // More decodes, the carrier drops, the next ID: no second id_gap.
+        out.extend(m.on_decoded(0, d, T0 + 3_000.0));
+        tick_to(&mut m, &mut out, 2_001, 4_259);
+        out.extend(m.on_rx(0, end(147.1, 4_259.3), T0, T0 + 4_259.3));
+        tick_to(&mut m, &mut out, 4_260, 4_320);
+        out.extend(m.on_rx(0, start(4_320.0), T0, T0 + 4_320.0));
+        out.extend(m.on_rx(0, cw(4_324.6, "NZ0P"), T0, T0 + 4_327.0));
+        out.extend(m.on_rx(0, end(4_320.0, 4_328.0), T0, T0 + 4_328.0));
+        assert_eq!(gaps(&out, "id_gap").len(), 1);
+        let e = gaps(&out, "id_gap_end");
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].ts, rfc3339(T0 + 4_324.6));
+        assert_eq!(e[0].fields["reason"], "id");
+        assert_eq!(e[0].fields["since_id_s"], 4_265.0);
+        assert_eq!(e[0].fields["max_since_id_s"], 4_199.7);
+        assert_eq!(e[0].fields["transmissions"], 1);
+        assert_eq!(m.ids(0, T0 + 4_330.0)["tx_since_id"]["since_id_s"], 0.0);
     }
 }

@@ -168,11 +168,11 @@ groups:
 
       - alert: RFWatchTxWithoutId
         # Part 97.119(a): an ID at least every 10 minutes during a communication (decision 37). The gauge is the time
-        # from the last ID (or the start of the communication) to the end of the latest transmission, held until an
-        # ID comes or the channel has been idle for id.id_gap_idle_s, so it fires from the transmission that crossed
-        # 10 min and resolves with the ID. The threshold is the rule's 10 min, not the monitor's
-        # id.max_tx_without_id_s; the id_gap events follow that key. A deaf monitor may have missed the ID: gate on
-        # the SDR.
+        # from the last ID (or the start of the communication) to the end of the latest transmission, or to now while
+        # a carrier of it is on the air (decision 45), held until an ID comes or the channel has been idle for
+        # id.id_gap_idle_s, so it fires from the moment a transmission crossed 10 min and resolves with the ID. The
+        # threshold is the rule's 10 min, not the monitor's id.max_tx_without_id_s; the id_gap events follow that
+        # key. A deaf monitor may have missed the ID: gate on the SDR.
         expr: |
           rfwatch_tx_since_id_seconds > 600
             and on (station, site) rfwatch_sdr_up == 1
@@ -181,10 +181,10 @@ groups:
         annotations:
           summary: "{{ $labels.channel }} ({{ if ne $labels.channel $labels.station }}{{ $labels.station }}, {{ end }}{{ $labels.site }}): transmitting {{ $value | humanizeDuration }} after its last ID"
           description: >-
-            {{ $labels.station }} at {{ $labels.site }} (channel {{ $labels.channel }}) ended a transmission more
-            than 10 minutes after its last ID heard on RF, while a communication was going on. MMDVM hotspots defer
-            the CW ID while network traffic keeps the modem busy. id_gap events in Loki and /api/v1/ids tx_since_id
-            have the run: start, transmissions and airtime since the ID.
+            {{ $labels.station }} at {{ $labels.site }} (channel {{ $labels.channel }}) ended a transmission, or is
+            still transmitting, more than 10 minutes after its last ID heard on RF, while a communication was going
+            on. MMDVM hotspots defer the CW ID while network traffic keeps the modem busy. id_gap events in Loki
+            and /api/v1/ids tx_since_id have the run: start, transmissions and airtime since the ID.
 
       - alert: RFWatchFrequencyOffset
         # rfwatch_cfo_hz exists only during a carrier (each sample is that carrier's running mean), so the median
