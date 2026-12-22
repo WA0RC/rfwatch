@@ -39,9 +39,18 @@ check "datasource variables ds_prometheus and ds_loki" '
     == ["ds_loki=loki", "ds_prometheus=prometheus"]'
 check "datasource variables carry no default uid" '
   [.templating.list[] | select(.type == "datasource") | .current.value // empty] == []'
-check "site and station are multi-select with All" '
-  [.templating.list[] | select(.name == "site" or .name == "station")
-    | select(.multi == true and .includeAll == true)] | length == 2'
+check "site, station and channel are multi-select with All" '
+  [.templating.list[] | select(.name == "site" or .name == "station" or .name == "channel")
+    | select(.multi == true and .includeAll == true)] | length == 3'
+# #78: rfwatch_sdr_up is per stream (its `channel`, if any, is a scrape target label), so channels come from a
+# per-channel series; and every per-channel query on the board follows the channel variable.
+check "channel variable reads a per-channel series" '
+  [.templating.list[] | select(.name == "channel") | .query.query]
+    == ["label_values(rfwatch_carrier_active{site=~\"$site\", station=~\"$station\"}, channel)"]'
+check "per-channel Prometheus queries filter on \$channel" '
+  [.panels[] | (., .panels[]?) | .targets[]? | .expr // empty
+    | select(test("rfwatch_(decoder_up|decoder_enabled|carrier_|channel_power|noise_floor|cfo_hz|last_heard|airtime|transmissions|id_|tx_since_id|groundtruth)"))
+    | test("channel=~\"\\$channel\"")] | all'
 check "query variables use the Prometheus variable" '
   [.templating.list[] | select(.type == "query") | .datasource.uid] | all(. == "${ds_prometheus}")'
 check "a per-station row repeats on station" '[.panels[] | select(.type == "row" and .repeat == "station")] | length == 1'

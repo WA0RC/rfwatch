@@ -41,7 +41,9 @@ Example:
 ## Metrics
 
 Labels on every series: `station`, `site` (OTLP: resource attributes). Per-channel series also carry `channel` (the
-configured name; single `[channel]` configs: `station.name`). Counters end in `_total` in Prometheus.
+configured name; single `[channel]` configs: `station.name`). `station` is the monitor instance (one receiver, one
+IQ stream) and `channel` the watched hotspot or repeater (decision 44), so per-channel alerts and panels group by
+both. Counters end in `_total` in Prometheus.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
@@ -88,8 +90,9 @@ keeps `on (station)`. `rfwatch_decoder_up` now only exists on channels that run 
 `decoder_up`, `floor_dbfs` and `transmissions` under `channels` (kept at the top level for single-channel configs).
 
 **Migration (decision 30).** Ground truth is correlated per channel, so the three `rfwatch_groundtruth_*` series
-gain the `channel` label too (one more series identity break, same rules as above; the shipped alert rules join `on
-(station, site)` and keep working). Nothing else changed in the metrics.
+gain the `channel` label too (one more series identity break, same rules as above; the shipped alert rules joined `on
+(station, site)` and kept working; since decision 44 the ground-truth stream gate joins `on (station, site,
+channel)`). Nothing else changed in the metrics.
 
 **Additions (decision 31, issue #44).** `rfwatch_decoder_enabled`, `rfwatch_adc_samples_total` and
 `rfwatch_adc_clipped_total` are new; nothing was renamed, relabelled or changed in meaning (`rfwatch_channel_info`

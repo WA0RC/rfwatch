@@ -8,7 +8,7 @@ to an RFWatch commit, and this repo checks them in CI against the metric and eve
 |---|---|
 | `grafana/rf-monitors.json` | Grafana dashboard "RF monitors" (uid `rfwatch-rf-monitors`) |
 | `prometheus/rfwatch.rules.yml` | Prometheus alert rules (group `rfwatch`, evaluated every 15 s) |
-| `prometheus/rfwatch.rules.test.yml` | `promtool test rules` cases: stuck carrier, ID overdue, SDR down, down (scrape and no samples), ground truth missing, frequency offset |
+| `prometheus/rfwatch.rules.test.yml` | `promtool test rules` cases: stuck carrier, ID overdue (single- and two-channel), SDR down, TX without ID, down (scrape and no samples), ground truth missing and down (single- and two-channel), frequency offset, decoder down, ADC clipping |
 | [`../../scripts/check-observability.sh`](../../scripts/check-observability.sh) | The CI check: promtool check + tests, dashboard lint, metric names documented |
 
 Why here and not in the observability repos: the names are this repo's interface (NFR-6). With the board and
@@ -50,24 +50,39 @@ variables, which default to the instance's default datasource of each type. On g
 
 | Label | From | Values today |
 |---|---|---|
-| `station` | RFWatch (`station.name`), every series and event | `ferro-pi5`, `ferro-2w` |
+| `station` | RFWatch (`station.name`), every series and event: the **monitor instance** (one receiver, one dongle; decision 44) | `ferro-bed-438`, `ferro-bed-433` |
+| `channel` | RFWatch (`[[channel]] name`), per-channel series and events: the **watched hotspot or repeater** | `ferro-pi5`, `ferro-2w` (on `ferro-bed-438`); `ferro-pi4-m17`, `ferro-pi5-rx` (on `ferro-bed-433`) |
 | `site` | RFWatch (`station.site`) | `home` |
 | `id_kind`, `kind`, `result` | RFWatch, on the metrics in data-format.md | |
 | `job` | the scrape: must be `rfwatch` (`RFWatchDown` reads `up{job="rfwatch"}`) | `rfwatch` |
 | `instance` | the scrape (the rig's Alloy sets the host name) | `ferro-pi5` |
-| `cluster` | the rig's Alloy remote_write | `ferrospot-rigs` |
-| `channel` | RFWatch, later (#28) | joins use `and on (station, site)`, so the rules keep working |
+| `cluster`, `monitor` | the rig's Alloy (remote_write, target label) | `ferrospot-rigs`; `dmr` (:8090), `ysf` (:8091) |
 
-Both RFWatch instances on ferro-pi5 (`:8090` = ferro-pi5 DMR, `:8091` = ferro-2w YSF) get the same `job` and
-`instance`. Without a `station` target label, their two `up` series would collide and `RFWatchDown` couldn't name
-the station. Give each target its `station`, keep RFWatch's own labels (`honor_labels`), and scrape at 15 s, so
-`RFWatchStuckCarrier`'s `for: 30s` sees two samples:
+A single-channel config names its one channel after `station.name`, so `station` and `channel` are equal there
+and the old per-station view still holds. On a multi-channel monitor every alert about the watched station is per
+channel (`RFWatchIDOverdue` aggregates `by (station, site, channel, id_kind)`) and names it first:
+`ferro-2w (ferro-bed-438, home): cw ID overdue`; on a single-channel monitor the summary stays
+`ferro-pi5 (home): ...`. Alerts about the monitor (SDR, scrape, clipping, lag) stay per `station`, and the
+per-channel monitor alerts (decoder, ground-truth stream, clock offset) add the channel: `RFWatch ferro-bed-438
+(home): decoder down on ferro-2w`. Joins to a per-stream series (`rfwatch_sdr_up`) use `on (station, site)`; joins
+between per-channel series (the ground-truth stream gate) use `on (station, site, channel)`.
+
+The FerroSpot rigs' Alloy copies `station` into `channel` on series that have none (the per-stream ones, such as
+`rfwatch_sdr_up{station="ferro-bed-438", channel="ferro-bed-438"}`). Nothing here relies on it, but it is why the
+board's `channel` variable reads `rfwatch_carrier_active` rather than `rfwatch_sdr_up`.
+
+Both RFWatch instances on ferro-pi5 (`:8090` = `ferro-bed-438`: ferro-pi5 DMR 438.650 and ferro-2w YSF 438.750;
+`:8091` = `ferro-bed-433`: ferro-pi4-m17 M17 433.450 and ferro-pi5-rx, the DMR uplink on 433.650 without ground
+truth) get the same `job` and `instance`. Without a per-target label (`station`, or the rig's `monitor`), their two
+`up` series would collide and `RFWatchDown` couldn't name the monitor. Give each target its `station`, keep
+RFWatch's own labels (`honor_labels`), and scrape at 15 s, so `RFWatchStuckCarrier`'s `for: 30s` sees two samples
+(the FerroSpot rigs scrape at 30 s today):
 
 ```alloy
 prometheus.scrape "rfwatch" {
   targets = [
-    {"__address__" = "127.0.0.1:8090", "station" = "ferro-pi5"},
-    {"__address__" = "127.0.0.1:8091", "station" = "ferro-2w"},
+    {"__address__" = "127.0.0.1:8090", "station" = "ferro-bed-438"},
+    {"__address__" = "127.0.0.1:8091", "station" = "ferro-bed-433"},
   ]
   scrape_interval = "15s"
   honor_labels    = true
@@ -89,8 +104,8 @@ prometheus.relabel "rfwatch" {
 
 Logs: the Loki panels read RFWatch's stdout JSON lines. The default stream selector, the `log_selector` variable
 (`{container=~"rfwatch.*"}`), matches the rig's journal streams (`{cluster="ferrospot-rigs", job="journal",
-container="rfwatch-dmr"}` and `rfwatch-ysf`). The queries then filter on `source=rf-monitor` and on the `station`
-and `site` JSON fields, so stream labels don't need to carry them.
+container="rfwatch-dmr"}` and `rfwatch-ysf`). The queries then filter on `source=rf-monitor` and on the `station`,
+`channel` and `site` JSON fields, so stream labels don't need to carry them.
 
 ### OTLP events on the FerroSpot rigs (logs only)
 
@@ -138,13 +153,23 @@ warnings since the switch to logs only.
 
 ## Panels
 
-Overview row, across the selected stations: monitor state (SDR, decoder, ground truth), on-air timeline, the Loki
-last-heard table (`rf_end` with decoded identity, SNR, CFO), the ID and ground-truth events table (`id_overdue`,
-`id_ok`, `id_gap`, `id_gap_end`, `gt_missing`, `gt_unexpected`) and their hourly counts. One repeated row per station: status, last-heard
-age, current carrier (red from 180 s), effective gain, stream lag, on-air timeline, carrier duration with the
-180 s line, channel power vs noise floor, SNR, CFO with ±1.5/±3 kHz lines, ADC clip ratio (last 15 min, as the
-alert, and since the stream started), airtime, transmissions per hour by kind, an ID table per kind (last, next
-due, overdue, period, confidence), time to next ID, ID overdue timeline, TX since the last ID with the 10 min line, ground truth matched/missing/unexpected per 15 min, clock offset, stream lag.
+Variables: `site`, `station` (the monitors) and `channel` (the watched stations on them, from
+`label_values(rfwatch_carrier_active{site=~"$site", station=~"$station"}, channel)`); all three multi-select with
+All. Every per-channel query filters on `$channel` and keeps the channel apart (#78): nothing is a `max` over two
+hotspots.
+
+Overview row, across the selected monitors and channels: monitor state (SDR per monitor, decoder and ground truth
+per `station/channel`), on-air timeline per `station/channel`, the Loki last-heard table (`rf_end` with channel,
+decoded identity, SNR, CFO), the ID and ground-truth events table (`id_overdue`, `id_ok`, `id_gap`, `id_gap_end`,
+`gt_missing`, `gt_unexpected`, with channel) and their hourly counts per `station/channel`. One repeated row per
+monitor (`station`), its panels split by channel: status (reporting and SDR for the monitor, decoder and ground
+truth per channel), last-heard age and current carrier (red from 180 s) per channel, effective gain and stream lag
+(per monitor), on-air timeline, carrier duration with the 180 s line, channel power vs noise floor, SNR, CFO with
+±1.5/±3 kHz lines, ADC clip ratio (per monitor: last 15 min, as the alert, and since the stream started), airtime,
+transmissions per hour by channel and kind, an ID table per channel and kind (last, next due, overdue, period,
+confidence), time to next ID, ID overdue timeline, TX since the last ID with the 10 min line, ground truth
+matched/missing/unexpected per 15 min, clock offset, stream lag. A channel without ID tracking or a ground-truth
+feed (ferro-pi5-rx) simply has no rows in those panels.
 
 ## Alerts
 
@@ -156,18 +181,25 @@ due, overdue, period, confidence), time to next ID, ID overdue timeline, TX sinc
 | `RFWatchDecoderDown` | `rfwatch_decoder_up == 0` on a channel with `rfwatch_decoder_enabled == 1`, SDR up | 5m | warning |
 | `RFWatchStuckCarrier` (`reason=undecoded`) | `rfwatch_carrier_undecoded_seconds > 180`: a carrier still up with nothing decoded on it for 3 min (fires during the TX; a busy duplex hotspot decodes every call and doesn't fire, decision 42). Monitors without the gauge: `rfwatch_carrier_duration_seconds > 180` | 30s | critical |
 | `RFWatchStuckCarrier` (`reason=long`) | `rfwatch_carrier_duration_seconds > 1800` on a carrier that still decodes (network loop, a talkgroup that never rests) | 30s | critical |
-| `RFWatchIDOverdue` | `rfwatch_id_overdue == 1` while the SDR is up, per `id_kind` | 2m | warning |
+| `RFWatchIDOverdue` | `rfwatch_id_overdue == 1` while the SDR is up, per channel and `id_kind` (#78) | 2m | warning |
 | `RFWatchTxWithoutId` | `rfwatch_tx_since_id_seconds > 600` (a transmission ended more than 10 min after the last ID during a communication, Part 97.119(a)), SDR up; resolves with the ID (decision 37) | 0 | warning |
 | `RFWatchADCClipping` | clipped share over 15 min (`rate(clipped) / (2 × rate(samples))`) > 0.1 % | 5m | warning |
 | `RFWatchStreamLagGrowing` | stream lag rising > 1 ms/s and > 1 s, SDR up | 15m | warning |
 | `RFWatchFrequencyOffset` | 1 h median of `rfwatch_cfo_hz` beyond ±1.5 kHz / ±3 kHz (≥ 4 samples) | 5m | warning / critical |
 | `RFWatchGroundTruthDown` | `rfwatch_groundtruth_up == 0` | 5m | warning |
-| `RFWatchGroundTruthMissing` | `increase(...{result="missing"}[15m]) > 0`, SDR and stream up | 0 | warning |
-| `RFWatchGroundTruthUnexpected` | `increase(...{result="unexpected"}[15m]) > 0`, SDR and stream up | 0 | warning |
+| `RFWatchGroundTruthMissing` | `increase(...{result="missing"}[15m]) > 0`, SDR and that channel's stream up | 0 | warning |
+| `RFWatchGroundTruthUnexpected` | `increase(...{result="unexpected"}[15m]) > 0`, SDR and that channel's stream up | 0 | warning |
 | `RFWatchClockOffset` | `abs(rfwatch_groundtruth_clock_offset_seconds) > 2` | 5m | warning |
 
-Every summary and description names the station and site. No recording rules: each expression is cheap at a few
-stations, and the board computes its own figures.
+Every summary and description names the monitor (`station`) and site, and every per-channel alert the channel
+(see the label section above). The `promtool` tests include two-channel monitors: an ID overdue on one channel and
+not the other, a ground-truth stream down on one channel only, and one channel off frequency.
+
+A renamed monitor (as on 2026-12-21, `ferro-pi5`/`ferro-2w` → `ferro-bed-438`/`ferro-bed-433`) looks like a dead
+one to `RFWatchDown` `reason=no_samples` for up to 6 h: the old `station` reported in that window and sends
+nothing now. Silence `station=~"<old names>"` for 6 h when renaming.
+
+No recording rules: each expression is cheap at a few stations, and the board computes its own figures.
 
 **Revisit after 1-2 weeks of baseline** (issue #13): the clip threshold (0.1 %) per dongle and format, stream-lag
 slope, the CFO windows (check the rigs' `/api/v1/rf` medians, about ±300 Hz today), and whether ground-truth

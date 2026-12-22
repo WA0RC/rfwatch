@@ -170,14 +170,14 @@ tests:
   # ID overdue: fires 2 min after the flag goes up, only while the SDR is up.
   - interval: 15s
     input_series:
-      - series: 'rfwatch_id_overdue{station="ferro-pi5", site="home", id_kind="cw", job="rfwatch", instance="ferro-pi5"}'
+      - series: 'rfwatch_id_overdue{station="ferro-pi5", site="home", channel="ferro-pi5", id_kind="cw", job="rfwatch", instance="ferro-pi5"}'
         values: '0x7 1x20'
-      - series: 'rfwatch_id_overdue{station="ferro-pi5", site="home", id_kind="beacon", job="rfwatch", instance="ferro-pi5"}'
+      - series: 'rfwatch_id_overdue{station="ferro-pi5", site="home", channel="ferro-pi5", id_kind="beacon", job="rfwatch", instance="ferro-pi5"}'
         values: '0x27'
       - series: 'rfwatch_sdr_up{station="ferro-pi5", site="home", job="rfwatch", instance="ferro-pi5"}'
         values: '1x27'
       # Deaf monitor: overdue, but the SDR is down, so no ID alert (RFWatchSDRDown covers it).
-      - series: 'rfwatch_id_overdue{station="ferro-2w", site="home", id_kind="cw", job="rfwatch", instance="ferro-pi5"}'
+      - series: 'rfwatch_id_overdue{station="ferro-2w", site="home", channel="ferro-2w", id_kind="cw", job="rfwatch", instance="ferro-pi5"}'
         values: '1x27'
       - series: 'rfwatch_sdr_up{station="ferro-2w", site="home", job="rfwatch", instance="ferro-pi5"}'
         values: '0x27'
@@ -193,12 +193,13 @@ tests:
               severity: warning
               station: ferro-pi5
               site: home
+              channel: ferro-pi5
               id_kind: cw
             exp_annotations:
               summary: "ferro-pi5 (home): cw ID overdue"
               description: >-
                 No cw ID heard from ferro-pi5 at home past its expected time plus tolerance, while the monitor is
-                receiving. /api/v1/ids shows the period, last ID and lateness.
+                receiving. /api/v1/ids?channel=ferro-pi5 shows the period, last ID and lateness.
       - eval_time: 4m
         alertname: RFWatchSDRDown
         exp_alerts:
@@ -214,6 +215,66 @@ tests:
               description: >-
                 No IQ from the SDR for 2 minutes on the ferro-2w monitor at home: dongle unplugged, rtl_tcp /
                 rfwatch-soapy-rx down, or the USB bus reset. /api/v1/status sdr.message says why.
+
+  # ID overdue on a two-channel monitor (#78, decision 44): the ferro-bed-438 receiver watches ferro-pi5 and
+  # ferro-2w, each with its own ID clock. ferro-2w goes overdue at 1m45s, ferro-pi5 stays on time until 5m: one
+  # alert naming ferro-2w, then a second one for ferro-pi5, never one merged alert for the monitor. The Alloy
+  # target label `channel` on the per-stream sdr_up (the rig names it after the station) doesn't get in the way.
+  - interval: 15s
+    input_series:
+      - series: 'rfwatch_id_overdue{station="ferro-bed-438", site="home", channel="ferro-pi5", id_kind="cw", job="rfwatch", instance="ferro-pi5", monitor="dmr"}'
+        values: '0x19 1x20'
+      - series: 'rfwatch_id_overdue{station="ferro-bed-438", site="home", channel="ferro-2w", id_kind="cw", job="rfwatch", instance="ferro-pi5", monitor="dmr"}'
+        values: '0x6 1x33'
+      - series: 'rfwatch_sdr_up{station="ferro-bed-438", site="home", channel="ferro-bed-438", job="rfwatch", instance="ferro-pi5", monitor="dmr"}'
+        values: '1x39'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: RFWatchIDOverdue
+        exp_alerts: []
+      - eval_time: 4m30s
+        alertname: RFWatchIDOverdue
+        exp_alerts:
+          - exp_labels:
+              alertname: RFWatchIDOverdue
+              severity: warning
+              station: ferro-bed-438
+              site: home
+              channel: ferro-2w
+              id_kind: cw
+            exp_annotations:
+              summary: "ferro-2w (ferro-bed-438, home): cw ID overdue"
+              description: >-
+                No cw ID heard from ferro-2w at home (monitor ferro-bed-438) past its expected time plus tolerance,
+                while the monitor is receiving. /api/v1/ids?channel=ferro-2w shows the period, last ID and lateness.
+      - eval_time: 7m30s
+        alertname: RFWatchIDOverdue
+        exp_alerts:
+          - exp_labels:
+              alertname: RFWatchIDOverdue
+              severity: warning
+              station: ferro-bed-438
+              site: home
+              channel: ferro-2w
+              id_kind: cw
+            exp_annotations:
+              summary: "ferro-2w (ferro-bed-438, home): cw ID overdue"
+              description: >-
+                No cw ID heard from ferro-2w at home (monitor ferro-bed-438) past its expected time plus tolerance,
+                while the monitor is receiving. /api/v1/ids?channel=ferro-2w shows the period, last ID and lateness.
+          - exp_labels:
+              alertname: RFWatchIDOverdue
+              severity: warning
+              station: ferro-bed-438
+              site: home
+              channel: ferro-pi5
+              id_kind: cw
+            exp_annotations:
+              summary: "ferro-pi5 (ferro-bed-438, home): cw ID overdue"
+              description: >-
+                No cw ID heard from ferro-pi5 at home (monitor ferro-bed-438) past its expected time plus
+                tolerance, while the monitor is receiving. /api/v1/ids?channel=ferro-pi5 shows the period, last ID
+                and lateness.
 
   # TX without ID (decision 37): the gauge jumps past 600 s with the transmission that crossed it, holds while the
   # run is open and drops to 0 with the ID. ferro-2w's 06:23-06:45 run of 2026-12-20 at 1 min steps: 330, 604.5 at
@@ -331,17 +392,17 @@ tests:
   # Ground truth: a missing report fires at once while both sides are up; none when the stream is down.
   - interval: 15s
     input_series:
-      - series: 'rfwatch_groundtruth_events_total{station="ferro-pi5", site="home", result="missing", job="rfwatch", instance="ferro-pi5"}'
+      - series: 'rfwatch_groundtruth_events_total{station="ferro-pi5", site="home", channel="ferro-pi5", result="missing", job="rfwatch", instance="ferro-pi5"}'
         values: '0x10 1x10'
       - series: 'rfwatch_sdr_up{station="ferro-pi5", site="home", job="rfwatch", instance="ferro-pi5"}'
         values: '1x20'
-      - series: 'rfwatch_groundtruth_up{station="ferro-pi5", site="home", job="rfwatch", instance="ferro-pi5"}'
+      - series: 'rfwatch_groundtruth_up{station="ferro-pi5", site="home", channel="ferro-pi5", job="rfwatch", instance="ferro-pi5"}'
         values: '1x20'
-      - series: 'rfwatch_groundtruth_events_total{station="ferro-2w", site="home", result="missing", job="rfwatch", instance="ferro-pi5"}'
+      - series: 'rfwatch_groundtruth_events_total{station="ferro-2w", site="home", channel="ferro-2w", result="missing", job="rfwatch", instance="ferro-pi5"}'
         values: '0x10 1x10'
       - series: 'rfwatch_sdr_up{station="ferro-2w", site="home", job="rfwatch", instance="ferro-pi5"}'
         values: '1x20'
-      - series: 'rfwatch_groundtruth_up{station="ferro-2w", site="home", job="rfwatch", instance="ferro-pi5"}'
+      - series: 'rfwatch_groundtruth_up{station="ferro-2w", site="home", channel="ferro-2w", job="rfwatch", instance="ferro-pi5"}'
         values: '0x20'
     alert_rule_test:
       - eval_time: 2m
@@ -355,6 +416,7 @@ tests:
               severity: warning
               station: ferro-pi5
               site: home
+              channel: ferro-pi5
               result: missing
               job: rfwatch
               instance: ferro-pi5
@@ -365,11 +427,77 @@ tests:
                 with both the SDR and the ground-truth stream up: the station may not be putting RF out.
                 gt_missing events in Loki have the details.
 
+  # Ground truth on a two-channel monitor (#78): each channel has its own feed, so the stream gate joins on
+  # `channel`. ferro-bed-438's ferro-pi5 feed is up and ferro-2w's is down; both count a missing report. Only
+  # ferro-pi5 fires (a gate `on (station, site)` let ferro-2w through on its neighbour's feed). ferro-bed-433's
+  # ferro-pi5-rx (433.650 uplink, no feed, decision 44) has no ground-truth series at all and never fires.
+  - interval: 15s
+    input_series:
+      - series: 'rfwatch_groundtruth_events_total{station="ferro-bed-438", site="home", channel="ferro-pi5", result="missing", job="rfwatch", instance="ferro-pi5"}'
+        values: '0x10 1x10'
+      - series: 'rfwatch_groundtruth_events_total{station="ferro-bed-438", site="home", channel="ferro-2w", result="missing", job="rfwatch", instance="ferro-pi5"}'
+        values: '0x10 1x10'
+      - series: 'rfwatch_groundtruth_up{station="ferro-bed-438", site="home", channel="ferro-pi5", job="rfwatch", instance="ferro-pi5"}'
+        values: '1x20'
+      - series: 'rfwatch_groundtruth_up{station="ferro-bed-438", site="home", channel="ferro-2w", job="rfwatch", instance="ferro-pi5"}'
+        values: '0x20'
+      - series: 'rfwatch_sdr_up{station="ferro-bed-438", site="home", channel="ferro-bed-438", job="rfwatch", instance="ferro-pi5"}'
+        values: '1x20'
+      - series: 'rfwatch_carrier_active{station="ferro-bed-433", site="home", channel="ferro-pi5-rx", job="rfwatch", instance="ferro-pi5"}'
+        values: '1x20'
+      - series: 'rfwatch_sdr_up{station="ferro-bed-433", site="home", channel="ferro-bed-433", job="rfwatch", instance="ferro-pi5"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: RFWatchGroundTruthMissing
+        exp_alerts:
+          - exp_labels:
+              alertname: RFWatchGroundTruthMissing
+              severity: warning
+              station: ferro-bed-438
+              site: home
+              channel: ferro-pi5
+              result: missing
+              job: rfwatch
+              instance: ferro-pi5
+            exp_annotations:
+              summary: "ferro-pi5 (ferro-bed-438, home): reported TX not heard on RF"
+              description: >-
+                ferro-pi5 at home (monitor ferro-bed-438) reported transmissions in the last 15 minutes that the
+                monitor did not hear, with both the SDR and the ground-truth stream up: the station may not be
+                putting RF out. gt_missing events in Loki have the details.
+      - eval_time: 4m
+        alertname: RFWatchGroundTruthUnexpected
+        exp_alerts: []
+      # 5 min after ferro-2w's feed went down (it was down from the start): pending at 4m45s, firing from 5m.
+      - eval_time: 5m
+        alertname: RFWatchGroundTruthDown
+        exp_alerts:
+          - exp_labels:
+              alertname: RFWatchGroundTruthDown
+              severity: warning
+              station: ferro-bed-438
+              site: home
+              channel: ferro-2w
+              job: rfwatch
+              instance: ferro-pi5
+            exp_annotations:
+              summary: "RFWatch ferro-bed-438 (home): ground-truth stream down for ferro-2w"
+              description: >-
+                The ferro-bed-438 monitor at home has been disconnected from the ground-truth stream of channel
+                ferro-2w for 5 minutes, so gt_missing / gt_unexpected are not judged there.
+                /api/v1/status?channel=ferro-2w groundtruth.message says why.
+
   # Frequency offset: median -1.8 kHz over enough carriers -> warning only, not critical.
   - interval: 15s
     input_series:
-      - series: 'rfwatch_cfo_hz{station="ferro-2w", site="home", job="rfwatch", instance="ferro-pi5"}'
+      - series: 'rfwatch_cfo_hz{station="ferro-2w", site="home", channel="ferro-2w", job="rfwatch", instance="ferro-pi5"}'
         values: '-1800x40'
+      # Two channels on one dongle: only the one off frequency fires, named first.
+      - series: 'rfwatch_cfo_hz{station="ferro-bed-438", site="home", channel="ferro-pi5", job="rfwatch", instance="ferro-pi5"}'
+        values: '150x40'
+      - series: 'rfwatch_cfo_hz{station="ferro-bed-438", site="home", channel="ferro-2w", job="rfwatch", instance="ferro-pi5"}'
+        values: '3200x40'
     alert_rule_test:
       - eval_time: 9m
         alertname: RFWatchFrequencyOffset
@@ -379,14 +507,43 @@ tests:
               severity: warning
               station: ferro-2w
               site: home
+              channel: ferro-2w
               job: rfwatch
               instance: ferro-pi5
             exp_annotations:
               summary: "ferro-2w (home): frequency offset 1800 Hz"
               description: >-
                 The median carrier offset of ferro-2w at home over the last hour is beyond ±1.5 kHz. Either the
-                station's TX is off frequency or the monitor's sdr.ppm is wrong; compare with the other station
+                station's TX is off frequency or the monitor's sdr.ppm is wrong; compare with the other channels
                 on the same dongle. /api/v1/rf has the per-transmission figures.
+          - exp_labels:
+              alertname: RFWatchFrequencyOffset
+              severity: warning
+              station: ferro-bed-438
+              site: home
+              channel: ferro-2w
+              job: rfwatch
+              instance: ferro-pi5
+            exp_annotations:
+              summary: "ferro-2w (ferro-bed-438, home): frequency offset 3200 Hz"
+              description: >-
+                The median carrier offset of ferro-2w at home (monitor ferro-bed-438) over the last hour is beyond
+                ±1.5 kHz. Either the station's TX is off frequency or the monitor's sdr.ppm is wrong; compare with
+                the other channels on the same dongle. /api/v1/rf has the per-transmission figures.
+          - exp_labels:
+              alertname: RFWatchFrequencyOffset
+              severity: critical
+              station: ferro-bed-438
+              site: home
+              channel: ferro-2w
+              job: rfwatch
+              instance: ferro-pi5
+            exp_annotations:
+              summary: "ferro-2w (ferro-bed-438, home): frequency offset 3200 Hz"
+              description: >-
+                The median carrier offset of ferro-2w at home (monitor ferro-bed-438) over the last hour is beyond
+                ±3 kHz, enough to hurt decoding on a 12.5 kHz channel. Check the station's TX frequency and the
+                monitor's sdr.ppm.
 
   # Decoder down (#44): fires on a decoder that never came up (no 7-day history needed), per channel, and only
   # where rfwatch_decoder_enabled says a decoder runs. FM (no decoder_up, enabled 0) and a deaf SDR stay quiet.
@@ -435,7 +592,7 @@ tests:
               job: rfwatch
               instance: ferro-pi5
             exp_annotations:
-              summary: "RFWatch ferro-pi5 (home): decoder down"
+              summary: "RFWatch ferro-pi5 (home): decoder down on ferro-pi5"
               description: >-
                 DSD-neo has not been running (or its API is disconnected) for 5 minutes on channel ferro-pi5 of
                 the ferro-pi5 monitor at home, while the SDR is up. Carriers are still seen but calls are not
@@ -449,7 +606,7 @@ tests:
               job: rfwatch
               instance: bed
             exp_annotations:
-              summary: "RFWatch ferro-bed (home): decoder down"
+              summary: "RFWatch ferro-bed (home): decoder down on ysf"
               description: >-
                 DSD-neo has not been running (or its API is disconnected) for 5 minutes on channel ysf of the
                 ferro-bed monitor at home, while the SDR is up. Carriers are still seen but calls are not

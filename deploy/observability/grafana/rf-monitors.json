@@ -137,6 +137,38 @@
         "options": []
       },
       {
+        "name": "channel",
+        "label": "Channel",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${ds_prometheus}"
+        },
+        "definition": "label_values(rfwatch_carrier_active{site=~\"$site\", station=~\"$station\"}, channel)",
+        "query": {
+          "query": "label_values(rfwatch_carrier_active{site=~\"$site\", station=~\"$station\"}, channel)",
+          "refId": "channel-var",
+          "qryType": 1
+        },
+        "refresh": 2,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "hide": 0,
+        "regex": "",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "options": []
+      },
+      {
         "name": "log_selector",
         "label": "Loki streams",
         "type": "textbox",
@@ -176,7 +208,7 @@
       "id": 2,
       "type": "state-timeline",
       "title": "Monitor state",
-      "description": "SDR, decoder and ground-truth stream per monitor. Gaps = no samples (monitor not reporting). Decoder OFF = no channel runs one (FM, or decoder.enabled = false). The ground-truth row exists only where groundtruth.source is set.",
+      "description": "SDR per monitor; decoder and ground-truth stream per watched channel (station/channel). Gaps = no samples (monitor not reporting). Decoder OFF = the channel runs none (FM, or decoder.enabled = false). A ground-truth row exists only for channels with a feed.",
       "datasource": {
         "type": "prometheus",
         "uid": "${ds_prometheus}"
@@ -205,8 +237,8 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "B",
-          "expr": "max by (station) (rfwatch_decoder_up{station=~\"$station\", site=~\"$site\"}) or max by (station) (rfwatch_decoder_enabled{station=~\"$station\", site=~\"$site\"}) - 1",
-          "legendFormat": "{{station}} decoder",
+          "expr": "max by (station, channel) (rfwatch_decoder_up{station=~\"$station\", channel=~\"$channel\", site=~\"$site\"}) or max by (station, channel) (rfwatch_decoder_enabled{station=~\"$station\", channel=~\"$channel\", site=~\"$site\"}) - 1",
+          "legendFormat": "{{station}}/{{channel}} decoder",
           "range": true,
           "instant": false
         },
@@ -216,8 +248,8 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "C",
-          "expr": "max by (station) (rfwatch_groundtruth_up{station=~\"$station\", site=~\"$site\"})",
-          "legendFormat": "{{station}} ground truth",
+          "expr": "max by (station, channel) (rfwatch_groundtruth_up{station=~\"$station\", channel=~\"$channel\", site=~\"$site\"})",
+          "legendFormat": "{{station}}/{{channel}} ground truth",
           "range": true,
           "instant": false
         }
@@ -277,7 +309,7 @@
       "id": 3,
       "type": "state-timeline",
       "title": "On air",
-      "description": "rfwatch_carrier_active per watched station, side by side.",
+      "description": "rfwatch_carrier_active per watched channel (station/channel), side by side.",
       "datasource": {
         "type": "prometheus",
         "uid": "${ds_prometheus}"
@@ -295,8 +327,8 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "A",
-          "expr": "max by (station) (rfwatch_carrier_active{station=~\"$station\", site=~\"$site\"})",
-          "legendFormat": "{{station}}",
+          "expr": "max by (station, channel) (rfwatch_carrier_active{station=~\"$station\", channel=~\"$channel\", site=~\"$site\"})",
+          "legendFormat": "{{station}}/{{channel}}",
           "range": true,
           "instant": false
         }
@@ -369,7 +401,7 @@
             "uid": "${ds_loki}"
           },
           "refId": "A",
-          "expr": "$log_selector |= \"rf-monitor\" | json event, station, site | station=~\"$station\" | site=~\"$site\" | event=\"rf_end\"",
+          "expr": "$log_selector |= \"rf-monitor\" | json event, station, channel, site | station=~\"$station\" | channel=~\"$channel\" | site=~\"$site\" | event=\"rf_end\"",
           "queryType": "range",
           "maxLines": 200
         }
@@ -420,6 +452,7 @@
               "names": [
                 "Time",
                 "station",
+                "channel",
                 "kind",
                 "dur",
                 "protocol",
@@ -444,20 +477,21 @@
             "indexByName": {
               "Time": 0,
               "station": 1,
-              "kind": 2,
-              "dur": 3,
-              "protocol": 4,
-              "src_id": 5,
-              "dst_id": 6,
-              "slot": 7,
-              "src": 8,
-              "dst": 9,
-              "my": 10,
-              "ur": 11,
-              "cw_text": 12,
-              "rssi_dbfs": 13,
-              "snr_db": 14,
-              "cfo_hz": 15
+              "kind": 3,
+              "dur": 4,
+              "protocol": 5,
+              "src_id": 6,
+              "dst_id": 7,
+              "slot": 8,
+              "src": 9,
+              "dst": 10,
+              "my": 11,
+              "ur": 12,
+              "cw_text": 13,
+              "rssi_dbfs": 14,
+              "snr_db": 15,
+              "cfo_hz": 16,
+              "channel": 2
             },
             "renameByName": {
               "dur": "dur (s)",
@@ -491,7 +525,7 @@
             "uid": "${ds_loki}"
           },
           "refId": "A",
-          "expr": "$log_selector |= \"rf-monitor\" | json event, station, site | station=~\"$station\" | site=~\"$site\" | event=~\"gt_missing|gt_unexpected|id_overdue|id_ok|id_gap|id_gap_end\"",
+          "expr": "$log_selector |= \"rf-monitor\" | json event, station, channel, site | station=~\"$station\" | channel=~\"$channel\" | site=~\"$site\" | event=~\"gt_missing|gt_unexpected|id_overdue|id_ok|id_gap|id_gap_end\"",
           "queryType": "range",
           "maxLines": 200
         }
@@ -578,6 +612,7 @@
               "names": [
                 "Time",
                 "station",
+                "channel",
                 "event",
                 "id_kind",
                 "late_s",
@@ -601,16 +636,17 @@
             "indexByName": {
               "Time": 0,
               "station": 1,
-              "event": 2,
-              "id_kind": 3,
-              "late_s": 4,
-              "period_s": 5,
-              "gt_kind": 6,
-              "rf_kind": 7,
-              "fs_mode": 8,
-              "from": 9,
-              "to": 10,
-              "dur": 11
+              "event": 3,
+              "id_kind": 4,
+              "late_s": 5,
+              "period_s": 6,
+              "gt_kind": 7,
+              "rf_kind": 8,
+              "fs_mode": 9,
+              "from": 10,
+              "to": 11,
+              "dur": 12,
+              "channel": 2
             }
           }
         }
@@ -638,10 +674,10 @@
             "uid": "${ds_loki}"
           },
           "refId": "A",
-          "expr": "sum by (station, event) (count_over_time($log_selector |= \"rf-monitor\" | json event, station, site | station=~\"$station\" | site=~\"$site\" | event=~\"gt_missing|gt_unexpected|id_overdue|id_gap\" [1h]))",
+          "expr": "sum by (station, channel, event) (count_over_time($log_selector |= \"rf-monitor\" | json event, station, channel, site | station=~\"$station\" | channel=~\"$channel\" | site=~\"$site\" | event=~\"gt_missing|gt_unexpected|id_overdue|id_gap\" [1h]))",
           "queryType": "range",
           "maxLines": 200,
-          "legendFormat": "{{station}} {{event}}"
+          "legendFormat": "{{station}}/{{channel}} {{event}}"
         }
       ],
       "fieldConfig": {
@@ -687,7 +723,7 @@
       "id": 8,
       "type": "stat",
       "title": "Status",
-      "description": "reporting = scrape up (or samples arriving); SDR = IQ arriving; decoder = DSD-neo running with its API connected (OFF when no channel runs one: FM, or decoder.enabled = false); ground truth = FerroSpot stream connected (n/a when off).",
+      "description": "reporting = scrape up (or samples arriving); SDR = IQ arriving (per monitor); per channel: decoder = DSD-neo running with its API connected (OFF where the channel runs none: FM, or decoder.enabled = false), ground truth = FerroSpot stream connected (absent where the channel has no feed).",
       "datasource": {
         "type": "prometheus",
         "uid": "${ds_prometheus}"
@@ -727,8 +763,8 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "C",
-          "expr": "max(rfwatch_decoder_up{station=\"$station\", site=~\"$site\"}) or max(rfwatch_decoder_enabled{station=\"$station\", site=~\"$site\"}) - 1",
-          "legendFormat": "decoder",
+          "expr": "max by (channel) (rfwatch_decoder_up{station=\"$station\", channel=~\"$channel\", site=~\"$site\"}) or max by (channel) (rfwatch_decoder_enabled{station=\"$station\", channel=~\"$channel\", site=~\"$site\"}) - 1",
+          "legendFormat": "{{channel}} decoder",
           "range": false,
           "instant": true
         },
@@ -738,8 +774,8 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "D",
-          "expr": "max(rfwatch_groundtruth_up{station=\"$station\", site=~\"$site\"})",
-          "legendFormat": "ground truth",
+          "expr": "max by (channel) (rfwatch_groundtruth_up{station=\"$station\", channel=~\"$channel\", site=~\"$site\"})",
+          "legendFormat": "{{channel}} ground truth",
           "range": false,
           "instant": true
         }
@@ -824,8 +860,8 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "A",
-          "expr": "time() - max(rfwatch_last_heard_timestamp_seconds{station=\"$station\", site=~\"$site\"})",
-          "legendFormat": "",
+          "expr": "time() - max by (channel) (rfwatch_last_heard_timestamp_seconds{station=\"$station\", channel=~\"$channel\", site=~\"$site\"})",
+          "legendFormat": "{{channel}}",
           "range": false,
           "instant": true
         }
@@ -890,8 +926,8 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "A",
-          "expr": "max(rfwatch_carrier_duration_seconds{station=\"$station\", site=~\"$site\"})",
-          "legendFormat": "",
+          "expr": "max by (channel) (rfwatch_carrier_duration_seconds{station=\"$station\", channel=~\"$channel\", site=~\"$site\"})",
+          "legendFormat": "{{channel}}",
           "range": false,
           "instant": true
         }
@@ -1090,8 +1126,8 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "A",
-          "expr": "max(rfwatch_carrier_active{station=\"$station\", site=~\"$site\"})",
-          "legendFormat": "$station",
+          "expr": "max by (channel) (rfwatch_carrier_active{station=\"$station\", channel=~\"$channel\", site=~\"$site\"})",
+          "legendFormat": "{{channel}}",
           "range": true,
           "instant": false
         }
@@ -1164,8 +1200,8 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "A",
-          "expr": "max(rfwatch_carrier_duration_seconds{station=\"$station\", site=~\"$site\"})",
-          "legendFormat": "duration",
+          "expr": "max by (channel) (rfwatch_carrier_duration_seconds{station=\"$station\", channel=~\"$channel\", site=~\"$site\"})",
+          "legendFormat": "{{channel}}",
           "range": true,
           "instant": false
         }
@@ -1237,8 +1273,8 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "A",
-          "expr": "max(rfwatch_channel_power_dbfs{station=\"$station\", site=~\"$site\"})",
-          "legendFormat": "channel power",
+          "expr": "max by (channel) (rfwatch_channel_power_dbfs{station=\"$station\", channel=~\"$channel\", site=~\"$site\"})",
+          "legendFormat": "{{channel}} channel power",
           "range": true,
           "instant": false
         },
@@ -1248,8 +1284,8 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "B",
-          "expr": "max(rfwatch_noise_floor_dbfs{station=\"$station\", site=~\"$site\"})",
-          "legendFormat": "noise floor",
+          "expr": "max by (channel) (rfwatch_noise_floor_dbfs{station=\"$station\", channel=~\"$channel\", site=~\"$site\"})",
+          "legendFormat": "{{channel}} noise floor",
           "range": true,
           "instant": false
         }
@@ -1300,8 +1336,8 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "A",
-          "expr": "max(rfwatch_channel_power_dbfs{station=\"$station\", site=~\"$site\"}) - max(rfwatch_noise_floor_dbfs{station=\"$station\", site=~\"$site\"})",
-          "legendFormat": "SNR",
+          "expr": "max by (channel) (rfwatch_channel_power_dbfs{station=\"$station\", channel=~\"$channel\", site=~\"$site\"}) - max by (channel) (rfwatch_noise_floor_dbfs{station=\"$station\", channel=~\"$channel\", site=~\"$site\"})",
+          "legendFormat": "{{channel}}",
           "range": true,
           "instant": false
         }
@@ -1352,8 +1388,8 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "A",
-          "expr": "max(rfwatch_cfo_hz{station=\"$station\", site=~\"$site\"})",
-          "legendFormat": "CFO",
+          "expr": "max by (channel) (rfwatch_cfo_hz{station=\"$station\", channel=~\"$channel\", site=~\"$site\"})",
+          "legendFormat": "{{channel}}",
           "range": true,
           "instant": false
         }
@@ -1522,8 +1558,8 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "A",
-          "expr": "sum(rate(rfwatch_airtime_seconds_total{station=\"$station\", site=~\"$site\"}[$__rate_interval]))",
-          "legendFormat": "airtime",
+          "expr": "sum by (channel) (rate(rfwatch_airtime_seconds_total{station=\"$station\", channel=~\"$channel\", site=~\"$site\"}[$__rate_interval]))",
+          "legendFormat": "{{channel}}",
           "range": true,
           "instant": false
         }
@@ -1575,8 +1611,8 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "A",
-          "expr": "sum by (kind) (rate(rfwatch_transmissions_total{station=\"$station\", site=~\"$site\"}[$__rate_interval])) * 3600",
-          "legendFormat": "{{kind}}",
+          "expr": "sum by (channel, kind) (rate(rfwatch_transmissions_total{station=\"$station\", channel=~\"$channel\", site=~\"$site\"}[$__rate_interval])) * 3600",
+          "legendFormat": "{{channel}} {{kind}}",
           "range": true,
           "instant": false
         }
@@ -1614,7 +1650,7 @@
       "id": 21,
       "type": "table",
       "title": "Station ID",
-      "description": "Per ID kind: time since the last ID, time until the next one is due (negative = late), overdue flag (past due + tolerance), period in force (configured or learned) and confidence in it.",
+      "description": "Per channel and ID kind: time since the last ID, time until the next one is due (negative = late), overdue flag (past due + tolerance), period in force (configured or learned) and confidence in it. Channels without ID tracking have no rows.",
       "datasource": {
         "type": "prometheus",
         "uid": "${ds_prometheus}"
@@ -1632,7 +1668,7 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "A",
-          "expr": "time() - max by (id_kind) (rfwatch_id_last_timestamp_seconds{station=\"$station\", site=~\"$site\"})",
+          "expr": "time() - max by (channel, id_kind) (rfwatch_id_last_timestamp_seconds{station=\"$station\", channel=~\"$channel\", site=~\"$site\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -1644,7 +1680,7 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "B",
-          "expr": "max by (id_kind) (rfwatch_id_expected_next_timestamp_seconds{station=\"$station\", site=~\"$site\"}) - time()",
+          "expr": "max by (channel, id_kind) (rfwatch_id_expected_next_timestamp_seconds{station=\"$station\", channel=~\"$channel\", site=~\"$site\"}) - time()",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -1656,7 +1692,7 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "C",
-          "expr": "max by (id_kind) (rfwatch_id_overdue{station=\"$station\", site=~\"$site\"})",
+          "expr": "max by (channel, id_kind) (rfwatch_id_overdue{station=\"$station\", channel=~\"$channel\", site=~\"$site\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -1668,7 +1704,7 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "D",
-          "expr": "max by (id_kind) (rfwatch_id_period_seconds{station=\"$station\", site=~\"$site\"})",
+          "expr": "max by (channel, id_kind) (rfwatch_id_period_seconds{station=\"$station\", channel=~\"$channel\", site=~\"$site\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -1680,7 +1716,7 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "E",
-          "expr": "max by (id_kind) (rfwatch_id_confidence{station=\"$station\", site=~\"$site\"})",
+          "expr": "max by (channel, id_kind) (rfwatch_id_confidence{station=\"$station\", channel=~\"$channel\", site=~\"$site\"})",
           "legendFormat": "",
           "range": false,
           "instant": true,
@@ -1826,12 +1862,13 @@
               "Time": true
             },
             "indexByName": {
-              "id_kind": 0,
-              "Value #A": 1,
-              "Value #B": 2,
-              "Value #C": 3,
-              "Value #D": 4,
-              "Value #E": 5
+              "channel": 0,
+              "id_kind": 1,
+              "Value #A": 2,
+              "Value #B": 3,
+              "Value #C": 4,
+              "Value #D": 5,
+              "Value #E": 6
             },
             "renameByName": {
               "id_kind": "kind",
@@ -1849,7 +1886,7 @@
       "id": 22,
       "type": "timeseries",
       "title": "Time to next ID",
-      "description": "Seconds until the next ID is due, per kind; it crosses zero at the expected time and jumps back up when an ID is heard (a sawtooth per period). Below zero = late; the overdue flag adds the learned tolerance.",
+      "description": "Seconds until the next ID is due, per channel and kind; it crosses zero at the expected time and jumps back up when an ID is heard (a sawtooth per period). Below zero = late; the overdue flag adds the learned tolerance.",
       "datasource": {
         "type": "prometheus",
         "uid": "${ds_prometheus}"
@@ -1867,8 +1904,8 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "A",
-          "expr": "max by (id_kind) (rfwatch_id_expected_next_timestamp_seconds{station=\"$station\", site=~\"$site\"}) - time()",
-          "legendFormat": "{{id_kind}}",
+          "expr": "max by (channel, id_kind) (rfwatch_id_expected_next_timestamp_seconds{station=\"$station\", channel=~\"$channel\", site=~\"$site\"}) - time()",
+          "legendFormat": "{{channel}} {{id_kind}}",
           "range": true,
           "instant": false
         }
@@ -1917,7 +1954,7 @@
       "id": 23,
       "type": "state-timeline",
       "title": "ID overdue",
-      "description": "rfwatch_id_overdue per kind. RFWatchIDOverdue fires after 2 min while the SDR is up.",
+      "description": "rfwatch_id_overdue per channel and kind. RFWatchIDOverdue fires after 2 min while the SDR is up, one alert per channel.",
       "datasource": {
         "type": "prometheus",
         "uid": "${ds_prometheus}"
@@ -1935,8 +1972,8 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "A",
-          "expr": "max by (id_kind) (rfwatch_id_overdue{station=\"$station\", site=~\"$site\"})",
-          "legendFormat": "{{id_kind}}",
+          "expr": "max by (channel, id_kind) (rfwatch_id_overdue{station=\"$station\", channel=~\"$channel\", site=~\"$site\"})",
+          "legendFormat": "{{channel}} {{id_kind}}",
           "range": true,
           "instant": false
         }
@@ -2009,7 +2046,7 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "A",
-          "expr": "max by (channel) (rfwatch_tx_since_id_seconds{station=\"$station\", site=~\"$site\"})",
+          "expr": "max by (channel) (rfwatch_tx_since_id_seconds{station=\"$station\", channel=~\"$channel\", site=~\"$site\"})",
           "legendFormat": "{{channel}}",
           "range": true,
           "instant": false
@@ -2082,8 +2119,8 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "A",
-          "expr": "sum by (result) (increase(rfwatch_groundtruth_events_total{station=\"$station\", site=~\"$site\"}[15m]))",
-          "legendFormat": "{{result}}",
+          "expr": "sum by (channel, result) (increase(rfwatch_groundtruth_events_total{station=\"$station\", channel=~\"$channel\", site=~\"$site\"}[15m]))",
+          "legendFormat": "{{channel}} {{result}}",
           "range": true,
           "instant": false
         }
@@ -2102,8 +2139,8 @@
         "overrides": [
           {
             "matcher": {
-              "id": "byName",
-              "options": "matched"
+              "id": "byRegexp",
+              "options": "(.* )?matched$"
             },
             "properties": [
               {
@@ -2117,8 +2154,8 @@
           },
           {
             "matcher": {
-              "id": "byName",
-              "options": "missing"
+              "id": "byRegexp",
+              "options": "(.* )?missing$"
             },
             "properties": [
               {
@@ -2132,8 +2169,8 @@
           },
           {
             "matcher": {
-              "id": "byName",
-              "options": "unexpected"
+              "id": "byRegexp",
+              "options": "(.* )?unexpected$"
             },
             "properties": [
               {
@@ -2181,8 +2218,8 @@
             "uid": "${ds_prometheus}"
           },
           "refId": "A",
-          "expr": "max(rfwatch_groundtruth_clock_offset_seconds{station=\"$station\", site=~\"$site\"})",
-          "legendFormat": "station − RFWatch",
+          "expr": "max by (channel) (rfwatch_groundtruth_clock_offset_seconds{station=\"$station\", channel=~\"$channel\", site=~\"$site\"})",
+          "legendFormat": "{{channel}}",
           "range": true,
           "instant": false
         }
