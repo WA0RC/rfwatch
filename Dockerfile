@@ -49,7 +49,7 @@ RUN set -e; \
 # the arm64 binary died with SIGILL on a Pi 5, and the amd64 one would on the
 # Wyse 5070 (no AVX). Native tuning stays off, and the cache check below fails the
 # build if an upstream bump turns it back on.
-FROM docker.io/library/debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS dsdneo
+FROM docker.io/library/debian:trixie-20261218-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS dsdneo
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential ca-certificates cmake ninja-build patch pkg-config \
       libsndfile1-dev libssl-dev \
@@ -84,7 +84,7 @@ RUN set -e; \
 # (emulated on multi-arch builds, like DSD-neo). Generic -O2, no -march, so it
 # runs on the Pi and the Wyse 5070. The RX-only check (NFR-1) runs on the source
 # and on the linked symbols before the binary can reach the runtime stage.
-FROM docker.io/library/debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS soapyrx
+FROM docker.io/library/debian:trixie-20261218-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS soapyrx
 RUN apt-get update \
  && apt-get install -y --no-install-recommends gcc libc6-dev libsoapysdr-dev binutils \
  && rm -rf /var/lib/apt/lists/*
@@ -97,7 +97,7 @@ RUN set -e; \
     install -D -m 0755 /src/rfwatch-soapy-rx /out/usr/local/bin/rfwatch-soapy-rx
 
 # --- Runtime ------------------------------------------------------------------
-FROM docker.io/library/debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM docker.io/library/debian:trixie-20261218-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 ARG RFW_UID=1000
 # `upgrade` pulls Debian security fixes published after the base snapshot.
 # rtl-sdr provides rtl_tcp and librtlsdr; tini reaps the helper processes.
